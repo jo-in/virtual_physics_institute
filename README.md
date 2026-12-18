@@ -1,25 +1,25 @@
-# Virtual Physics Institute Prototype
+# Virtual Physics Institute
 
-A self-contained multi-agent virtual world for frontier theoretical & observational physics deliberation (Quantum Chromodynamics, Quantum Gravity / Black Hole Thermodynamics, Spacetime & Particle Physics).
+A self-contained multi-agent virtual world for frontier theoretical & observational physics deliberation across **Quantum Chromodynamics / Lattice Gauge Theory** (`qcd_k_string`), **Quantum Gravity / Black Hole Thermodynamics** (`black_hole_page_curve`), **Cosmology / Non-Perturbative QCD Vacuum Dark Energy** (`qcd_vacuum_dark_energy`), and custom research projects.
 
 ## Key Features
 
-1. **6-Agent Epistemic Roster (4 Senior Specialists + 2 Roaming PhD Scholars):**
-   - **Dr. Emmy Noether** (*Formal Theorist* — Chalkboard Hall)
-   - **Dr. Lev Landau** (*Computational & Lattice Specialist* — Compute Lab)
-   - **Dr. Vera Rubin** (*Phenomenologist & Observationalist* — arXiv Library)
-   - **Dr. Wolfgang Pauli** (*Adversarial Referee* — Seminar Podium)
-   - **Maya Lin ★** (*PhD Scholar, Quantum Info & Geometry* — Roams from Scholars' Commons into any stage)
-   - **Leo Alvarez ★** (*PhD Scholar, Emergent & Non-Perturbative Systems* — Roams from Scholars' Commons into any stage)
-2. **Strict Equal Per-Agent LLM Call Quota (`BudgetGuard`):**
-   - Every agent receives the exact same hard call quota `B` (default `B = 25` / `150` total calls, scaling up to `B = 250` / `1,500` calls). Attempts past `B` raise `QuotaExhaustedError` and are hard-blocked.
-3. **AST-Checked `SymPy` Verification Sandbox & Inner Self-Repair Loop:**
-   - Every proposal executes symbolic & dimensional checks in a 5-second isolated subprocess; PhD Scholars can rescue broken algebra mid-verification, while permanently broken proposals are penalized/pruned by the Referee Gate.
-4. **Blackboard State Compression:**
-   - Compresses active equations, `SymPy` diagnostics, and unresolved objections so context stays sharp across hundreds of calls.
-5. **Dual-Format Final Deliverable:**
+1. **Customizable Role-Based Epistemic Roster & Projects:**
+   - Default 6-agent roster: **Dr. Emmy Noether** (*Formal Theorist* — Chalkboard Hall), **Dr. Lev Landau** (*Computational & Lattice Specialist* — Compute Lab), **Dr. Vera Rubin** (*Phenomenologist & Observationalist* — arXiv Library), **Dr. Wolfgang Pauli** (*Adversarial Referee* — Seminar Podium), **Maya Lin ★** (*PhD Scholar, Quantum Info & Geometry* — Scholars' Commons), and **Leo Alvarez ★** (*PhD Scholar, Emergent & Non-Perturbative* — Scholars' Commons).
+   - Admins can manage custom researchers (`/api/researchers`, role assignments, soft delete, restore defaults) and top-level research **Projects** (`/api/projects`).
+2. **5-Phase Deliberation + UCT MCTS Search & Branch Forking:**
+   - Multi-generation 5-phase loop (`grounding_and_brainstorm`, `formalize_and_verify`, `adversarial_debate`, `referee_gate_and_vote`, `synthesize_and_publish`), UCT Monte Carlo Tree Search (`search_mode="mcts"` by default), checkpoint snapshots, manual branch forking, and live Chair directives.
+3. **Strict Equal Per-Agent Call Quota (`BudgetGuard`) & USD Ceilings:**
+   - Every agent receives the exact same hard call quota `B` (API range `4..250`, default `B = 25`; UI tiers `B = 5, 25, 100, 200`; `150` total calls on the default 6-agent roster). Attempts past `B` raise `QuotaExhaustedError` and are hard-blocked, alongside server-enforced USD cost ceilings (`VPI_DEFAULT_MAX_USD_BUDGET`, `VPI_MAX_USD_BUDGET`).
+4. **Heterogeneous Multi-LLM Routing & Decorrelation Presets:**
+   - Supports `benchmark` (keyless local simulator), `gemini`, `anthropic`, `openai`, `deepseek`, and `ollama`, with per-agent model overrides and decorrelation presets (`uniform`, `frontier_decorrelated`, `local_ollama_ensemble`, `custom_per_agent`).
+5. **Multi-Prover Verification Suite & Inner Self-Repair Loop:**
+   - Runs **SymPy** (dimensional, asymptotic, and symbolic identity checks), **Cadabra2** (native binary or SymPy tensor bridge), and **Lean 4 / PhysLean** (native `lake`/`lean` or SymPy equational kernel fallback), with PhD scholar self-repair, bounded verification concurrency (`VPI_MAX_CONCURRENT_VERIFICATIONS`, default `4`), and an optional native toolchain installer (`scripts/setup_native_provers.sh`).
+6. **Blackboard State Compression & Persistent Event Store:**
+   - Compresses active equations, prover diagnostics, and unresolved objections (`compress_blackboard`), backed by SQLite (WAL) or PostgreSQL event sourcing with restart hydration and resumable SSE streaming (`Last-Event-ID`).
+7. **Dual-Format Final Deliverable:**
    - **Part I:** Plain Simplified Technical English Report (**ASD-STE100** style).
-   - **Part II:** Full Technical Physics Paper with complete LaTeX derivations and `SymPy` verification appendix.
+   - **Part II:** Full Technical Physics Paper with complete LaTeX derivations and multi-prover verification appendix.
 
 ## Documentation
 
@@ -27,40 +27,42 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System topology, design decisions (ADRs) and the module map |
 | [`docs/AUTHENTICATION.md`](docs/AUTHENTICATION.md) | OIDC login, opaque sessions, service tokens and the local-development exception |
-| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Docker Compose + PostgreSQL + nginx (TLS), cost limits, rate limits, retention and observability |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Docker Compose + PostgreSQL + nginx (TLS) + `vpi-sandbox`, cost limits, rate limits, retention and observability |
 | [`docs/KUBERNETES.md`](docs/KUBERNETES.md) | Reference manifests for Kubernetes / OpenShift (untested on a live cluster; read the constraints first) |
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Using the UI and running a research session |
-| [`docs/SECURITY_REMEDIATION.md`](docs/SECURITY_REMEDIATION.md) | Security findings and their remediation status |
+| [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) | Tracked code quality and architecture review items |
 
 ## Quickstart
 
 ```bash
-cd /Users/work/Antigravity/retrieval-v2/virtual_physics_institute
 uv sync                                  # creates .venv from the locked versions in uv.lock
 .venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8090
 ```
 
-Then open `http://127.0.0.1:8090` in your browser. The default benchmark LLM engine needs no API keys. For a production-style stack (PostgreSQL, nginx with TLS) see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+Then open `http://127.0.0.1:8090` in your browser. The default benchmark LLM engine needs no API keys. For a production-style stack (PostgreSQL, nginx with TLS, and the isolated `vpi-sandbox` service) see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 **Configuration and secrets** are read from a `.env` file in the project root (copy `.env.example`, `chmod 600 .env`). The file is gitignored and loaded at startup by `backend/__init__.py`; variables already set in the real environment always win. Set `VPI_ENV_FILE` to load another file or `VPI_DISABLE_DOTENV=1` to skip loading (the test suite does). Note that setting `VPI_API_TOKEN`, `VPI_API_TOKENS` or OIDC turns off the loopback-only development mode, so the UI will ask you to sign in.
 
-## Security Configuration
+## Security & Runtime Configuration
 
 | Variable | Purpose |
 |---|---|
 | `VPI_API_TOKEN` / `VPI_API_TOKENS` | Service tokens for scripts and CI (`Authorization: Bearer …`). `VPI_API_TOKEN` is a single admin token; `VPI_API_TOKENS` maps several users and roles (`alice:secretA:user,boss:secretB:admin`, or JSON). Without OIDC, the UI sign-in dialog exchanges a token for an opaque server-side session cookie (`vpi_session`, HttpOnly). **When no token and no OIDC is configured, only direct loopback clients (without proxy forwarding headers) are served; this is a local-development exception.** Set a token or OIDC before exposing the service through a proxy. |
 | `VPI_OIDC_ISSUER` / `VPI_OIDC_CLIENT_ID` / `VPI_OIDC_CLIENT_SECRET` / `VPI_OIDC_REDIRECT_URI` | Enable OpenID Connect login (authorization code + PKCE). Issuer and redirect URI must be `https` (loopback `http` allowed for development). Startup fails if the configuration is incomplete. Optional: `VPI_OIDC_SCOPES`, `VPI_OIDC_USER_ID_CLAIM`, `VPI_OIDC_GROUPS_CLAIM`, `VPI_OIDC_ADMIN_GROUPS`, `VPI_OIDC_ALLOWED_GROUPS`. |
 | `VPI_AUTH_SESSION_MAX_HOURS` / `VPI_AUTH_SESSION_IDLE_MINUTES` | Absolute lifetime (default 8 h) and idle timeout (default 120 min) of login sessions. See [`docs/AUTHENTICATION.md`](docs/AUTHENTICATION.md) for the login flow and IdP setup. |
-| `VPI_ALLOWED_LLM_HOSTS` | Comma-separated hostnames allowed as a custom LLM `base_url` even if private/loopback (e.g. an internal gateway or local vLLM). Otherwise `base_url` must be public `https` (Ollama may use loopback). **Only these hosts, and the vendor default endpoints, ever receive the server's `*_API_KEY`.** A request with any other `base_url` must supply its own `api_key`. |
+| `VPI_ALLOWED_LLM_HOSTS` / `VPI_LLM_TIMEOUT_SECONDS` | Comma-separated hostnames allowed as a custom LLM `base_url` even if private/loopback (e.g. an internal gateway or local vLLM). Otherwise `base_url` must be public `https` (Ollama may use loopback). **Only these hosts, and the vendor default endpoints, ever receive the server's `*_API_KEY`.** A request with any other `base_url` must supply its own `api_key`. `VPI_LLM_TIMEOUT_SECONDS` sets the per-request HTTP timeout (default `120` s, clamped `5..600`). |
 | `VPI_SESSIONS_PER_MINUTE` | Per-client cap on `POST /api/sessions` (default 10). |
 | `VPI_MAX_ACTIVE_RUNS_PER_USER` / `VPI_MAX_ACTIVE_RUNS_GLOBAL` | Concurrent auto-run caps (defaults 5 per principal, 20 overall; `429` with `Retry-After` above them). In external worker mode the global cap bounds the queued jobs. |
 | `VPI_DEFAULT_MAX_USD_BUDGET` / `VPI_MAX_USD_BUDGET` | USD cost ceiling applied when a client sends no `max_usd_budget` (default 10) and the highest ceiling a client may request (default 100). Invalid values fall back to the defaults. |
 | `VPI_REDIS_URL` / `VPI_RATE_LIMIT_FAIL_MODE` | Share rate limits across replicas through Redis. If Redis is unreachable, the login and OIDC limiters fail closed (`503`); `closed`/`open` applies one behaviour to every limiter. See [Horizontal Scaling](#horizontal-scaling-optional). |
 | `VPI_ENV` / `VPI_ENABLE_DOCS` | Set `VPI_ENV=production` to disable `/docs`, `/redoc`, and `/openapi.json` by default (override with `VPI_ENABLE_DOCS=1`/`0`). |
-| `VPI_TRUST_PROXY_HEADERS` / `VPI_COOKIE_SECURE` | Set `VPI_TRUST_PROXY_HEADERS=1` behind a trusted reverse proxy so rate limiters read `X-Forwarded-For` / `X-Real-IP`. `VPI_COOKIE_SECURE` (`auto|true|false`; `auto` for the app, `true` in `docker-compose.yml`) forces `Secure` cookies and emits `Strict-Transport-Security` when `true` or HTTPS. |
-| `VPI_VERIFIER_MODE` / `VPI_REQUIRE_CONTAINER_SANDBOX` | Set `VPI_VERIFIER_MODE=container` (using `VPI_VERIFIER_IMAGE`, default `vpi-verifier:latest`, on `VPI_CONTAINER_RUNTIME` `docker`/`podman`) to isolate untrusted scripts with `--network=none --read-only --cap-drop=ALL --pids-limit=64`; set `VPI_REQUIRE_CONTAINER_SANDBOX=1` in production to forbid fallback to host subprocess mode. |
+| `VPI_TRUST_PROXY_HEADERS` / `VPI_FORWARDED_ALLOW_IPS` / `VPI_COOKIE_SECURE` | Set `VPI_TRUST_PROXY_HEADERS=1` behind a trusted reverse proxy so rate limiters read `X-Forwarded-For` / `X-Real-IP`, with `VPI_FORWARDED_ALLOW_IPS` narrowing which proxy IPs uvicorn trusts (default `127.0.0.1` in `Dockerfile`, nginx's IP in `docker-compose.yml`). `VPI_COOKIE_SECURE` (`auto|true|false`; `auto` for the app, `true` in `docker-compose.yml`) forces `Secure` cookies and emits `Strict-Transport-Security` when `true` or HTTPS. |
+| `VPI_VERIFIER_MODE` | Verification isolation mode: `remote` (production default when `VPI_ENV=production`, delegating to the standalone `vpi-sandbox` service via `VPI_VERIFIER_URL` and `VPI_SANDBOX_AUTH_TOKEN` / `VPI_SANDBOX_AUTH_TOKEN_FILE`, requiring `https://` unless `VPI_ALLOW_INSECURE_VERIFIER_URL=1` on an internal network, with optional mTLS `VPI_VERIFIER_CA_BUNDLE` / `VPI_VERIFIER_CLIENT_CERT` / `VPI_VERIFIER_CLIENT_KEY` and circuit breaker `VPI_SANDBOX_BREAKER_THRESHOLD`), `subprocess` (local-dev default; disallowed in production unless break-glass `VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1` is set), or `container` (deprecated). |
+| `VPI_MAX_CONCURRENT_VERIFICATIONS` / `VPI_SESSION_RETENTION_DAYS` | `VPI_MAX_CONCURRENT_VERIFICATIONS` bounds concurrent verification suites (default `4`). `VPI_SESSION_RETENTION_DAYS` enables automatic pruning of old sessions after N days (disabled by default; `30` in `docker-compose.yml`). |
 
-Verification scripts run in a locked-down subprocess (isolated interpreter, scratch cwd, scrubbed env, CPU/file-size rlimits, and an audit hook that blocks process spawning, networking, file writes and reads outside the interpreter paths). The Lean "equational kernel" fallback is a SymPy identity check, **not** a Lean proof; it is labelled as such in reports.
+In local `subprocess` mode and inside the `vpi-sandbox` service (`Dockerfile.sandbox` / `sandbox_service/`), verification scripts execute in a locked-down subprocess (AST pre-filter, isolated interpreter, scratch cwd, scrubbed env, CPU/file-size rlimits, and an audit hook that blocks process spawning, networking, file writes, and reads outside the interpreter paths). The Lean 4 "equational kernel" fallback is a SymPy identity check, **not** a Lean proof; it is labelled as such in reports.
+
+**Observability:** Unauthenticated probes are exposed at `/healthz` and `/readyz`, detailed storage/prover/sandbox diagnostics live behind admin auth at `/api/admin/readiness`, and Prometheus exposition metrics are served at `/metrics` (enabled by default; toggle with `VPI_ENABLE_METRICS=0`, backed by `prometheus-client` with `--extra metrics` or a built-in fallback registry).
 
 ## Horizontal Scaling (optional)
 
@@ -79,7 +81,7 @@ The Docker image installs the `postgres` and `metrics` extras only; add `--extra
 ```bash
 uv sync --extra dev                      # installs the locked versions from uv.lock (add `--extra postgres` for PostgreSQL)
 .venv/bin/ruff check .                   # lint (config in pyproject.toml; `--fix` applies safe fixes)
-.venv/bin/mypy                           # type-check backend/
+.venv/bin/mypy                           # type-check backend/ and sandbox_service/
 .venv/bin/bandit -q -r backend -c pyproject.toml   # SAST; silent when clean
 .venv/bin/pip-audit --local              # known-vulnerability scan of the installed dependencies
 ```
@@ -91,7 +93,6 @@ The same checks run in CI (`.github/workflows/ci.yml`) on every push and pull re
 ## Running Tests
 
 ```bash
-cd /Users/work/Antigravity/retrieval-v2/virtual_physics_institute
 .venv/bin/pytest -m "not e2e"     # fast feedback (~10 s): unit + static + integration
 .venv/bin/pytest                  # everything
 VPI_TEST_REAL_VERIFY=1 .venv/bin/pytest   # everything, with every verification hitting the real sandbox
