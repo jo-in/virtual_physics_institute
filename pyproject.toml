@@ -1,0 +1,87 @@
+[project]
+name = "virtual-physics-institute"
+version = "0.1.0"
+description = "Multi-agent Virtual Physics Institute with SymPy verification, equal LLM call budgets, PhD scholar interjections, and ASD-STE100 + Technical Paper publication"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.27.0",
+    "pydantic>=2.6.0",
+    "httpx>=0.27.0",
+    "sympy>=1.12",
+    "numpy>=1.26.0",
+    "pyjwt[crypto]>=2.15.1",
+    "python-dotenv>=1.2.1",
+]
+
+[project.optional-dependencies]
+# PostgreSQL persistence (DATABASE_URL=postgresql://...); SQLite needs no extra.
+postgres = [
+    "psycopg[binary]>=3.3.0",
+    "psycopg-pool>=3.2.0",
+]
+metrics = [
+    "prometheus-client>=0.20.0",
+]
+# Horizontal scaling: Redis pub/sub, distributed locks/queue/rate limits, ARQ worker.
+scale = [
+    "redis>=5.0.0",
+    "arq>=0.26.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff>=0.17.0",
+    "mypy>=2.4.0",
+    "bandit>=1.9.0",
+    "pip-audit>=2.10.0",
+]
+
+[dependency-groups]
+sandbox = [
+    "sympy>=1.12",
+    "numpy>=1.26.0",
+    "pydantic>=2.6.0",
+    "starlette>=0.36.0",
+    "uvicorn>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "unit: one function/class in isolation (no subprocess, database, HTTP or full run)",
+    "static: assertions on source/asset file contents",
+    "integration: several components or a real external resource (sandbox subprocess, SQLite, ASGI app)",
+    "e2e: a complete 5-phase deliberation or a complete HTTP flow",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["static/vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# E501: formatting is not enforced and backend/scenarios.py is long-line benchmark data.
+# UP042: the str+Enum classes are kept as they are (switching to StrEnum changes str()/format()).
+ignore = ["E501", "UP042"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["backend", "sandbox_service"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["psycopg", "psycopg2", "psycopg_pool", "prometheus_client", "redis", "redis.asyncio", "arq"]
+ignore_missing_imports = true
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "static"]

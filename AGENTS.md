@@ -1,0 +1,84 @@
+# AGENTS.md
+
+Instructions and repository invariants for coding agents working in **Virtual Physics Institute** (`virtual_physics_institute`).
+
+## Overview
+
+Virtual Physics Institute is a multi-agent theoretical and observational physics deliberation platform consisting of:
+- **Backend (`backend/`)**: FastAPI ASGI application (`backend/app.py`), multi-generation 5-phase + UCT MCTS orchestrator (`backend/orchestrator/`), budget/LLM routing (`backend/budget.py`, `backend/llm_provider.py`), SQLite/PostgreSQL persistence (`backend/persistence.py`), and optional Redis pub/sub + external worker (`backend/pubsub.py`, `backend/worker.py`).
+- **Verification Sandbox (`backend/provers/`, `sandbox_service/`)**: Isolated SymPy, Lean 4, and Cadabra verification via locked-down subprocesses, container sandboxes, or the remote `sandbox_service` HTTP server.
+- **Frontend (`static/`)**: Zero-build vanilla HTML/CSS/ES-module UI (`static/index.html`, `static/styles.css`, `static/js/*.js`) with vendored KaTeX (`static/vendor/katex/`) and Server-Sent Events (`static/js/sse.js`).
+
+## Repository Layout
+
+- `backend/` — FastAPI routes, auth/OIDC (`auth_sessions.py`, `oidc.py`, `security.py`), LLM router (`llm_provider.py`), persistence (`persistence.py`), scenarios (`scenarios.py`), schemas (`schemas.py`), and background worker (`worker.py`).
+- `backend/orchestrator/` — 5-phase deliberation loop (`phases.py`, `session.py`), MCTS runner (`mcts_runner.py`), prompts (`prompts.py`), roles (`roles.py`), and report fallback (`report_fallback.py`).
+- `backend/provers/` — Verifier suite (`suite.py`), local/container sandbox (`sandbox.py`), remote sandbox client (`remote_client.py`), and SymPy/Lean4/Cadabra provers.
+- `sandbox_service/` — Standalone containerized verifier service (`server.py`).
+- `static/` — Frontend HTML, CSS, `theme-init.js`, `js/` ES modules, and `vendor/katex/`.
+- `migrations/` — Sequentially numbered SQL migrations (`001_*.sql` …) run automatically at startup.
+- `tests/` — `tests/unit/` (`unit`, `static` markers) and `tests/integration/` (`integration`, `e2e` markers).
+- `scripts/` — Helper scripts such as `setup_native_provers.sh`.
+- `docs/` — Architecture, authentication, deployment, security remediation, and code review docs.
+
+## Setup & Running Locally
+
+```bash
+uv sync --extra dev          # Installs locked dependencies from uv.lock into .venv
+                             # Optional extras: --extra postgres, --extra metrics, --extra scale
+.venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8090
+```
+
+- **External worker mode** (`VPI_WORKER_MODE=external` + `VPI_REDIS_URL`):
+  ```bash
+  .venv/bin/python -m backend.worker
+  ```
+- **Environment variables**: `.env` in the project root is auto-loaded by `backend/__init__.py` unless `VPI_DISABLE_DOTENV=1` is set. Never commit `.env`, API keys, or tokens.
+
+## Verification & CI Commands
+
+Run the relevant checks before finishing any change:
+
+- **Lint**: `.venv/bin/ruff check .`
+  - Line length is `120`; `E501` and `UP042` are ignored in `pyproject.toml` — keep existing `class Foo(str, Enum)` definitions rather than converting to `StrEnum`.
+- **Type-check**: `.venv/bin/mypy` (or `.venv/bin/mypy --cache-dir=/dev/null` if the cache directory is read-only; covers `backend/` and `sandbox_service/`).
+- **SAST**: `.venv/bin/bandit -q -r backend -c pyproject.toml`
+  - Reviewed false positives must carry an inline `# nosec Bxxx` comment with the justification on the line above.
+- **Fast tests (unit + static + integration)**: `.venv/bin/pytest -m "not e2e"`
+- **Unit & static tests only**: `.venv/bin/pytest tests/unit`
+- **Full test suite**: `.venv/bin/pytest`
+- **Real sandbox verification (no memoization cache)**: `VPI_TEST_REAL_VERIFY=1 .venv/bin/pytest`
+
+## Testing Rules
+
+- **Strict marker & folder pairing** (enforced at collection time in `tests/conftest.py`):
+  - Every test must carry **exactly one** category marker: `unit`, `static`, `integration`, or `e2e`.
+  - `unit` and `static` tests belong in `tests/unit/`; `integration` and `e2e` tests belong in `tests/integration/`.
+- `asyncio_mode = "auto"` is enabled in `pyproject.toml`.
+- `tests/conftest.py` sets `VPI_DISABLE_DOTENV=1` before importing `backend`; tests must never depend on a developer's local `.env`.
+
+## Frontend & CSP Invariants
+
+Enforced by `tests/unit/test_frontend_assets.py` and `tests/unit/test_phase2_frontend_security.py`:
+
+- **No third-party assets**: `static/index.html` must not reference external CDN URLs. KaTeX is vendored in `static/vendor/katex/` and verified by SHA-384 hashes.
+- **No inline scripts or event handlers**: Do not add inline `<script>` tags or inline `on*=` attributes anywhere in `static/`. Use `data-*` attributes with delegated event listeners in `static/js/`.
+- **XSS prevention**: Escape all dynamic or LLM-supplied text and LaTeX interpolations with `escapeHtml(...)`, and sanitize URLs with `safeHttpUrl(...)`.
+- **ES module layout**: `static/js/` must match `EXPECTED_JS_MODULES` in `tests/unit/test_frontend_assets.py` (`api.js`, `chalkboard.js`, `main.js`, `map.js`, `mcts.js`, `report.js`, `sse.js`, `state.js`). Update `EXPECTED_JS_MODULES` if adding or renaming a module.
+- **SSE client (`static/js/sse.js`)**: Deduplicate incoming events by `ev.seq` (`if (ev.seq <= state.lastEventSeq) return;`) and close `EventSource` (`es.close()`) on terminal events such as `session_failed`.
+
+## Backend, Security & Domain Invariants
+
+- **Authentication**: Unauthenticated loopback-only dev mode applies *only* when neither `VPI_API_TOKEN`/`VPI_API_TOKENS` nor OIDC is configured and no proxy forwarding headers are present.
+- **LLM routing & SSRF**: Custom `base_url` endpoints must pass `assert_endpoint_resolves_safely`. Server `*_API_KEY` env vars are only sent to vendor default endpoints or `VPI_ALLOWED_LLM_HOSTS`. Client-supplied API keys are never persisted. Per-request HTTP timeouts use `VPI_LLM_TIMEOUT_SECONDS` (default `120.0`, clamped `5..600`).
+- **Orchestrator quotas & errors**: Equal per-agent call quotas (`BudgetGuard`) and USD budgets are strict. Raise `PhaseExecutionError` for user-visible phase failures (triggers `pre_phase`/`pre_gen` rollback in `advance_one_phase()` and HTTP `502` on `/advance`) and `SandboxUnavailableError` for verifier sandbox outages (HTTP `503`).
+- **Verification sandbox**: Never execute untrusted or LLM-generated Python, Lean, or Cadabra code inside the API process. Always route through `backend/provers/` (`sandbox.py`, container mode, or `sandbox_service`) and never weaken AST or audit-hook restrictions.
+- **Database migrations**: Add schema or seed changes as sequentially numbered SQL files in `migrations/` that are compatible with both SQLite and PostgreSQL (see `backend/persistence.py`).
+
+## Reference Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System topology, ADRs, and module map
+- [`docs/AUTHENTICATION.md`](docs/AUTHENTICATION.md) — OIDC, opaque sessions, and service tokens
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Docker Compose, PostgreSQL, nginx, limits, and observability
+- [`docs/SECURITY_REMEDIATION.md`](docs/SECURITY_REMEDIATION.md) — Security findings and remediation status
+- [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) — Tracked code quality and architecture review items

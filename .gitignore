@@ -1,0 +1,21 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+data/*.db
+data/*.db-shm
+data/*.db-wal
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# The monorepo root .gitignore ignores these names; this project needs them tracked (CI uses `uv sync --frozen`).
+!uv.lock
+!scripts/
+
+# TLS private keys and certificates are mounted at runtime, never committed.
+certs/
+secrets/

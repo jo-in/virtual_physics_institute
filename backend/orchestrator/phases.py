@@ -1,0 +1,1398 @@
+"""Phase 1-5 execution runners for DeliberationSession."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING, Any
+
+from ..mcts import compute_proposal_reward
+from ..payloads import (
+    AuditPayload,
+    BridgePayload,
+    CritiquePayload,
+    RebuttalPayload,
+    RepairPatchPayload,
+    SignoffPayload,
+    coerce_ballots,
+    coerce_payload,
+)
+from ..schemas import (
+    DualFormatReport,
+    PhaseId,
+    Proposal,
+    RubricVote,
+    StepCritique,
+    ZoneId,
+)
+from .mcts_runner import checkpoint_fallback_template
+from .prompts import (
+    NO_FORMAT_INSTRUCTION,
+    build_critique_prompt,
+    build_phase1_proposal_prompt,
+    build_phase2_audit_prompt,
+    build_rebuttal_prompt,
+    build_repair_patch_prompt,
+    build_rubric_ballot_prompt,
+)
+from .report_fallback import build_custom_paper_fallback, build_custom_ste100_fallback
+
+if TYPE_CHECKING:
+    from .session import DeliberationSession
+
+
+async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> None:
+    """Phase 1: arXiv literature grounding + parallel isolated ansatz brainstorm."""
+    import backend.orchestrator as orch_pkg
+
+    session._set_phase(PhaseId.GROUNDING_BRAINSTORM)
+    session.mcts.ensure_root(session.problem, session._blackboard_dict())
+
+    # 1. Literature grounding in arXiv Library
+    librarian_id = next(
+        (aid for aid, ag in session.agents.items() if ag.profile.home_zone == ZoneId.LIBRARY),
+        next(iter(session.agents.keys())),
+    )
+    session._move_agent(
+        librarian_id,
+        ZoneId.LIBRARY,
+        "Querying arXiv preprints & empirical bounds",
+        "Pulling arXiv constraints so every ansatz respects known symmetries and lattice/observational data.",
+    )
+    session.papers = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+    session._emit("arxiv_loaded", {"papers": [p.model_dump() for p in session.papers]})
+    session.mcts.ensure_root(session.problem, session._blackboard_dict())
+    await session._pause()
+
+    # 2. Isolated Parallel Brainstorm
+    templates = session._blueprint["proposals_gen1"]
+    custom_proposers = [
+        aid for aid, ag in session.agents.items()
+        if not ag.profile.is_default and ag.profile.role != "referee"
+    ]
+    template_aids = {t["author_id"] for t in templates}
+    all_draft_targets: list[dict[str, Any]] = [t for t in templates if t["author_id"] in session.agents]
+    p_counter = len(all_draft_targets) + 1
+    def _fallback_draft_target(proposal_id: str, aid: str, ag_prof: Any) -> dict[str, Any]:
+        return {
+            "proposal_id": proposal_id,
+            "author_id": aid,
+            "author_name": ag_prof.name,
+            "is_wildcard_scholar": ag_prof.is_scholar,
+            "title": f"Theoretical Formulation ({ag_prof.name})",
+            "physical_regime": f"{ag_prof.role_title} formulation",
+            "domain": ag_prof.role_title,
+            "assumptions": ["Gauge invariance", "Unitarity", "Conservation laws"],
+            "core_ansatz_latex": "\\mathcal{L}_{\\mathrm{eff}} = \\dots",
+            "steps": [
+                {
+                    "step_number": 1,
+                    "statement": "State initial ansatz and symmetry algebra",
+                    "latex": "\\mathcal{S} = \\int d^4x \\, \\mathcal{L}_{\\mathrm{eff}}",
+                }
+            ],
+            "limiting_cases": ["Asymptotic weak-field limit"],
+            "falsifiable_prediction": "Observable scaling behavior in asymptotic limit",
+            "sympy_code": "import sympy as sp\nx = sp.Symbol('x')\nassert sp.simplify(x - x) == 0\n",
+            "cadabra_code": "",
+            "lean4_code": "",
+        }
+
+    for aid in custom_proposers:
+        if aid not in template_aids:
+            all_draft_targets.append(
+                _fallback_draft_target(f"P{p_counter}", aid, session.agents[aid].profile)
+            )
+            p_counter += 1
+
+    if not all_draft_targets:
+        for aid, ag in session.agents.items():
+            if ag.profile.role != "referee":
+                all_draft_targets.append(
+                    _fallback_draft_target(f"P{p_counter}", aid, ag.profile)
+                )
+                p_counter += 1
+
+    async def _draft_one(tpl: dict[str, Any]) -> Proposal | None:
+        aid = tpl["author_id"]
+        if not session.budget.can_spend(aid, allow_reserve=False):
+            return None
+
+        agent = session.agents[aid]
+        is_live = session.llm.is_live_for_agent(aid)
+        if is_live:
+            speech = (
+                "Wildcard PhD idea: exploring a fresh cross-disciplinary ansatz in Chalkboard Hall..."
+                if agent.profile.is_scholar
+                else "Formulating independent ansatz for the posed problem..."
+            )
+        else:
+            speech = (
+                f"Wildcard PhD idea: introducing '{tpl['title']}' into Chalkboard Hall!"
+                if agent.profile.is_scholar
+                else f"Drafting independent ansatz: {tpl['title']}"
+            )
+        session._move_agent(aid, ZoneId.CHALKBOARD, "Formulating isolated ansatz", speech)
+
+        user_prompt = build_phase1_proposal_prompt(
+            session.problem, session.directives, session.papers
+        )
+        call_res = await session.llm.call_agent_json_ex(
+            agent_id=aid,
+            agent_Role_prompt=(
+                f"You are {agent.profile.name}, {agent.profile.role_title}. "
+                f"{agent.profile.specialty}"
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="Isolated Phase-1 Ansatz Brainstorm",
+            user_prompt=user_prompt,
+            fallback_payload=tpl,
+            allow_reserve=False,
+        )
+        if not session.is_preset_scenario and is_live and call_res.fallback_reason is not None:
+            agent.status_text = "Drafting failed (provider fallback)"
+            return None
+
+        prop = session._build_proposal_from_data(
+            proposal_id=tpl["proposal_id"],
+            author_id=aid,
+            author_name=agent.profile.name,
+            is_scholar=agent.profile.is_scholar,
+            data=call_res.data,
+            tpl=tpl,
+        )
+        if is_live:
+            post_speech = (
+                f"Wildcard PhD idea: introducing '{prop.title}' into Chalkboard Hall!"
+                if agent.profile.is_scholar
+                else f"Drafted independent ansatz: {prop.title}"
+            )
+            session._move_agent(aid, ZoneId.CHALKBOARD, f"Posted {prop.proposal_id}", post_speech)
+        return prop
+
+    drafted = await asyncio.gather(*[_draft_one(t) for t in all_draft_targets])
+    if (
+        not session.is_preset_scenario
+        and session.llm.is_live_provider
+        and not any(p is not None for p in drafted)
+        and not session.proposals
+    ):
+        from .session import PhaseExecutionError
+
+        raise PhaseExecutionError(
+            "Phase 1 failed: no live agent produced a valid proposal for this custom problem."
+        )
+    priors = {"P1": 0.86, "P2": 0.78, "P3": 0.62, "P4": 0.84}
+    for prop in drafted:
+        if prop is not None:
+            session.proposals.append(prop)
+            session.mcts.add_child_checkpoint(
+                node_id=f"N-{prop.proposal_id}",
+                parent_node_id="root",
+                branch_label=f"{prop.proposal_id}: {prop.title[:56]}",
+                proposal=prop,
+                author_id=prop.author_id,
+                author_name=prop.author_name,
+                blackboard_snapshot=session._blackboard_dict(),
+                prior_score=priors.get(prop.proposal_id, 0.75),
+            )
+            session._emit("proposal_posted", {"proposal": prop.model_dump()})
+            await session._pause()
+
+    session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
+
+
+async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
+    """Phase 2: Multi-prover verification suite, inner self-repair loop, and referee audit."""
+    session._set_phase(PhaseId.FORMALIZE_VERIFY)
+
+    tpl_by_id = {t["proposal_id"]: t for t in session._blueprint["proposals_gen1"]}
+    active = [p for p in session.proposals if not p.pruned and p.generation == session.generation]
+
+    for prop in active:
+        session._move_agent(
+            prop.author_id,
+            ZoneId.COMPUTE_LAB,
+            f"Executing SymPy / Cadabra2 / Lean 4 checks for {prop.proposal_id}",
+            f"Running multi-prover verification suite (SymPy, Cadabra2, Lean 4 / PhysLean) for {prop.proposal_id}.",
+        )
+        result = await session._run_verification(
+            prop.verification.code,
+            prop.verification.cadabra_code,
+            prop.verification.lean4_code,
+            5.0,
+            prop.verification.repair_attempts,
+            prop.verification.patched_by,
+        )
+        prop.verification = result
+        nid = f"N-{prop.proposal_id}"
+        if nid in session.mcts.nodes:
+            session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
+        session._emit(
+            "verification_completed",
+            {"proposal_id": prop.proposal_id, "verification": result.model_dump()},
+        )
+        if result.status == "UNAVAILABLE":
+            session._emit(
+                "verification_unavailable",
+                {"proposal_id": prop.proposal_id, "reason": result.stderr},
+            )
+        await session._pause()
+
+        # Inner Self-Repair Loop + PhD Scholar Rescue Hook (Leo Alvarez)
+        if prop.verification.status == "FAILED":
+            scholar_id = session.role_agent("repair_scholar")
+            scholar_live = scholar_id is not None and session.llm.is_live_for_agent(scholar_id)
+            author_live = session.llm.is_live_for_agent(prop.author_id)
+            if scholar_live or author_live:
+                for attempt in range(1, session.max_repair_retries + 1):
+                    if prop.verification.status != "FAILED":
+                        break
+                    if (
+                        scholar_id is not None
+                        and scholar_live
+                        and session.budget.can_spend(scholar_id, allow_reserve=False)
+                    ):
+                        repair_aid = scholar_id
+                    elif author_live and session.budget.can_spend(prop.author_id, allow_reserve=False):
+                        repair_aid = prop.author_id
+                    else:
+                        break
+
+                    repair_agent = session.agents[repair_aid]
+                    session._move_agent(
+                        repair_aid,
+                        ZoneId.COMPUTE_LAB,
+                        f"Repairing {prop.proposal_id} (attempt {attempt}/{session.max_repair_retries})",
+                        f"Diagnosing verification failure on {prop.proposal_id} (attempt {attempt}).",
+                    )
+                    compressed = json.dumps(session._blackboard_dict())
+                    live_fallback = {
+                        "explanation": f"Repair attempt {attempt} on {prop.proposal_id}",
+                        "new_ansatz_latex": prop.core_ansatz_latex,
+                        "patched_sympy_code": prop.verification.code or "assert False",
+                        "patched_cadabra_code": prop.verification.cadabra_code,
+                        "patched_lean4_code": prop.verification.lean4_code,
+                    }
+                    patch_call = await session.llm.call_agent_json_ex(
+                        agent_id=repair_aid,
+                        agent_Role_prompt=(
+                            f"You are {repair_agent.profile.name}, {repair_agent.profile.role_title}. "
+                            "Diagnose and repair broken symbolic/formal verification scripts."
+                        ),
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose=f"Inner Multi-Prover Self-Repair Patch on {prop.proposal_id} (Attempt {attempt})",
+                        user_prompt=build_repair_patch_prompt(compressed, prop),
+                        fallback_payload=live_fallback,
+                        allow_reserve=False,
+                    )
+                    if patch_call.fallback_reason is not None:
+                        session._emit(
+                            "repair_skipped",
+                            {
+                                "proposal_id": prop.proposal_id,
+                                "scholar_name": repair_agent.profile.name,
+                                "reason": patch_call.fallback_reason,
+                                "attempt": attempt,
+                            },
+                        )
+                        await session._pause()
+                        break
+
+                    patch_data = coerce_payload(
+                        patch_call.data,
+                        RepairPatchPayload,
+                        live_fallback,
+                        context=f"repair:{prop.proposal_id}:attempt{attempt}",
+                    )
+                    prop.core_ansatz_latex = str(patch_data["new_ansatz_latex"])
+                    repaired = await session._run_verification(
+                        str(patch_data["patched_sympy_code"]),
+                        str(patch_data.get("patched_cadabra_code", prop.verification.cadabra_code)),
+                        str(patch_data.get("patched_lean4_code", prop.verification.lean4_code)),
+                        5.0,
+                        prop.verification.repair_attempts + 1,
+                        repair_agent.profile.name,
+                    )
+                    prop.verification = repaired
+                    if nid in session.mcts.nodes:
+                        session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
+                    repair_agent.last_speech = (
+                        f"Patch attempt {attempt} on {prop.proposal_id}: {patch_data['explanation']}"
+                    )
+                    session._emit(
+                        "scholar_patch_applied",
+                        {
+                            "proposal": prop.model_dump(),
+                            "scholar_name": repair_agent.profile.name,
+                            "explanation": str(patch_data["explanation"]),
+                            "attempt": attempt,
+                        },
+                    )
+                    await session._pause()
+                    if repaired.status == "VERIFIED":
+                        break
+            else:
+                raw_tpl = tpl_by_id.get(prop.proposal_id, {})
+                repair_patch = raw_tpl.get("repair_patch")
+                if (
+                    repair_patch
+                    and scholar_id is not None
+                    and session.budget.can_spend(scholar_id, allow_reserve=False)
+                ):
+                    scholar_profile = session.agents[scholar_id].profile
+                    session._move_agent(
+                        scholar_id,
+                        ZoneId.COMPUTE_LAB,
+                        f"Patching {prop.proposal_id} failure",
+                        f"PhD Scholar rescue on {prop.proposal_id}: {repair_patch['explanation']}",
+                    )
+                    compressed = json.dumps(session._blackboard_dict())
+                    patch_call = await session.llm.call_agent_json_ex(
+                        agent_id=scholar_id,
+                        agent_Role_prompt=(
+                            f"You are {scholar_profile.name}, {scholar_profile.role_title}. "
+                            "Repair broken derivations."
+                        ),
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose=f"Inner Multi-Prover Self-Repair Patch on {prop.proposal_id}",
+                        user_prompt=(
+                            f"Blackboard: {compressed}\n"
+                            f"Failed code:\n{prop.verification.code}\nError:\n{result.stderr}\n"
+                            "Return JSON: {explanation, new_ansatz_latex, patched_sympy_code}\n"
+                            f"{NO_FORMAT_INSTRUCTION}"
+                        ),
+                        fallback_payload=repair_patch,
+                        allow_reserve=False,
+                    )
+                    if patch_call.fallback_reason is not None:
+                        session._emit(
+                            "repair_skipped",
+                            {
+                                "proposal_id": prop.proposal_id,
+                                "scholar_name": scholar_profile.name,
+                                "reason": patch_call.fallback_reason,
+                            },
+                        )
+                        await session._pause()
+                        continue
+                    patch_data = patch_call.data
+                    prop.core_ansatz_latex = str(
+                        patch_data.get("new_ansatz_latex", repair_patch["new_ansatz_latex"])
+                    )
+                    patched_code = str(
+                        patch_data.get("patched_sympy_code", repair_patch["patched_sympy_code"])
+                    )
+                    patched_cdb = str(
+                        patch_data.get(
+                            "patched_cadabra_code",
+                            repair_patch.get("patched_cadabra_code", prop.verification.cadabra_code),
+                        )
+                    )
+                    patched_lean = str(
+                        patch_data.get(
+                            "patched_lean4_code",
+                            repair_patch.get("patched_lean4_code", prop.verification.lean4_code),
+                        )
+                    )
+                    repaired = await session._run_verification(
+                        patched_code,
+                        patched_cdb,
+                        patched_lean,
+                        5.0,
+                        result.repair_attempts + 1,
+                        scholar_profile.name,
+                    )
+                    prop.verification = repaired
+                    if nid in session.mcts.nodes:
+                        session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
+                    session._emit(
+                        "scholar_patch_applied",
+                        {
+                            "proposal": prop.model_dump(),
+                            "scholar_name": scholar_profile.name,
+                            "explanation": str(
+                                patch_data.get("explanation", repair_patch["explanation"])
+                            ),
+                        },
+                    )
+                    await session._pause()
+
+    audit_referee_id = session.role_agent("referee")
+    if audit_referee_id is not None and session.budget.can_spend(
+        audit_referee_id, allow_reserve=False
+    ):
+        audit_referee = session.agents[audit_referee_id]
+        session._move_agent(
+            audit_referee_id,
+            ZoneId.COMPUTE_LAB,
+            "Auditing multi-prover verification logs",
+            "Inspecting SymPy, Cadabra2, and Lean 4 outputs for dimensional slips and broken symmetries.",
+        )
+        audit_digest = [
+            {
+                "proposal_id": p.proposal_id,
+                "title": p.title[:120],
+                "status": p.verification.status,
+                "repair_attempts": p.verification.repair_attempts,
+                "checks": [
+                    {
+                        "prover": c.prover,
+                        "status": c.status,
+                        "output": (c.stderr or c.stdout)[:240],
+                    }
+                    for c in p.verification.checks
+                ],
+            }
+            for p in active
+        ]
+        default_flags = [
+            f"{p.proposal_id} failed multi-prover verification: {(p.verification.stderr or 'unknown error')[:160]}"
+            for p in active
+            if p.verification.status == "FAILED"
+        ]
+        default_summary = (
+            f"Audited {len(active)} proposals: "
+            f"{sum(1 for p in active if p.verification.status == 'VERIFIED')} verified, "
+            f"{sum(1 for p in active if p.verification.status == 'UNAVAILABLE')} unavailable, "
+            f"{len(default_flags)} failed."
+        )
+        audit_fallback: dict[str, Any] = {
+            "fatal_flags": default_flags,
+            "summary": default_summary,
+        }
+        audit_data, _ = await session.llm.call_agent_json(
+            agent_id=audit_referee_id,
+            agent_Role_prompt=(
+                f"You are {audit_referee.profile.name}, {audit_referee.profile.role_title}."
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="Compute Lab Verification Audit",
+            user_prompt=build_phase2_audit_prompt(audit_digest),
+            fallback_payload=audit_fallback,
+            allow_reserve=False,
+        )
+        audit = coerce_payload(
+            audit_data,
+            AuditPayload,
+            audit_fallback,
+            context="phase2:referee_audit",
+        )
+        for flag in audit["fatal_flags"]:
+            cleaned_flag = str(flag).strip()
+            if cleaned_flag and cleaned_flag not in session.audit_flags:
+                session.audit_flags.append(cleaned_flag)
+        audit_referee.last_speech = str(audit["summary"])
+        session._emit(
+            "verification_audited",
+            {
+                "generation": session.generation,
+                "fatal_flags": list(audit["fatal_flags"]),
+                "summary": str(audit["summary"]),
+            },
+        )
+
+    session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
+
+
+def plan_debate_pairs(
+    session: DeliberationSession,
+    round_number: int,
+) -> list[tuple[str, Proposal, dict[str, Any]]]:
+    """Select (reviewer_id, target_proposal, fallback_template) pairs for a debate round."""
+    active = [p for p in session.proposals if not p.pruned]
+    if not active:
+        return []
+
+    if round_number == 1 and not session.llm.is_live_provider and session.is_preset_scenario:
+        planned: list[tuple[str, Proposal, dict[str, Any]]] = []
+        for ct in session._blueprint["critiques"]:
+            rev_id = ct["reviewer_id"]
+            if rev_id not in session.agents or not session.budget.can_spend(
+                rev_id, allow_reserve=False
+            ):
+                continue
+            target_prop = next(
+                (p for p in active if p.proposal_id == ct["target_proposal_id"]),
+                None,
+            )
+            if target_prop is not None:
+                planned.append((rev_id, target_prop, ct))
+        return planned
+
+    status_rank = {"VERIFIED": 3, "WARNING": 2, "PENDING": 1, "UNAVAILABLE": 1, "FAILED": 0}
+    critique_counts: dict[str, int] = {
+        p.proposal_id: sum(
+            1
+            for c in session.critiques
+            if c.generation == session.generation and c.target_proposal_id == p.proposal_id
+        )
+        for p in active
+    }
+    unresolved_counts: dict[str, int] = {
+        p.proposal_id: sum(
+            1
+            for c in session.critiques
+            if c.generation == session.generation
+            and c.target_proposal_id == p.proposal_id
+            and not c.resolved
+        )
+        for p in active
+    }
+    ranked_targets = sorted(
+        active,
+        key=lambda p: (
+            status_rank.get(p.verification.status, 0),
+            p.generation,
+            -critique_counts[p.proposal_id],
+        ),
+        reverse=True,
+    )
+    prior_pairs = {
+        (c.reviewer_id, c.target_proposal_id)
+        for c in session.critiques
+        if c.generation == session.generation
+    }
+
+    reviewer_order = sorted(
+        session.agents.keys(),
+        key=lambda aid: (
+            0 if session.agents[aid].profile.role == "referee"
+            or session.agents[aid].profile.home_zone == ZoneId.PODIUM
+            else 1 if session.agents[aid].profile.is_scholar
+            else 2
+        ),
+    )
+    planned_dynamic: list[tuple[str, Proposal, dict[str, Any]]] = []
+    selected_pairs: set[tuple[str, str]] = set()
+    max_pairs = 3
+
+    for rev_id in reviewer_order:
+        if len(planned_dynamic) >= max_pairs:
+            break
+        if not session.budget.can_spend(rev_id, allow_reserve=False):
+            continue
+        eligible = [p for p in ranked_targets if p.author_id != rev_id]
+        if not eligible:
+            continue
+
+        fresh = [
+            p
+            for p in eligible
+            if (rev_id, p.proposal_id) not in prior_pairs
+            and (rev_id, p.proposal_id) not in selected_pairs
+        ]
+        if fresh:
+            target = fresh[0]
+        else:
+            remaining = [p for p in eligible if (rev_id, p.proposal_id) not in selected_pairs]
+            pool = remaining or eligible
+            target = max(pool, key=lambda p: unresolved_counts[p.proposal_id])
+
+        selected_pairs.add((rev_id, target.proposal_id))
+        default_sev = "SYNTHESIS_IDEA" if session.agents[rev_id].profile.is_scholar else "MAJOR"
+        ct_fallback: dict[str, Any] = {
+            "reviewer_id": rev_id,
+            "target_proposal_id": target.proposal_id,
+            "target_step_number": target.steps[0].step_number if target.steps else 1,
+            "severity": default_sev,
+            "objection": (
+                f"Round {round_number} review of {target.proposal_id} "
+                f"({target.title[:80]}): audit limiting regimes and assumptions."
+            ),
+            "suggested_fix_latex": target.core_ansatz_latex,
+            "rebuttal": (
+                f"Acknowledged Round {round_number} review on {target.proposal_id}; "
+                "refining derivation."
+            ),
+            "resolved": False,
+        }
+        planned_dynamic.append((rev_id, target, ct_fallback))
+
+    return planned_dynamic
+
+
+async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
+    """Phase 3: Multi-round adversarial critiques and author rebuttals."""
+    session._set_phase(PhaseId.ADVERSARIAL_DEBATE)
+
+    b_max = session.budget.max_calls_per_agent
+    rounds = 1 if b_max < 12 else (2 if b_max < 60 else 3)
+
+    for r in range(1, rounds + 1):
+        for idx, (rev_id, target_prop, ct) in enumerate(plan_debate_pairs(session, r)):
+            if not session.budget.can_spend(rev_id, allow_reserve=False):
+                continue
+
+            reviewer = session.agents[rev_id]
+            rev_live = session.llm.is_live_for_agent(rev_id)
+            pre_rev_speech = "Auditing target proposal steps..." if rev_live else ct["objection"]
+            session._move_agent(
+                rev_id,
+                ZoneId.PODIUM,
+                f"Round {r} critique on {target_prop.proposal_id}",
+                pre_rev_speech,
+            )
+
+            compressed = json.dumps(session._blackboard_dict())
+            prior_for_target = [
+                {
+                    "round": c.round_number,
+                    "reviewer": c.reviewer_name,
+                    "step": c.target_step_number,
+                    "severity": c.severity,
+                    "objection": c.objection[:180],
+                    "resolved": c.resolved,
+                }
+                for c in session.critiques
+                if c.target_proposal_id == target_prop.proposal_id
+            ][-4:]
+            critique_prompt = build_critique_prompt(
+                compressed, target_prop, r, prior_for_target
+            )
+
+            if rev_live and not session.is_preset_scenario:
+                call_res = await session.llm.call_agent_json_ex(
+                    agent_id=rev_id,
+                    agent_Role_prompt=f"You are {reviewer.profile.name}, {reviewer.profile.role_title}.",
+                    phase=session.phase.value,
+                    generation=session.generation,
+                    purpose=f"Gen-{session.generation} Round-{r} Critique on {target_prop.proposal_id}",
+                    user_prompt=critique_prompt,
+                    fallback_payload=ct,
+                    allow_reserve=False,
+                )
+                if call_res.fallback_reason is not None:
+                    reviewer.status_text = "Critique skipped (provider fallback)"
+                    continue
+                raw_cdata = call_res.data
+            else:
+                raw_cdata, _ = await session.llm.call_agent_json(
+                    agent_id=rev_id,
+                    agent_Role_prompt=f"You are {reviewer.profile.name}, {reviewer.profile.role_title}.",
+                    phase=session.phase.value,
+                    generation=session.generation,
+                    purpose=f"Gen-{session.generation} Round-{r} Critique on {target_prop.proposal_id}",
+                    user_prompt=critique_prompt,
+                    fallback_payload=ct,
+                    allow_reserve=False,
+                )
+
+            cdata = coerce_payload(
+                raw_cdata, CritiquePayload, ct, context=f"critique:{target_prop.proposal_id}"
+            )
+            objection_text = str(cdata.get("objection", ct["objection"]))
+            severity_val = cdata.get("severity", ct["severity"])
+            resolved_flag = bool(cdata.get("resolved", ct["resolved"]))
+            if rev_live:
+                session._move_agent(
+                    rev_id,
+                    ZoneId.PODIUM,
+                    f"Posted Round {r} critique on {target_prop.proposal_id}",
+                    objection_text,
+                )
+
+            rebuttal_text = str(cdata.get("rebuttal", ct["rebuttal"]))
+            if (
+                target_prop.author_id != rev_id
+                and session.budget.can_spend(target_prop.author_id, allow_reserve=False)
+            ):
+                author = session.agents[target_prop.author_id]
+                author_live = session.llm.is_live_for_agent(target_prop.author_id)
+                pre_author_speech = (
+                    "Drafting technical rebuttal..." if author_live else rebuttal_text
+                )
+                session._move_agent(
+                    target_prop.author_id,
+                    ZoneId.PODIUM,
+                    f"Rebutting {reviewer.profile.name}",
+                    pre_author_speech,
+                )
+                reb_data, _ = await session.llm.call_agent_json(
+                    agent_id=target_prop.author_id,
+                    agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+                    phase=session.phase.value,
+                    generation=session.generation,
+                    purpose=f"Gen-{session.generation} Round-{r} Author Rebuttal for {target_prop.proposal_id}",
+                    user_prompt=build_rebuttal_prompt(target_prop, severity_val, objection_text),
+                    fallback_payload={"rebuttal": rebuttal_text, "resolved": resolved_flag},
+                    allow_reserve=False,
+                )
+                reb_data = coerce_payload(
+                    reb_data,
+                    RebuttalPayload,
+                    {"rebuttal": rebuttal_text, "resolved": resolved_flag},
+                    context=f"rebuttal:{target_prop.proposal_id}",
+                )
+                rebuttal_text = str(reb_data.get("rebuttal", rebuttal_text))
+                resolved_flag = bool(reb_data.get("resolved", resolved_flag))
+                if author_live:
+                    session._move_agent(
+                        target_prop.author_id,
+                        ZoneId.PODIUM,
+                        f"Rebutted {reviewer.profile.name}",
+                        rebuttal_text,
+                    )
+
+            critique = StepCritique(
+                critique_id=f"C-G{session.generation}-R{r}-{idx+1}",
+                generation=session.generation,
+                round_number=r,
+                reviewer_id=rev_id,
+                reviewer_name=reviewer.profile.name,
+                is_scholar_interjection=reviewer.profile.is_scholar,
+                target_proposal_id=target_prop.proposal_id,
+                target_step_number=int(cdata.get("target_step_number", ct["target_step_number"])),
+                severity=severity_val,
+                objection=objection_text,
+                suggested_fix_latex=str(
+                    cdata.get("suggested_fix_latex", ct["suggested_fix_latex"])
+                ),
+                rebuttal=rebuttal_text,
+                resolved=resolved_flag,
+            )
+            session.critiques.append(critique)
+            session._emit("critique_posted", {"critique": critique.model_dump()})
+            await session._pause()
+
+
+async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None:
+    """Phase 4: Apply verification penalties, tally non-self rubric ballots, and update MCTS."""
+    session._set_phase(PhaseId.REFEREE_GATE_VOTE)
+
+    active = [p for p in session.proposals if not p.pruned]
+
+    for prop in active:
+        if prop.verification.status == "FAILED":
+            prop.referee_gate_penalty = 3.5
+        elif prop.verification.status == "WARNING":
+            prop.referee_gate_penalty = 1.0
+        else:
+            prop.referee_gate_penalty = 0.0
+
+    compressed = json.dumps(session._blackboard_dict())
+
+    gen_votes: list[RubricVote] = []
+    for voter_id, voter in session.agents.items():
+        if not session.budget.can_spend(voter_id, allow_reserve=False):
+            continue
+
+        session._move_agent(
+            voter_id,
+            ZoneId.PODIUM,
+            "Scoring proposals on 4-axis rubric",
+            f"Submitting formal rubric evaluation for Generation {session.generation}.",
+        )
+        eligible_targets = [p for p in active if p.author_id != voter_id]
+        if not eligible_targets:
+            continue
+
+        default_ballot = {"ballots": [session._default_rubric_scores(p) for p in eligible_targets]}
+        vdata, _ = await session.llm.call_agent_json(
+            agent_id=voter_id,
+            agent_Role_prompt=f"You are {voter.profile.name}, {voter.profile.role_title}.",
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose=f"Gen-{session.generation} 4-Axis Rubric Ballot",
+            user_prompt=build_rubric_ballot_prompt(compressed, eligible_targets),
+            fallback_payload=default_ballot,
+            allow_reserve=False,
+        )
+
+        by_target = coerce_ballots(
+            vdata.get("ballots"),
+            {b["target_proposal_id"]: b for b in default_ballot["ballots"]},
+        )
+        for target in eligible_targets:
+            if target.author_id == voter_id:
+                continue
+            b = by_target.get(target.proposal_id, session._default_rubric_scores(target))
+            vote = RubricVote(
+                voter_id=voter_id,
+                voter_name=voter.profile.name,
+                target_proposal_id=target.proposal_id,
+                generation=session.generation,
+                mathematical_consistency=session._clamp_score(b.get("mathematical_consistency", 8.0)),
+                limiting_case_recovery=session._clamp_score(b.get("limiting_case_recovery", 8.0)),
+                empirical_compatibility=session._clamp_score(b.get("empirical_compatibility", 8.0)),
+                falsifiability=session._clamp_score(b.get("falsifiability", 8.0)),
+                rationale=str(b.get("rationale", "Evaluated on symbolic proof and limiting regimes.")),
+            )
+            session.votes.append(vote)
+            gen_votes.append(vote)
+        await session._pause()
+
+    leaderboard: list[dict[str, Any]] = []
+    bb_now = session._blackboard_dict()
+    for prop in active:
+        p_votes = [v for v in gen_votes if v.target_proposal_id == prop.proposal_id]
+        if p_votes:
+            raw_avg = sum(v.raw_total for v in p_votes) / len(p_votes)
+        elif prop.verification.status == "VERIFIED":
+            raw_avg = 8.5
+        elif prop.verification.status == "UNAVAILABLE":
+            raw_avg = 6.0
+        else:
+            raw_avg = 3.5
+        net_score = round(max(0.0, raw_avg - prop.referee_gate_penalty), 2)
+        prop.average_score = net_score
+        if prop.verification.status == "FAILED":
+            prop.pruned = True
+
+        nid = f"N-{prop.proposal_id}"
+        if nid in session.mcts.nodes:
+            session.mcts.update_node_from_proposal(nid, prop, bb_now)
+            if prop.proposal_id not in session._backpropagated_proposals or p_votes:
+                session.mcts.backpropagate(nid, compute_proposal_reward(prop))
+                session._backpropagated_proposals.add(prop.proposal_id)
+
+        leaderboard.append(
+            {
+                "proposal_id": prop.proposal_id,
+                "title": prop.title,
+                "author_name": prop.author_name,
+                "sympy_status": prop.verification.status,
+                "raw_average": round(raw_avg, 2),
+                "referee_penalty": prop.referee_gate_penalty,
+                "final_score": net_score,
+                "pruned": prop.pruned,
+            }
+        )
+
+    leaderboard.sort(key=lambda item: item["final_score"], reverse=True)
+    # A pruned or FAILED proposal can never win, even if it tops the (penalised) score table.
+    contenders = [
+        row for row in leaderboard if not row["pruned"] and row["sympy_status"] != "FAILED"
+    ]
+    if contenders:
+        session.winning_proposal_id = contenders[0]["proposal_id"]
+        top_prop = next(p for p in session.proposals if p.proposal_id == session.winning_proposal_id)
+        if (
+            session.generation >= 2
+            and top_prop.verification.status == "VERIFIED"
+            and top_prop.average_score >= 8.5
+        ):
+            session.converged = True
+    else:
+        session.winning_proposal_id = None
+
+    session._emit(
+        "vote_tallied",
+        {
+            "generation": session.generation,
+            "winning_proposal_id": session.winning_proposal_id,
+            "converged": session.converged,
+            "leaderboard": leaderboard,
+        },
+    )
+    session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
+
+
+async def run_next_generation_evolution(session: DeliberationSession) -> None:
+    """Standard linear Gen g+1 mutation (used when search_mode == 'standard')."""
+    theorist_id = session.role_agent("formal_theorist")
+    if theorist_id is None:
+        return
+    theorist = session.agents[theorist_id]
+    session._set_phase(PhaseId.GROUNDING_BRAINSTORM)
+
+    pid = f"P1-G{session.generation}"
+    parent_nid = (
+        f"N-{session.winning_proposal_id}"
+        if f"N-{session.winning_proposal_id}" in session.mcts.nodes
+        else "root"
+    )
+    parent_node = session.mcts.nodes.get(parent_nid)
+    synth_tpl = checkpoint_fallback_template(
+        session, parent_node, default_title=f"Generation {session.generation} Unified Framework"
+    )
+
+    compressed = json.dumps(session._blackboard_dict())
+    open_critiques = [
+        {
+            "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
+            "severity": c.severity,
+            "objection": c.objection[:200],
+        }
+        for c in session.critiques
+        if not c.resolved
+    ][-6:]
+
+    scholar_id = session.role_agent("scholar")
+    scholar_live = scholar_id is not None and session.llm.is_live_for_agent(scholar_id)
+    pre_scholar_speech = (
+        f"Designing Generation {session.generation} cross-derivation synthesis bridge..."
+        if scholar_live
+        else f"Bridging surviving derivations with worldsheet/replica corrections for Generation {session.generation}."
+    )
+    if scholar_id is not None:
+        session._move_agent(
+            scholar_id,
+            ZoneId.CHALKBOARD,
+            f"Co-designing Generation {session.generation} unified ansatz",
+            pre_scholar_speech,
+        )
+    bridge_data: dict[str, Any] | None = None
+    if scholar_id is not None and session.budget.can_spend(scholar_id, allow_reserve=False):
+        scholar_profile = session.agents[scholar_id].profile
+        bridge_fallback: dict[str, Any] = {
+            "bridge_idea": (
+                f"Unite top surviving Generation {session.generation - 1} derivations "
+                "while addressing open critiques."
+            ),
+            "suggested_ansatz_latex": "",
+        }
+        bridge_raw, _ = await session.llm.call_agent_json(
+            agent_id=scholar_id,
+            agent_Role_prompt=f"You are {scholar_profile.name}, {scholar_profile.role_title}.",
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose=f"Gen-{session.generation} Wildcard Synthesis Mutation",
+            user_prompt=(
+                f"Compressed Blackboard: {compressed}\n"
+                f"Open Unresolved Critiques: {json.dumps(open_critiques)}\n"
+                "Propose a hybrid bridge uniting top surviving Generation proposals and resolving "
+                "open objections. Return JSON: {bridge_idea, suggested_ansatz_latex}."
+            ),
+            fallback_payload=bridge_fallback,
+            allow_reserve=False,
+        )
+        bridge_data = coerce_payload(
+            bridge_raw,
+            BridgePayload,
+            bridge_fallback,
+            context=f"gen{session.generation}:scholar_bridge",
+        )
+        session.agents[scholar_id].last_speech = str(bridge_data["bridge_idea"])
+        if scholar_live:
+            session._move_agent(
+                scholar_id,
+                ZoneId.CHALKBOARD,
+                f"Proposed Gen-{session.generation} bridge",
+                str(bridge_data["bridge_idea"]),
+            )
+
+    theorist_live = session.llm.is_live_for_agent(theorist_id)
+    pre_theorist_speech = (
+        f"Synthesizing Generation {session.generation} unified framework ({pid})..."
+        if theorist_live
+        else f"Posting {synth_tpl['title']} ({pid}) incorporating Dr. Pauli's scale-crossover critique."
+    )
+    session._move_agent(
+        theorist_id,
+        ZoneId.CHALKBOARD,
+        f"Posting Generation {session.generation} unified framework",
+        pre_theorist_speech,
+    )
+
+    compressed = json.dumps(session._blackboard_dict())
+    bridge_section = ""
+    if bridge_data is not None:
+        bridge_section = (
+            f"Scholar Bridge Idea: {bridge_data['bridge_idea']}\n"
+            f"Suggested Bridge Ansatz: {bridge_data['suggested_ansatz_latex']}\n"
+        )
+    data, _ = await session.llm.call_agent_json(
+        agent_id=theorist_id,
+        agent_Role_prompt=f"You are {theorist.profile.name}, {theorist.profile.role_title}.",
+        phase=session.phase.value,
+        generation=session.generation,
+        purpose=f"Gen-{session.generation} Unified Proposal Synthesis",
+        user_prompt=(
+            f"Compressed Blackboard: {compressed}\n"
+            f"{bridge_section}"
+            "Synthesize an upgraded evolutionary proposal resolving open MAJOR critiques. "
+            "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
+            "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
+            f"{NO_FORMAT_INSTRUCTION}"
+        ),
+        fallback_payload=synth_tpl,
+        allow_reserve=False,
+    )
+
+    evolved = session._build_proposal_from_data(
+        proposal_id=pid,
+        author_id=theorist_id,
+        author_name=theorist.profile.name,
+        is_scholar=theorist.profile.is_scholar,
+        data=data,
+        tpl=synth_tpl,
+    )
+    if theorist_live:
+        session._move_agent(
+            theorist_id,
+            ZoneId.CHALKBOARD,
+            f"Posted {pid}",
+            f"Posted {evolved.title} ({pid}).",
+        )
+    session.proposals.append(evolved)
+    session.mcts.add_child_checkpoint(
+        node_id=f"N-{pid}",
+        parent_node_id=parent_nid,
+        branch_label=f"{pid}: {evolved.title[:56]}",
+        proposal=evolved,
+        author_id=theorist_id,
+        author_name=evolved.author_name,
+        blackboard_snapshot=session._blackboard_dict(),
+        prior_score=0.92,
+    )
+    session._emit("proposal_posted", {"proposal": evolved.model_dump()})
+    session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
+    await session._pause()
+
+
+async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> None:
+    """Produce Part I (ASD-STE100 Plain English) + Part II (Technical Physics Paper)."""
+    session._set_phase(PhaseId.SYNTHESIZE_PUBLISH)
+
+    best_mcts = session.mcts.best_verified_node()
+    if best_mcts and best_mcts.proposal_id:
+        session.winning_proposal_id = best_mcts.proposal_id
+
+    winner = session._select_winner()
+    session.winning_proposal_id = winner.proposal_id
+    g2_tpl = session._blueprint["gen2_refined_proposal"]
+    is_custom_live = (not session.is_preset_scenario) and session.llm.is_live_provider
+
+    if is_custom_live:
+        final_code = winner.verification.code
+        final_cdb = winner.verification.cadabra_code
+        final_lean = winner.verification.lean4_code
+        appendix_subject = winner.proposal_id
+        use_winner = winner.verification.status == "VERIFIED"
+    else:
+        use_winner = winner.verification.status == "VERIFIED" and (
+            winner.generation >= 2 or winner.proposal_id.startswith(("P-MCTS-", "P-FORK-"))
+        )
+        final_code = winner.verification.code if use_winner else g2_tpl["sympy_code"]
+        final_cdb = (
+            winner.verification.cadabra_code
+            if (use_winner and winner.verification.cadabra_code)
+            else g2_tpl.get("cadabra_code", "")
+        )
+        final_lean = (
+            winner.verification.lean4_code
+            if (use_winner and winner.verification.lean4_code)
+            else g2_tpl.get("lean4_code", "")
+        )
+        appendix_subject = winner.proposal_id if use_winner else "scenario-reference"
+
+    caveat_parts: list[str] = []
+    if session.benchmark_only_notice:
+        caveat_parts.append(session.benchmark_only_notice)
+    if winner.verification.status == "UNAVAILABLE":
+        caveat_parts.append(
+            "Verification sandbox unavailable; derivation was not checked."
+        )
+    elif winner.pruned or winner.verification.status == "FAILED":
+        caveat_parts.append(
+            "No proposal passed multi-prover verification; the highest-scoring proposal "
+            f"({winner.proposal_id}) is reported as a fallback and is NOT a verified result."
+        )
+    if not is_custom_live and not use_winner and final_code != winner.verification.code:
+        caveat_parts.append(
+            f"Winning proposal {winner.proposal_id} is not a verified generation-2/MCTS derivation, "
+            "so this appendix verifies the scenario reference derivation instead of the winner's own code."
+        )
+
+    final_verif = await session._run_verification(
+        final_code, final_cdb, final_lean, 5.0, 0, None
+    )
+    if (
+        not is_custom_live
+        and final_verif.status not in ("VERIFIED", "UNAVAILABLE")
+        and bool(g2_tpl["sympy_code"])
+        and g2_tpl["sympy_code"] != final_code
+    ):
+        appendix_subject = "scenario-reference"
+        caveat_parts.append(
+            f"The final verification of winning proposal {winner.proposal_id} did not pass "
+            f"({final_verif.status}); this appendix verifies the scenario reference derivation "
+            "instead and does NOT validate the winner's own derivation."
+        )
+        final_verif = await session._run_verification(
+            g2_tpl["sympy_code"],
+            g2_tpl.get("cadabra_code", ""),
+            g2_tpl.get("lean4_code", ""),
+            5.0,
+            0,
+            None,
+        )
+
+    comp_id = session.role_agent("computational")
+    if comp_id is not None and session.budget.can_spend(comp_id, allow_reserve=True):
+        comp_agent = session.agents[comp_id]
+        session._move_agent(
+            comp_id,
+            ZoneId.COMPUTE_LAB,
+            "Reviewing final publication multi-prover verification",
+            f"Reviewing final SymPy, Cadabra2, and Lean 4 outputs ({final_verif.status}) for {appendix_subject}.",
+        )
+        verif_digest = {
+            "subject": appendix_subject,
+            "status": final_verif.status,
+            "checks": [
+                {
+                    "prover": c.prover,
+                    "engine": c.engine_used,
+                    "status": c.status,
+                    "output": (c.stdout or c.stderr)[:240],
+                }
+                for c in final_verif.checks
+            ],
+            "stdout": final_verif.stdout[:300],
+            "stderr": final_verif.stderr[:300],
+        }
+        comp_fallback: dict[str, Any] = {
+            "verified": final_verif.status == "VERIFIED",
+            "summary": f"Final multi-prover suite status: {final_verif.status}.",
+        }
+        comp_data, _ = await session.llm.call_agent_json(
+            agent_id=comp_id,
+            agent_Role_prompt=f"You are {comp_agent.profile.name}, {comp_agent.profile.role_title}.",
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="Phase-5 Publication Appendix Multi-Prover Sign-off",
+            user_prompt=(
+                f"Final Verification Digest: {json.dumps(verif_digest)}\n"
+                "Confirm whether the final verification outputs support the publication appendix. "
+                "Return JSON: {verified (bool), summary (str)}."
+            ),
+            fallback_payload=comp_fallback,
+            allow_reserve=True,
+        )
+        comp_summary = (
+            str(comp_data.get("summary", "")).strip()
+            or str(comp_fallback["summary"])
+        )
+        comp_agent.last_speech = comp_summary
+        session._emit(
+            "final_verification_signed_off",
+            {
+                "subject": appendix_subject,
+                "status": final_verif.status,
+                "verified": bool(comp_data.get("verified", comp_fallback["verified"])),
+                "summary": comp_summary,
+            },
+        )
+
+    ste_fallback = (
+        build_custom_ste100_fallback(session, winner, final_verif)
+        if is_custom_live
+        else session._blueprint["ste100_report"]
+    )
+    ste100_md = ste_fallback
+    ste_drafter = session.role_agent("phenomenologist", spendable=True, allow_reserve=True)
+    if ste_drafter is not None:
+        drafter_profile = session.agents[ste_drafter].profile
+        session._move_agent(
+            ste_drafter,
+            ZoneId.CHALKBOARD,
+            "Authoring ASD-STE100 Plain Technical English report",
+            "Writing Part I in strict ASD-STE100 Simplified Technical English (short active sentences, zero undefined jargon).",
+        )
+        compressed = json.dumps(session._blackboard_dict())
+        ste_call = await session.llm.call_agent_json_ex(
+            agent_id=ste_drafter,
+            agent_Role_prompt=(
+                f"You are {drafter_profile.name}. Write strictly in ASD-STE100 Simplified Technical English: "
+                "one thought per sentence, active voice, max 20 words per sentence, clear everyday technical words."
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="Phase-5 Part I ASD-STE100 Plain English Report",
+            user_prompt=(
+                f"Blackboard: {compressed}\nWinning Proposal: {winner.title}\n"
+                "Return JSON: {ste100_markdown}"
+            ),
+            fallback_payload={"ste100_markdown": ste_fallback},
+            allow_reserve=True,
+        )
+        raw_ste = ste_call.data.get("ste100_markdown")
+        if is_custom_live and (
+            ste_call.fallback_reason is not None
+            or not isinstance(raw_ste, str)
+            or not raw_ste.strip()
+        ):
+            ste100_md = ste_fallback
+            caveat_parts.append(
+                "Part I (ASD-STE100) was assembled from session state because live drafting failed "
+                f"({ste_call.fallback_reason or 'invalid output'})."
+            )
+        elif isinstance(raw_ste, str) and raw_ste.strip():
+            ste100_md = raw_ste
+    elif is_custom_live:
+        caveat_parts.append(
+            "Part I (ASD-STE100) was assembled from session state because no drafter had remaining budget."
+        )
+    await session._pause()
+
+    paper_fallback = (
+        build_custom_paper_fallback(session, winner, final_verif)
+        if is_custom_live
+        else session._blueprint["technical_paper"]
+    )
+    default_title = winner.title if is_custom_live else g2_tpl["title"]
+    tech_paper_md = paper_fallback
+    report_title = default_title
+    paper_theorist_id = session.role_agent("formal_theorist")
+    if paper_theorist_id is not None and session.budget.can_spend(
+        paper_theorist_id, allow_reserve=True
+    ):
+        paper_theorist = session.agents[paper_theorist_id]
+        session._move_agent(
+            paper_theorist_id,
+            ZoneId.CHALKBOARD,
+            "Authoring Full Technical Physics Paper & LaTeX derivations",
+            "Compiling Part II manuscript with complete governing equations, step-by-step derivations, and arXiv references.",
+        )
+        compressed = json.dumps(session._blackboard_dict())
+        paper_call = await session.llm.call_agent_json_ex(
+            agent_id=paper_theorist_id,
+            agent_Role_prompt=(
+                f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title} "
+                "authoring a rigorous theoretical physics paper."
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="Phase-5 Part II Full Technical Physics Paper",
+            user_prompt=(
+                f"Blackboard: {compressed}\nWinning Proposal: {winner.model_dump_json()}\n"
+                "Return JSON: {title, technical_paper_markdown}"
+            ),
+            fallback_payload={
+                "title": default_title,
+                "technical_paper_markdown": paper_fallback,
+            },
+            allow_reserve=True,
+        )
+        raw_paper = paper_call.data.get("technical_paper_markdown")
+        raw_title = paper_call.data.get("title")
+        if is_custom_live and (
+            paper_call.fallback_reason is not None
+            or not isinstance(raw_paper, str)
+            or not raw_paper.strip()
+        ):
+            tech_paper_md = paper_fallback
+            report_title = default_title
+            caveat_parts.append(
+                "Part II (Technical Paper) was assembled from session state because live drafting failed "
+                f"({paper_call.fallback_reason or 'invalid output'})."
+            )
+        else:
+            if isinstance(raw_paper, str) and raw_paper.strip():
+                tech_paper_md = raw_paper
+            if isinstance(raw_title, str) and raw_title.strip():
+                report_title = raw_title.strip()
+    elif is_custom_live:
+        caveat_parts.append(
+            "Part II (Technical Paper) was assembled from session state because the formal "
+            "theorist had no remaining budget."
+        )
+
+    signoff_referee_id = session.role_agent("referee")
+    if signoff_referee_id is not None and session.budget.can_spend(
+        signoff_referee_id, allow_reserve=True
+    ):
+        signoff_referee = session.agents[signoff_referee_id]
+        session._move_agent(
+            signoff_referee_id,
+            ZoneId.CHALKBOARD,
+            "Signing off validity boundaries on final manuscript",
+            "Reviewing manuscript validity boundaries, caveats, and verification status.",
+        )
+        manuscript_digest = {
+            "title": report_title,
+            "winning_proposal_id": winner.proposal_id,
+            "final_verification_status": final_verif.status,
+            "ste100_excerpt": ste100_md[:600],
+            "technical_paper_excerpt": tech_paper_md[:800],
+            "unresolved_critiques": [
+                {
+                    "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
+                    "severity": c.severity,
+                    "objection": c.objection[:180],
+                }
+                for c in session.critiques
+                if not c.resolved
+            ][-6:],
+        }
+        signoff_fallback: dict[str, Any] = {
+            "approved": final_verif.status == "VERIFIED",
+            "caveats": [],
+        }
+        signoff_raw, _ = await session.llm.call_agent_json(
+            agent_id=signoff_referee_id,
+            agent_Role_prompt=(
+                f"You are {signoff_referee.profile.name}, {signoff_referee.profile.role_title}."
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="Phase-5 Final Referee Sign-off",
+            user_prompt=(
+                f"Manuscript Digest: {json.dumps(manuscript_digest)}\n"
+                "Confirm validity boundaries and list any explicit caveats required for this manuscript. "
+                "Return JSON: {approved (bool), caveats (list[str])}."
+            ),
+            fallback_payload=signoff_fallback,
+            allow_reserve=True,
+        )
+        signoff = coerce_payload(
+            signoff_raw,
+            SignoffPayload,
+            signoff_fallback,
+            context="phase5:referee_signoff",
+        )
+        ref_caveats = [str(c).strip() for c in signoff["caveats"] if str(c).strip()]
+        if ref_caveats:
+            for cav in ref_caveats:
+                if cav not in caveat_parts:
+                    caveat_parts.append(cav)
+            bullets = "\n".join(f"- {cav}" for cav in ref_caveats)
+            tech_paper_md = f"{tech_paper_md.rstrip()}\n\n### Referee Sign-Off Caveats\n{bullets}\n"
+            status_word = "approved" if signoff["approved"] else "conditional"
+            signoff_referee.last_speech = (
+                f"Referee sign-off ({status_word}): {'; '.join(ref_caveats)[:220]}"
+            )
+        else:
+            signoff_referee.last_speech = (
+                "Verified validity boundaries, limiting cases, and STE-100 clarity."
+                if signoff["approved"]
+                else "Referee sign-off completed with reservations."
+            )
+        session._emit(
+            "manuscript_signed_off",
+            {"approved": bool(signoff["approved"]), "caveats": ref_caveats},
+        )
+
+    appendix_caveat = " ".join(p.strip() for p in caveat_parts if p.strip())
+
+    session.report = DualFormatReport(
+        title=report_title,
+        winning_proposal_id=winner.proposal_id,
+        contributors=[a.profile.name for a in session.agents.values()],
+        generations_completed=session.generation,
+        total_llm_calls_used=session.budget.total_calls_used,
+        ste100_plain_english_markdown=ste100_md,
+        technical_paper_markdown=tech_paper_md,
+        final_verification=final_verif,
+        final_verification_subject=appendix_subject,
+        final_verification_caveat=appendix_caveat,
+        decorrelation=session.llm.decorrelation_summary,
+    )
+    session._emit("synthesis_ready", {"report": session.report.model_dump()})
+    await session._pause()
+
+    session._set_phase(PhaseId.COMPLETED)
+    session._emit(
+        "session_completed",
+        {
+            "winning_proposal_id": session.winning_proposal_id,
+            "generations_completed": session.generation,
+            "total_calls_used": session.budget.total_calls_used,
+        },
+    )

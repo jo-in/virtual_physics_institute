@@ -1,0 +1,330 @@
+"""Hard deterministic per-agent LLM call budget and USD cost enforcement (BudgetGuard)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Approximate USD rates per 1M tokens: (input_per_1m, output_per_1m).
+# Override or extend via VPI_MODEL_PRICING_JSON.
+DEFAULT_MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "benchmark": (0.0, 0.0),
+    "ollama": (0.0, 0.0),
+    "gemini-2.5-pro": (1.25, 10.0),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "claude-opus": (15.0, 75.0),
+    "claude-sonnet": (3.0, 15.0),
+    "claude-3-7-sonnet": (3.0, 15.0),
+    "gpt-4o": (2.50, 10.0),
+    "gpt-4o-mini": (0.15, 0.60),
+    "o3": (10.0, 40.0),
+    "o4-mini": (1.10, 4.40),
+    "deepseek-reasoner": (0.55, 2.19),
+    "deepseek-chat": (0.27, 1.10),
+}
+_DEFAULT_PAID_PRICING = (2.0, 8.0)
+
+
+def _custom_pricing_table() -> dict[str, tuple[float, float]]:
+    raw = os.environ.get("VPI_MODEL_PRICING_JSON", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("Invalid VPI_MODEL_PRICING_JSON; ignoring custom pricing overrides")
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, tuple[float, float]] = {}
+    for k, v in parsed.items():
+        key = str(k).lower().strip()
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            try:
+                out[key] = (max(0.0, float(v[0])), max(0.0, float(v[1])))
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(v, dict):
+            try:
+                out[key] = (
+                    max(0.0, float(v.get("input", 0.0))),
+                    max(0.0, float(v.get("output", 0.0))),
+                )
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _lookup_pricing(provider: str, model: str) -> tuple[float, float]:
+    custom = _custom_pricing_table()
+    m = (model or "").lower().strip()
+    p = (provider or "").lower().strip()
+    if m in custom:
+        return custom[m]
+    for prefix, rates in custom.items():
+        if m.startswith(prefix):
+            return rates
+    if p in custom:
+        return custom[p]
+    if p in {"benchmark", "ollama"}:
+        return (0.0, 0.0)
+    if m in DEFAULT_MODEL_PRICING_USD_PER_1M:
+        return DEFAULT_MODEL_PRICING_USD_PER_1M[m]
+    for prefix, rates in DEFAULT_MODEL_PRICING_USD_PER_1M.items():
+        if m.startswith(prefix):
+            return rates
+    return _DEFAULT_PAID_PRICING
+
+
+def estimate_cost_usd(
+    provider: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> float:
+    """Estimate USD spend from token counts using configured or default pricing."""
+    pt = max(0, int(prompt_tokens))
+    ct = max(0, int(completion_tokens))
+    if pt == 0 and ct == 0:
+        return 0.0
+    in_rate, out_rate = _lookup_pricing(provider, model)
+    return round(((pt * in_rate) + (ct * out_rate)) / 1_000_000.0, 8)
+
+
+class QuotaExhaustedError(RuntimeError):
+    """Raised when an agent attempts to exceed its equal LLM call quota B or USD cap."""
+
+
+class ReserveProtectedError(QuotaExhaustedError):
+    """Raised when an exploratory turn tries to dip into an agent's closing reserve."""
+
+
+@dataclass(frozen=True)
+class BudgetRecord:
+    agent_id: str
+    call_number: int
+    max_calls: int
+    remaining_calls: int
+    generation: int
+    phase: str
+    purpose: str
+    provider: str = "benchmark"
+    model: str = "benchmark-sim"
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+class BudgetGuard:
+    """Enforces an identical hard LLM call cap `B` across every agent and optional USD cap."""
+
+    def __init__(
+        self,
+        agent_ids: list[str],
+        max_calls_per_agent: int = 25,
+        closing_reserve: int = 1,
+        on_consume: Callable[[BudgetRecord], None] | None = None,
+        max_usd_budget: float | None = None,
+    ) -> None:
+        if max_calls_per_agent < 4:
+            raise ValueError("max_calls_per_agent must be at least 4.")
+        if closing_reserve < 0 or closing_reserve >= max_calls_per_agent:
+            raise ValueError("closing_reserve must satisfy 0 <= reserve < max_calls_per_agent.")
+        if max_usd_budget is not None and max_usd_budget <= 0:
+            raise ValueError("max_usd_budget must be positive when set.")
+
+        self._max_calls = max_calls_per_agent
+        self._closing_reserve = closing_reserve
+        self._max_usd_budget = float(max_usd_budget) if max_usd_budget is not None else None
+        self._used: dict[str, int] = {aid: 0 for aid in agent_ids}
+        self._ledger: list[BudgetRecord] = []
+        self._on_consume = on_consume
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
+        self._total_cost_usd = 0.0
+
+    @property
+    def max_calls_per_agent(self) -> int:
+        return self._max_calls
+
+    @property
+    def closing_reserve(self) -> int:
+        return self._closing_reserve
+
+    @property
+    def max_usd_budget(self) -> float | None:
+        return self._max_usd_budget
+
+    @property
+    def total_prompt_tokens(self) -> int:
+        return self._prompt_tokens
+
+    @property
+    def total_completion_tokens(self) -> int:
+        return self._completion_tokens
+
+    @property
+    def total_cost_usd(self) -> float:
+        return round(self._total_cost_usd, 8)
+
+    @property
+    def total_calls_used(self) -> int:
+        return sum(self._used.values())
+
+    @property
+    def total_session_capacity(self) -> int:
+        return self._max_calls * len(self._used)
+
+    @property
+    def ledger(self) -> list[BudgetRecord]:
+        return list(self._ledger)
+
+    def cost_summary(self) -> dict[str, Any]:
+        return {
+            "prompt_tokens": self._prompt_tokens,
+            "completion_tokens": self._completion_tokens,
+            "total_tokens": self._prompt_tokens + self._completion_tokens,
+            "estimated_cost_usd": round(self._total_cost_usd, 6),
+            "max_usd_budget": self._max_usd_budget,
+        }
+
+    def used(self, agent_id: str) -> int:
+        self._validate_agent(agent_id)
+        return self._used[agent_id]
+
+    def remaining(self, agent_id: str) -> int:
+        self._validate_agent(agent_id)
+        return self._max_calls - self._used[agent_id]
+
+    def can_spend(self, agent_id: str, allow_reserve: bool = False) -> bool:
+        self._validate_agent(agent_id)
+        if self._max_usd_budget is not None and self._total_cost_usd >= self._max_usd_budget:
+            return False
+        cap = self._max_calls if allow_reserve else (self._max_calls - self._closing_reserve)
+        return self._used[agent_id] < cap
+
+    def prompt_header(self, agent_id: str, generation: int) -> str:
+        rem = self.remaining(agent_id)
+        used = self.used(agent_id)
+        return (
+            f"[LLM CALL BUDGET: {used}/{self._max_calls} used | {rem} remaining | "
+            f"Generation {generation}]"
+        )
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        return {
+            aid: {
+                "used": used,
+                "max": self._max_calls,
+                "remaining": self._max_calls - used,
+            }
+            for aid, used in self._used.items()
+        }
+
+    def consume(
+        self,
+        agent_id: str,
+        phase: str,
+        generation: int,
+        purpose: str,
+        allow_reserve: bool = False,
+        provider: str = "benchmark",
+        model: str = "benchmark-sim",
+    ) -> BudgetRecord:
+        """Atomically consume 1 LLM call for `agent_id` or raise QuotaExhaustedError."""
+        self._validate_agent(agent_id)
+        if self._max_usd_budget is not None and self._total_cost_usd >= self._max_usd_budget:
+            raise QuotaExhaustedError(
+                f"Session reached hard USD cost budget (${self._total_cost_usd:.4f} >= "
+                f"${self._max_usd_budget:.4f})."
+            )
+        current = self._used[agent_id]
+
+        if current >= self._max_calls:
+            raise QuotaExhaustedError(
+                f"Agent '{agent_id}' has exhausted its hard quota of {self._max_calls} LLM calls."
+            )
+
+        exploratory_cap = self._max_calls - self._closing_reserve
+        if not allow_reserve and current >= exploratory_cap:
+            raise ReserveProtectedError(
+                f"Agent '{agent_id}' reached closing reserve ({current}/{self._max_calls} used; "
+                f"{self._closing_reserve} reserved for final voting/publication)."
+            )
+
+        new_count = current + 1
+        self._used[agent_id] = new_count
+        record = BudgetRecord(
+            agent_id=agent_id,
+            call_number=new_count,
+            max_calls=self._max_calls,
+            remaining_calls=self._max_calls - new_count,
+            generation=generation,
+            phase=phase,
+            purpose=purpose,
+            provider=provider,
+            model=model,
+        )
+        self._ledger.append(record)
+        if self._on_consume is not None:
+            self._on_consume(record)
+        return record
+
+    def record_usage(
+        self,
+        record: BudgetRecord,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> BudgetRecord:
+        """Attach measured token usage & USD cost to a consumed `BudgetRecord`."""
+        pt = max(0, int(prompt_tokens))
+        ct = max(0, int(completion_tokens))
+        cost = estimate_cost_usd(record.provider, record.model, pt, ct)
+        updated = replace(
+            record,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            estimated_cost_usd=cost,
+        )
+        for idx in range(len(self._ledger) - 1, -1, -1):
+            cur = self._ledger[idx]
+            if cur.agent_id == record.agent_id and cur.call_number == record.call_number:
+                self._prompt_tokens += pt - cur.prompt_tokens
+                self._completion_tokens += ct - cur.completion_tokens
+                self._total_cost_usd += cost - cur.estimated_cost_usd
+                self._ledger[idx] = updated
+                break
+        return updated
+
+    def restore_from_ledger(self, records: list[BudgetRecord]) -> None:
+        """Rehydrate exact per-agent quota usage and token/USD totals from persisted ledger."""
+        for aid in self._used:
+            self._used[aid] = 0
+        self._ledger.clear()
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
+        self._total_cost_usd = 0.0
+
+        for rec in records:
+            self._validate_agent(rec.agent_id)
+            if self._used[rec.agent_id] + 1 > self._max_calls:
+                raise QuotaExhaustedError(
+                    f"Persisted ledger for '{rec.agent_id}' exceeds hard quota {self._max_calls}."
+                )
+            self._used[rec.agent_id] = rec.call_number
+            self._prompt_tokens += max(0, rec.prompt_tokens)
+            self._completion_tokens += max(0, rec.completion_tokens)
+            self._total_cost_usd += max(0.0, rec.estimated_cost_usd)
+            self._ledger.append(rec)
+
+    def _validate_agent(self, agent_id: str) -> None:
+        if agent_id not in self._used:
+            raise KeyError(f"Unknown agent_id '{agent_id}'.")

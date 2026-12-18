@@ -1,0 +1,370 @@
+"""Starlette-based verification sandbox HTTP service (vpi-sandbox)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import random
+import signal
+import socket
+import ssl
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from backend.provers.cadabra_prover import run_cadabra_verification
+from backend.provers.lean4_prover import run_lean4_verification
+from backend.provers.sandbox import is_native_verifier_request
+from backend.provers.suite import detect_prover_toolchains
+from backend.provers.sympy_prover import run_sympy_check
+
+logger = logging.getLogger("sandbox_service")
+
+MAX_BODY_BYTES = 192 * 1024  # 192 KiB
+MAX_CODE_CHARS = 40_000
+
+_AUTH_TOKEN: bytes | None = None
+_ACTIVE_REQUESTS = 0
+_ACTIVE_NATIVE_REQUESTS = 0
+_TOTAL_REQUESTS = 0
+_MAX_REQUESTS_THRESHOLD = 0
+_DRAINING = False
+
+
+def _apply_prctl_dumpable() -> None:
+    """Disable ptrace / proc dumpable on Linux so child processes cannot inspect memory/env."""
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            PR_SET_DUMPABLE = 19
+            libc.prctl(PR_SET_DUMPABLE, 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
+
+
+def _init_security_and_auth() -> None:
+    """Initialize security sandbox flags and read/scrub token from environment."""
+    global _AUTH_TOKEN, _MAX_REQUESTS_THRESHOLD
+
+    os.environ["VPI_VERIFIER_MODE"] = "subprocess"
+    _apply_prctl_dumpable()
+
+    is_prod = os.environ.get("VPI_ENV", "").strip().lower() == "production"
+
+    token_str = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN", "").strip()
+    token_file = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN_FILE", "").strip()
+
+    if not token_str and token_file:
+        p = Path(token_file)
+        if p.is_file():
+            token_str = p.read_text().strip()
+
+    if token_str:
+        _AUTH_TOKEN = token_str.encode("utf-8")
+    else:
+        _AUTH_TOKEN = None
+
+    if is_prod and not _AUTH_TOKEN:
+        raise RuntimeError(
+            "VPI_SANDBOX_AUTH_TOKEN or VPI_SANDBOX_AUTH_TOKEN_FILE is required when VPI_ENV=production."
+        )
+
+    tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip()
+    tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip()
+    allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
+
+    if is_prod and not (tls_cert and tls_key) and not allow_insecure:
+        raise RuntimeError(
+            "TLS is required for sandbox service in production unless VPI_ALLOW_INSECURE_VERIFIER_URL=1."
+        )
+
+    max_reqs = int(os.environ.get("VPI_SANDBOX_MAX_REQUESTS", "0"))
+    if max_reqs > 0:
+        # +/- 10% jitter
+        _MAX_REQUESTS_THRESHOLD = int(max_reqs * random.uniform(0.9, 1.1))  # nosec B311
+    else:
+        _MAX_REQUESTS_THRESHOLD = 0
+
+
+class VerifyRequestBody(BaseModel):
+    prover: Literal["sympy", "cadabra2", "lean4"]
+    code: str = Field(max_length=MAX_CODE_CHARS)
+    timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
+    require_assertion: bool = False
+
+
+async def healthz_endpoint(_request: Request) -> Response:
+    """Unauthenticated health probe endpoint."""
+    if _DRAINING:
+        return JSONResponse({"status": "draining"}, status_code=503)
+    return JSONResponse({"status": "ok"}, status_code=200)
+
+
+def _check_auth(request: Request) -> bool:
+    if _AUTH_TOKEN is None:
+        return True
+    header_val = request.headers.get("X-Sandbox-Token", "").encode("utf-8", errors="replace")
+    return hmac.compare_digest(_AUTH_TOKEN, header_val)
+
+
+async def toolchains_endpoint(request: Request) -> Response:
+    """Toolchain inventory endpoint."""
+    if not _check_auth(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+    tcs = detect_prover_toolchains()
+    clean_tcs = {}
+    for name, spec in tcs.items():
+        entry = dict(spec)
+        entry.pop("executable", None)
+        entry["isolation"] = "remote-container"
+        clean_tcs[name] = entry
+    return JSONResponse({"toolchains": clean_tcs})
+
+
+async def verify_endpoint(request: Request) -> Response:
+    """Execute isolated verification request."""
+    global _ACTIVE_REQUESTS, _ACTIVE_NATIVE_REQUESTS, _TOTAL_REQUESTS, _DRAINING
+
+    if _DRAINING:
+        return JSONResponse(
+            {"error": "Service is draining"}, status_code=503, headers={"Retry-After": "1"}
+        )
+
+    if not _check_auth(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+    # Check content length
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > MAX_BODY_BYTES:
+                return JSONResponse({"error": "Payload too large"}, status_code=413)
+        except ValueError:
+            pass
+
+    # Read streamed body up to cap
+    body_chunks = bytearray()
+    async for chunk in request.stream():
+        body_chunks.extend(chunk)
+        if len(body_chunks) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "Payload too large"}, status_code=413)
+
+    try:
+        body_data = json.loads(body_chunks.decode("utf-8"))
+        req = VerifyRequestBody.model_validate(body_data)
+    except Exception as exc:
+        return JSONResponse({"error": f"Invalid verification request: {exc}"}, status_code=400)
+
+    max_concurrent = int(os.environ.get("VPI_SANDBOX_MAX_CONCURRENT", "4"))
+    max_concurrent_native = int(os.environ.get("VPI_SANDBOX_MAX_CONCURRENT_NATIVE", "1"))
+
+    is_native = is_native_verifier_request(req.prover, req.code)
+
+    # Atomic counter check (no await between check and increment)
+    if is_native:
+        if _ACTIVE_NATIVE_REQUESTS >= max_concurrent_native:
+            return JSONResponse(
+                {"error": "Sandbox saturated (native)"},
+                status_code=503,
+                headers={"Retry-After": "1"},
+            )
+        _ACTIVE_NATIVE_REQUESTS += 1
+    else:
+        if _ACTIVE_REQUESTS >= max_concurrent:
+            return JSONResponse(
+                {"error": "Sandbox saturated"},
+                status_code=503,
+                headers={"Retry-After": "1"},
+            )
+        _ACTIVE_REQUESTS += 1
+
+    _TOTAL_REQUESTS += 1
+    req_id = uuid.uuid4().hex[:8]
+    code_sha = hashlib.sha256(req.code.encode("utf-8")).hexdigest()[:16]
+    started = time.perf_counter()
+
+    try:
+        if req.prover == "sympy":
+            result = await asyncio.to_thread(
+                run_sympy_check, req.code, timeout_seconds=req.timeout_seconds
+            )
+        elif req.prover == "cadabra2":
+            result = await asyncio.to_thread(
+                run_cadabra_verification, req.code, timeout_seconds=req.timeout_seconds
+            )
+        elif req.prover == "lean4":
+            result = await asyncio.to_thread(
+                run_lean4_verification, req.code, timeout_seconds=req.timeout_seconds
+            )
+        else:
+            return JSONResponse({"error": f"Unsupported prover: {req.prover}"}, status_code=400)
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.info(
+            "Verify completed",
+            extra={
+                "request_id": req_id,
+                "prover": req.prover,
+                "code_len": len(req.code),
+                "code_sha256": code_sha,
+                "status": result.status,
+                "duration_ms": round(elapsed_ms, 2),
+            },
+        )
+        return JSONResponse(result.model_dump())
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Internal verification failure: %s",
+            exc,
+            extra={
+                "request_id": req_id,
+                "prover": req.prover,
+                "code_len": len(req.code),
+                "code_sha256": code_sha,
+            },
+        )
+        return JSONResponse({"error": "Internal sandbox error"}, status_code=500)
+    finally:
+        if is_native:
+            _ACTIVE_NATIVE_REQUESTS -= 1
+        else:
+            _ACTIVE_REQUESTS -= 1
+
+        if _MAX_REQUESTS_THRESHOLD > 0 and _TOTAL_REQUESTS >= _MAX_REQUESTS_THRESHOLD and not _DRAINING:
+            logger.info(
+                "Sandbox request threshold reached (%d/%d); initiating graceful self-recycle",
+                _TOTAL_REQUESTS,
+                _MAX_REQUESTS_THRESHOLD,
+            )
+            _DRAINING = True
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to send SIGTERM for self-recycle: %s", exc)
+
+
+def create_app() -> Starlette:
+    """Create Starlette ASGI application for the main sandbox listener."""
+    routes = [
+        Route("/healthz", healthz_endpoint, methods=["GET"]),
+        Route("/toolchains", toolchains_endpoint, methods=["GET"]),
+        Route("/v1/verify", verify_endpoint, methods=["POST"]),
+    ]
+    return Starlette(routes=routes)
+
+
+def create_health_app() -> Starlette:
+    """Create Starlette ASGI application for loopback-only health listener."""
+    routes = [
+        Route("/healthz", healthz_endpoint, methods=["GET"]),
+    ]
+    return Starlette(routes=routes)
+
+
+def run_healthcheck_cli() -> int:
+    """Execute CLI healthcheck testing loopback health endpoint and main TCP port."""
+    health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
+    main_port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
+
+    # 1. Probe loopback health HTTP endpoint
+    try:
+        url = f"http://127.0.0.1:{health_port}/healthz"
+        req = urllib.request.Request(url, headers={"User-Agent": "vpi-sandbox-healthcheck"})  # nosec B310
+        with urllib.request.urlopen(req, timeout=3.0) as resp:  # nosec B310
+            if resp.status != 200:
+                print(f"Healthcheck HTTP failed with status {resp.status}", file=sys.stderr)
+                return 1
+    except Exception as exc:
+        print(f"Healthcheck HTTP probe failed: {exc}", file=sys.stderr)
+        return 1
+
+    # 2. Check main listener accepts TCP connections
+    try:
+        with socket.create_connection(("127.0.0.1", main_port), timeout=3.0):
+            pass
+    except Exception as exc:
+        print(f"Healthcheck TCP probe to main port {main_port} failed: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+async def serve() -> None:
+    """Start main and loopback health Uvicorn servers concurrently."""
+    import uvicorn
+
+    _init_security_and_auth()
+
+    # Pre-import sympy to ensure toolchain is functional before accepting traffic
+    import sympy  # type: ignore[import-untyped] # noqa: F401
+
+    host = os.environ.get("VPI_SANDBOX_HOST", "0.0.0.0")  # nosec B104
+    port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
+    health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
+
+    tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip() or None
+    tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip() or None
+    tls_ca = os.environ.get("VPI_SANDBOX_TLS_CLIENT_CA_FILE", "").strip() or None
+
+    ssl_cert_reqs = ssl.CERT_REQUIRED if tls_ca else ssl.CERT_NONE
+
+    main_app = create_app()
+    health_app = create_health_app()
+
+    main_config = uvicorn.Config(
+        main_app,
+        host=host,
+        port=port,
+        ssl_certfile=tls_cert,
+        ssl_keyfile=tls_key,
+        ssl_ca_certs=tls_ca,
+        ssl_cert_reqs=ssl_cert_reqs,
+        ssl_version=ssl.PROTOCOL_TLS_SERVER,
+        timeout_graceful_shutdown=35,
+        access_log=False,
+    )
+    main_server = uvicorn.Server(main_config)
+
+    health_config = uvicorn.Config(
+        health_app,
+        host="127.0.0.1",
+        port=health_port,
+        timeout_graceful_shutdown=5,
+        access_log=False,
+    )
+    health_server = uvicorn.Server(health_config)
+
+    # Health server should not install signal handlers
+    health_server.install_signal_handlers = lambda: None  # type: ignore[attr-defined]
+
+    async def run_health_supervised() -> None:
+        # Wait a moment for main server to start first
+        await asyncio.sleep(0.1)
+        await health_server.serve()
+
+    async def watch_main_exit() -> None:
+        while not main_server.should_exit:
+            await asyncio.sleep(0.5)
+        health_server.should_exit = True
+
+    await asyncio.gather(
+        main_server.serve(),
+        run_health_supervised(),
+        watch_main_exit(),
+    )

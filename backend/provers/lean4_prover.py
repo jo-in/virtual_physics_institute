@@ -1,0 +1,400 @@
+"""Lean 4 / PhysLean Verifier (Native `lake env lean` / `lean` + SymPy Equational Kernel)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess  # nosec B404
+import tempfile
+import time
+from pathlib import Path
+
+from ..schemas import ProverCheckResult
+from .sandbox import (
+    _NATIVE_LEAN_MEMORY_BYTES,
+    SandboxOutputLimitError,
+    UnsafeVerificationCodeError,
+    _execute_python_sandbox,
+    _run_native_contained,
+    get_verifier_mode,
+    resolve_verifier_hook,
+)
+
+# Besides unsound tactics, deny Lean metaprogramming / IO entry points: `elab`, `run_cmd`, `#eval`,
+# `initialize`, `IO.*`, `System.*`, `Lean.*` can execute arbitrary code at elaboration time.
+_LEAN_CHEAT_TOKENS = re.compile(
+    r"\b(sorry|admit|axiom|unsafe|implemented_by|extern|native_decide|ofReduceBool|"
+    r"elab|elab_rules|run_cmd|run_elab|run_meta|initialize|builtin_initialize|macro_rules|"
+    r"syntax|declare_syntax_cat)\b"
+    r"|#eval|#exec|#print\s+axioms\b"
+    r"|\bIO\s*\.|\bSystem\s*\.|\bLean\s*\.|\bopen\s+(?:IO|System|Lean)\b"
+)
+_LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
+
+_GREEK_TO_ASCII = {
+    "η": "eta",
+    "γ": "gamma",
+    "σ": "sigma",
+    "Δ": "Delta",
+    "α": "alpha",
+    "β": "beta",
+    "λ": "lam",
+    "μ": "mu",
+    "ν": "nu",
+    "ρ": "rho",
+}
+
+
+def _resolve_lean4_binary() -> tuple[str | None, str | None]:
+    """Return (lean_bin, lake_bin) checking PATH and ~/.elan/bin."""
+    elan_bin = Path.home() / ".elan" / "bin"
+    lean_bin = shutil.which("lean") or (
+        str(elan_bin / "lean") if (elan_bin / "lean").exists() else None
+    )
+    lake_bin = shutil.which("lake") or (
+        str(elan_bin / "lake") if (elan_bin / "lake").exists() else None
+    )
+    return lean_bin, lake_bin
+
+
+def _strip_lean_comments(lean_code: str) -> str:
+    """Strip Lean 4 line comments (--), nested block comments (/- ... -/), preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(lean_code)
+    comment_depth = 0
+
+    while i < n:
+        if comment_depth > 0:
+            if i + 1 < n and lean_code[i : i + 2] == "/-":
+                comment_depth += 1
+                i += 2
+            elif i + 1 < n and lean_code[i : i + 2] == "-/":
+                comment_depth -= 1
+                i += 2
+            else:
+                if lean_code[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        # Check for string literal
+        if lean_code[i] == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                ch = lean_code[i]
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    i += 1
+                    out.append(lean_code[i])
+                    i += 1
+                elif ch == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+
+        # Check for block comment start
+        if i + 1 < n and lean_code[i : i + 2] == "/-":
+            comment_depth = 1
+            i += 2
+            continue
+
+        # Check for line comment start
+        if i + 1 < n and lean_code[i : i + 2] == "--":
+            i += 2
+            while i < n and lean_code[i] != "\n":
+                i += 1
+            continue
+
+        out.append(lean_code[i])
+        i += 1
+
+    return "".join(out)
+
+
+def validate_lean4_code(lean_code: str) -> str:
+    """Validate Lean 4 / PhysLean code for soundness (no sorry/admit/axiom) and structure."""
+    if not lean_code or not lean_code.strip():
+        raise UnsafeVerificationCodeError("Lean 4 / PhysLean proof script is empty.")
+
+    stripped = _strip_lean_comments(lean_code)
+    cheat = _LEAN_CHEAT_TOKENS.search(stripped)
+    if cheat:
+        raise UnsafeVerificationCodeError(
+            f"Unsound or forbidden Lean 4 token '{cheat.group(0)}' detected "
+            "(no sorry/admit/axiom/native_decide and no metaprogramming or IO)."
+        )
+    for line in stripped.splitlines():
+        if re.match(r"^\s*import\b", line) and not _LEAN_ALLOWED_IMPORT.match(line):
+            raise UnsafeVerificationCodeError(
+                f"Lean import '{line.strip()}' is not allowed (only PhysLean.* / Mathlib.*)."
+            )
+
+    if not re.search(r"\b(?:theorem|lemma)\s+[A-Za-z_][A-Za-z0-9_']*", stripped):
+        raise UnsafeVerificationCodeError(
+            "Lean 4 / PhysLean file must declare at least one formal `theorem` or `lemma`."
+        )
+    if ":=" not in stripped:
+        raise UnsafeVerificationCodeError("Lean 4 theorem declaration is missing proof body `:=`.")
+
+    return stripped
+
+
+def _lean_expr_to_sympy(expr: str) -> str:
+    """Convert a Lean 4 real/algebraic expression into an AST-safe SymPy expression string."""
+    s = expr.strip()
+    for gk, asc in _GREEK_TO_ASCII.items():
+        s = s.replace(gk, asc)
+    s = s.replace("Real.pi", "sp.pi").replace("π", "sp.pi")
+    s = re.sub(r"\bReal\.sin\b", "sp.sin", s)
+    s = re.sub(r"\bReal\.cos\b", "sp.cos", s)
+    s = re.sub(r"\bReal\.exp\b", "sp.exp", s)
+    s = re.sub(r"\bReal\.log\b", "sp.log", s)
+    s = re.sub(r"\bReal\.sqrt\b", "sp.sqrt", s)
+    s = s.replace("^", "**")
+    s = re.sub(r"(?<![A-Za-z0-9_.])(\d+)(?![A-Za-z0-9_.])", r"sp.Integer(\1)", s)
+    return s
+
+
+def _transpile_lean4_theorems_to_sympy_kernel(stripped_lean: str) -> str:
+    """Extract typed Lean 4 / PhysLean theorems & calc chains and generate exact SymPy decision checks."""
+    pattern = re.compile(
+        r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)([\s\S]*?):=\s*([\s\S]*?)(?=\n\s*(?:theorem|lemma|end\b)|\Z)"
+    )
+    matches = list(pattern.finditer(stripped_lean))
+    if not matches:
+        raise UnsafeVerificationCodeError("Could not parse Lean 4 theorem signature and proof body.")
+
+    py_lines: list[str] = ["import sympy as sp"]
+
+    for idx, m in enumerate(matches):
+        thm_name = m.group(1)
+        sig = m.group(2).strip()
+        proof_body = m.group(3).strip()
+
+        depth = 0
+        goal_colon = -1
+        for i, ch in enumerate(sig):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                goal_colon = i
+                break
+        if goal_colon == -1:
+            raise UnsafeVerificationCodeError(f"Theorem '{thm_name}' is missing top-level goal `:`.")
+
+        binders_part = sig[:goal_colon].strip()
+        goal_part = sig[goal_colon + 1 :].strip()
+
+        if "=" not in goal_part:
+            raise UnsafeVerificationCodeError(
+                f"Theorem '{thm_name}' goal '{goal_part}' must be an equational identity `LHS = RHS`."
+            )
+        lhs_raw, rhs_raw = goal_part.split("=", 1)
+
+        var_names: list[str] = []
+        positive_vars: set[str] = set()
+        substitutions: list[tuple[str, str]] = []
+
+        for grp in re.findall(r"\(([^)]+)\)", binders_part):
+            if ":" not in grp:
+                continue
+            names_str, type_or_hyp = grp.split(":", 1)
+            type_clean = type_or_hyp.strip()
+            if type_clean in {"ℝ", "Real", "ℚ", "Rat", "ℕ", "Nat", "ℤ", "Int", "ℂ", "Complex"}:
+                for raw_v in names_str.split():
+                    v = _GREEK_TO_ASCII.get(raw_v.strip(), raw_v.strip())
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v) and v not in var_names:
+                        var_names.append(v)
+                        if type_clean in {"ℕ", "Nat"}:
+                            positive_vars.add(v)
+            else:
+                m_pos = re.match(r"^([A-Za-z_ηγσΔαβλμνρ][A-Za-z0-9_']*)\s*>\s*(\d+)", type_clean)
+                if m_pos:
+                    hv = _GREEK_TO_ASCII.get(m_pos.group(1), m_pos.group(1))
+                    positive_vars.add(hv)
+                elif "=" in type_clean and "<" not in type_clean and ">" not in type_clean:
+                    h_lhs, h_rhs = type_clean.split("=", 1)
+                    hl = _GREEK_TO_ASCII.get(h_lhs.strip(), h_lhs.strip())
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", hl):
+                        substitutions.append((hl, _lean_expr_to_sympy(h_rhs)))
+
+        for v in var_names:
+            flags = "real=True, positive=True" if v in positive_vars else "real=True"
+            py_lines.append(f"{v} = sp.Symbol('{v}', {flags})")
+
+        for hl, hr in substitutions:
+            py_lines.append(f"{hl} = {hr}")
+
+        if "calc" in proof_body:
+            calc_text = proof_body.split("calc", 1)[1]
+            calc_steps: list[str] = []
+            for raw_cl in calc_text.splitlines():
+                cl = raw_cl.strip()
+                if not cl:
+                    continue
+                step_eq = cl.split(":=", 1)[0].strip()
+                if "=" not in step_eq:
+                    continue
+                left_s, right_s = step_eq.split("=", 1)
+                left_s = left_s.strip()
+                right_s = right_s.strip()
+                if left_s != "_":
+                    calc_steps.append(_lean_expr_to_sympy(left_s))
+                calc_steps.append(_lean_expr_to_sympy(right_s))
+
+            if len(calc_steps) >= 2:
+                for s_idx in range(len(calc_steps) - 1):
+                    e1, e2 = calc_steps[s_idx], calc_steps[s_idx + 1]
+                    py_lines.append(
+                        f"_c_diff_{idx}_{s_idx} = sp.simplify(sp.trigsimp(({e1}) - ({e2})))\n"
+                        f"assert _c_diff_{idx}_{s_idx} == 0, "
+                        f"f'Lean 4 calc step {s_idx+1} failed in {thm_name}: {{_c_diff_{idx}_{s_idx}}} != 0'"
+                    )
+
+        lhs_py = _lean_expr_to_sympy(lhs_raw)
+        rhs_py = _lean_expr_to_sympy(rhs_raw)
+        py_lines.append(
+            f"_goal_diff_{idx} = sp.simplify(sp.trigsimp(({lhs_py}) - ({rhs_py})))\n"
+            f"assert _goal_diff_{idx} == 0, "
+            f"f'Lean 4 theorem {thm_name} goal unprovable/false: residual {{_goal_diff_{idx}}} != 0'\n"
+            f"print('Lean 4 / PhysLean theorem {thm_name}: symbolic identity check passed "
+            f"(SymPy equational kernel; NOT a Lean proof)')"
+        )
+
+    return "\n".join(py_lines)
+
+
+def run_lean4_verification(
+    lean_code: str,
+    timeout_seconds: float = 8.0,
+) -> ProverCheckResult:
+    """Verify formal Lean 4 / PhysLean theorems (native `lake env lean` / `lean` or equational kernel)."""
+    started = time.perf_counter()
+    try:
+        stripped = validate_lean4_code(lean_code)
+    except UnsafeVerificationCodeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover="lean4",
+            engine_used="lean4-soundness-gate",
+            code=lean_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Lean 4 Soundness Rejection: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )
+
+    if get_verifier_mode() == "remote":
+        from .remote_client import run_remote_verification
+
+        return run_remote_verification(
+            "lean4",
+            lean_code,
+            timeout_seconds=timeout_seconds,
+            require_assertion=False,
+        )
+
+    resolver = resolve_verifier_hook("_resolve_lean4_binary", _resolve_lean4_binary)
+    lean_bin, lake_bin = resolver()
+    physlean_dir = os.environ.get("PHYSLEAN_PROJECT_DIR", "")
+    has_physlean_project = bool(physlean_dir and Path(physlean_dir).is_dir() and lake_bin)
+
+    if lean_bin:
+        code_to_run = stripped
+        if not has_physlean_project:
+            code_to_run = "\n".join(
+                ln
+                for ln in stripped.splitlines()
+                if not ln.strip().startswith(("import PhysLean", "import Mathlib"))
+            )
+        with tempfile.TemporaryDirectory(prefix="vpi-lean-") as scratch:
+            lean_path = Path(scratch) / "Check.lean"
+            lean_path.write_text(code_to_run)
+            try:
+                if has_physlean_project and lake_bin:
+                    cmd = [lake_bin, "env", "lean", str(lean_path)]
+                    cwd = physlean_dir
+                else:
+                    cmd = [lean_bin, str(lean_path)]
+                    cwd = scratch
+                proc = _run_native_contained(
+                    cmd,
+                    timeout_seconds=timeout_seconds,
+                    cwd=cwd,
+                    memory_bytes=_NATIVE_LEAN_MEMORY_BYTES,
+                )
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                engine_label = "lean4-lake-physlean" if has_physlean_project else "lean4-native"
+                out = (proc.stdout or "").strip()
+                err = (proc.stderr or "").strip()
+                if proc.returncode == 0:
+                    return ProverCheckResult(
+                        prover="lean4",
+                        engine_used=engine_label,
+                        code=lean_code,
+                        status="VERIFIED",
+                        stdout=out or "Lean 4 typechecker exited 0 (all theorems verified, 0 sorry).",
+                        stderr=err[:3000],
+                        duration_ms=round(elapsed_ms, 2),
+                    )
+                if "unknown identifier 'Real'" not in out and "unknown package" not in err:
+                    return ProverCheckResult(
+                        prover="lean4",
+                        engine_used=engine_label,
+                        code=lean_code,
+                        status="FAILED",
+                        stdout=out[:3000],
+                        stderr=(err or out)[:3000],
+                        duration_ms=round(elapsed_ms, 2),
+                    )
+            except subprocess.TimeoutExpired:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return ProverCheckResult(
+                    prover="lean4",
+                    engine_used="lean4-native",
+                    code=lean_code,
+                    status="FAILED",
+                    stdout="",
+                    stderr=f"Lean 4 timed out after {timeout_seconds:.1f}s.",
+                    duration_ms=round(elapsed_ms, 2),
+                )
+            except SandboxOutputLimitError:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return ProverCheckResult(
+                    prover="lean4",
+                    engine_used="lean4-native",
+                    code=lean_code,
+                    status="FAILED",
+                    stdout="",
+                    stderr="Lean 4 output exceeded 64 KiB limit.",
+                    duration_ms=round(elapsed_ms, 2),
+                )
+
+    try:
+        kernel_py = _transpile_lean4_theorems_to_sympy_kernel(stripped)
+    except UnsafeVerificationCodeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover="lean4",
+            engine_used="lean4-equational-kernel",
+            code=lean_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Lean 4 Kernel Parse Error: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )
+
+    return _execute_python_sandbox(
+        code=kernel_py,
+        prover="lean4",
+        engine_used="lean4-equational-kernel",
+        display_code=lean_code,
+        timeout_seconds=min(timeout_seconds, 5.0),
+    )

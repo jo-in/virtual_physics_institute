@@ -1,0 +1,1231 @@
+"""FastAPI REST + SSE application with SQLite/PostgreSQL Event Store, Restart Hydration & MCTS Branching."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import secrets
+import uuid
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+import httpx
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Path as FastAPIPath
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .auth_sessions import AuthSessionStore, hash_secret
+from .budget import QuotaExhaustedError
+from .llm_provider import DECORRELATION_PRESET_SPECS, close_shared_http_client
+from .logging_config import RequestCorrelationMiddleware, configure_logging
+from .metrics import (
+    dec_sse_streams,
+    inc_sse_streams,
+    metrics_enabled,
+    render_metrics,
+    set_active_sessions,
+)
+from .oidc import (
+    OIDCAccessDeniedError,
+    OIDCConfigError,
+    OIDCError,
+    get_oidc_client,
+    new_pkce_pair,
+    principal_from_claims,
+    safe_next_path,
+    validate_oidc_settings,
+)
+from .orchestrator import (
+    DeliberationSession,
+    PhaseExecutionError,
+    SandboxUnavailableError,
+    TooManySubscribersError,
+)
+from .orchestrator.roles import missing_required_roles
+from .persistence import PersistenceStore
+from .pubsub import EventPubSub, build_pubsub_from_env, get_redis_url
+from .run_limits import (
+    effective_usd_budget,
+    get_max_active_runs_global,
+    get_max_active_runs_per_user,
+)
+from .scenarios import PRESET_SCENARIOS
+from .schemas import (
+    DEFAULT_ROSTER,
+    PROJECT_ID_PATTERN,
+    AgentProfile,
+    ChairDirectiveRequest,
+    CreateProjectRequest,
+    CreateResearcherRequest,
+    CreateSessionRequest,
+    ForkBranchRequest,
+    MCTSRolloutRequest,
+    PhaseId,
+)
+from .security import (
+    SESSION_COOKIE_NAME,
+    Principal,
+    SecurityHeadersMiddleware,
+    SlidingWindowRateLimiter,
+    assert_session_access,
+    auth_is_configured,
+    authenticate_token,
+    cookie_secure_flag,
+    docs_enabled,
+    enforce_same_origin_for_cookie_auth,
+    extract_client_ip,
+    limit_session_creation,
+    oidc_enabled,
+    require_api_access,
+    resolve_session_principal,
+    server_key_allowed_for,
+    set_session_lookup,
+)
+from .verifier import (
+    check_remote_sandbox_health,
+    close_remote_sandbox_client,
+    detect_prover_toolchains,
+    get_verifier_mode,
+    validate_verifier_settings,
+)
+from .worker import (
+    DeliberationJob,
+    InMemoryJobQueue,
+    InMemorySessionLock,
+    JobQueueBackend,
+    RedisJobQueue,
+    RedisSessionLock,
+    SessionLockBackend,
+    get_worker_mode,
+)
+
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "static"
+DEFAULT_MAX_CACHED_SESSIONS = 64
+_SESSION_ID_RE = r"^[a-f0-9]{10,32}$"
+SessionIdPath = Annotated[str, FastAPIPath(pattern=_SESSION_ID_RE)]
+CurrentPrincipal = Annotated[Principal, Depends(require_api_access)]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Configure logging, optional scaling backends, then clean up on shutdown."""
+    global EVENT_PUBSUB, JOB_QUEUE, SESSION_LOCK
+    configure_logging()
+    validate_oidc_settings()  # fail closed: a half-configured SSO setup must not start (and fall open)
+    validate_verifier_settings()  # fail closed: misconfigured sandbox must fail startup
+    redis_url = get_redis_url()
+    if EVENT_PUBSUB is None and redis_url:
+        EVENT_PUBSUB = build_pubsub_from_env()
+    if get_worker_mode() == "external" and redis_url:
+        if isinstance(JOB_QUEUE, InMemoryJobQueue):
+            JOB_QUEUE = RedisJobQueue(redis_url=redis_url)
+        if isinstance(SESSION_LOCK, InMemorySessionLock):
+            SESSION_LOCK = RedisSessionLock(redis_url=redis_url)
+    try:
+        yield
+    finally:
+        tasks = [t for t in SESSION_TASKS.values() if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=5.0)
+            if pending:
+                logger.warning(
+                    "Shutdown grace timeout reached with %d running session task(s)",
+                    len(pending),
+                )
+            for task in tasks:
+                if task.done() and not task.cancelled():
+                    task.exception()
+        SESSION_TASKS.clear()
+        if EVENT_PUBSUB is not None:
+            try:
+                await EVENT_PUBSUB.close()
+            except Exception:  # noqa: BLE001
+                logger.warning("Error closing event pub/sub on shutdown", exc_info=True)
+        try:
+            await close_shared_http_client()
+        except Exception:  # noqa: BLE001
+            logger.warning("Error closing shared HTTP client on shutdown", exc_info=True)
+        try:
+            close_remote_sandbox_client()
+        except Exception:  # noqa: BLE001
+            logger.warning("Error closing remote sandbox client on shutdown", exc_info=True)
+        try:
+            STORE.close()
+        except Exception:  # noqa: BLE001
+            logger.warning("Error closing persistence store on shutdown", exc_info=True)
+
+
+# Every /api route requires access (VPI_API_TOKEN, or loopback-only when no token is configured).
+api = APIRouter(dependencies=[Depends(require_api_access)])
+public_api = APIRouter()
+# Credential-guessing limiters fail closed: if the shared Redis counter is unavailable they answer 503
+# instead of falling back to per-process counters that an attacker could multiply across replicas.
+_LOGIN_LIMITER = SlidingWindowRateLimiter(
+    max_events=10, window_seconds=60.0, namespace="auth_login", fail_closed=True
+)
+_OIDC_LIMITER = SlidingWindowRateLimiter(
+    max_events=30, window_seconds=60.0, namespace="auth_oidc", fail_closed=True
+)
+OIDC_BINDING_COOKIE = "vpi_oidc_bind"
+OIDC_BINDING_PATH = "/api/auth/oidc"
+LEGACY_TOKEN_COOKIE = "vpi_token"  # nosec B105
+
+STORE = PersistenceStore()
+SESSIONS: OrderedDict[str, DeliberationSession] = OrderedDict()
+SESSION_TASKS: dict[str, asyncio.Task[None]] = {}
+SESSION_TASK_OWNERS: dict[str, str] = {}
+JOB_QUEUE: JobQueueBackend = InMemoryJobQueue()
+SESSION_LOCK: SessionLockBackend = InMemorySessionLock()
+EVENT_PUBSUB: EventPubSub | None = None
+
+
+async def _lookup_session(raw: str) -> Principal | None:
+    """Resolve an opaque session cookie against the *current* store (tests swap `STORE`)."""
+    return await asyncio.to_thread(AuthSessionStore(STORE).lookup, raw)
+
+
+set_session_lookup(_lookup_session)
+
+
+def set_scale_backends(
+    *,
+    queue: JobQueueBackend | None = None,
+    lock: SessionLockBackend | None = None,
+    pubsub: EventPubSub | None = None,
+) -> None:
+    """Configure queue, distributed lock, and pub/sub backends (used at startup and in tests)."""
+    global JOB_QUEUE, SESSION_LOCK, EVENT_PUBSUB
+    if queue is not None:
+        JOB_QUEUE = queue
+    if lock is not None:
+        SESSION_LOCK = lock
+    EVENT_PUBSUB = pubsub
+
+
+def get_max_cached_sessions() -> int:
+    """Return configured LRU cap for in-memory cached sessions (VPI_MAX_CACHED_SESSIONS)."""
+    raw = os.environ.get("VPI_MAX_CACHED_SESSIONS", "")
+    if not raw.strip():
+        return DEFAULT_MAX_CACHED_SESSIONS
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        return DEFAULT_MAX_CACHED_SESSIONS
+
+
+def _has_active_run_task(session_id: str) -> bool:
+    task = SESSION_TASKS.get(session_id)
+    return task is not None and not task.done()
+
+
+def _evict_lru_sessions(protected_id: str | None = None) -> None:
+    cap = get_max_cached_sessions()
+    while len(SESSIONS) > cap:
+        evicted = False
+        for sid, sess in list(SESSIONS.items()):
+            if sid == protected_id:
+                continue
+            if _has_active_run_task(sid) or sess._lock.locked():
+                continue
+            del SESSIONS[sid]
+            evicted = True
+            break
+        if not evicted:
+            break
+
+
+def _cache_session(session_id: str, session: DeliberationSession) -> None:
+    SESSIONS[session_id] = session
+    SESSIONS.move_to_end(session_id)
+    _evict_lru_sessions(protected_id=session_id)
+
+
+def set_persistence_store(new_store: PersistenceStore, clear_cache: bool = True) -> None:
+    """Swap active PersistenceStore (used for testing restart hydration or custom DSNs)."""
+    global STORE
+    STORE = new_store
+    if clear_cache:
+        SESSIONS.clear()
+        SESSION_TASKS.clear()
+        SESSION_TASK_OWNERS.clear()
+
+
+def _evict_if_finished(session_id: str, session: DeliberationSession) -> None:
+    """Drop a finished (completed or failed) session from memory; the store can rehydrate it on demand.
+
+    Skipped while an operation still holds the session lock, and when the cache holds a different
+    object for this id (e.g. after `set_persistence_store`).
+    """
+    finished = session.phase == PhaseId.COMPLETED or session.failure_reason is not None
+    if finished and not session._lock.locked() and SESSIONS.get(session_id) is session:
+        del SESSIONS[session_id]
+
+
+def _too_many_runs() -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail="Too many active runs; wait for a running session to finish",
+        headers={"Retry-After": "30"},
+    )
+
+
+def _check_run_capacity(owner_id: str) -> None:
+    """Reject (429) a new in-process auto-run when the per-user or global concurrency cap is reached.
+
+    Synchronous on purpose: callers run it immediately before `_start_run_task`, so no other request
+    can slip in between the check and the registration of the new task.
+    """
+    total = 0
+    owned = 0
+    for sid, task in SESSION_TASKS.items():
+        if task.done():
+            continue
+        total += 1
+        if SESSION_TASK_OWNERS.get(sid) == owner_id:
+            owned += 1
+    if owned >= get_max_active_runs_per_user() or total >= get_max_active_runs_global():
+        logger.warning("Auto-run refused: concurrency cap reached", extra={"owner_id": owner_id})
+        raise _too_many_runs()
+
+
+async def _check_queue_capacity() -> None:
+    """External worker mode: bound the job backlog by the global cap (running jobs are bounded by workers)."""
+    if await JOB_QUEUE.pending_count() >= get_max_active_runs_global():
+        logger.warning("Auto-run refused: job queue is full")
+        raise _too_many_runs()
+
+
+def _start_run_task(session_id: str, session: DeliberationSession) -> asyncio.Task[None]:
+    """Run `session.run_all()` in the background with failure reporting and cleanup."""
+    task = asyncio.create_task(session.run_all())
+    SESSION_TASKS[session_id] = task
+    SESSION_TASK_OWNERS[session_id] = session.owner_id
+    task.add_done_callback(lambda t: _on_run_task_done(session_id, session, t))
+    return task
+
+
+def _on_run_task_done(session_id: str, session: DeliberationSession, task: asyncio.Task[None]) -> None:
+    if SESSION_TASKS.get(session_id) is task:
+        del SESSION_TASKS[session_id]
+        SESSION_TASK_OWNERS.pop(session_id, None)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        # Full detail stays in the server log; the client-visible event carries a generic reason.
+        logger.error("Session run failed", extra={"session_id": session_id}, exc_info=exc)
+        try:
+            if isinstance(exc, SandboxUnavailableError):
+                session.mark_failed(
+                    "Verification sandbox unavailable; resume this session when it is restored."
+                )
+            elif isinstance(exc, PhaseExecutionError):
+                session.mark_failed(str(exc))
+            else:
+                session.mark_failed("An internal error stopped this session. See server logs.")
+        except Exception:  # noqa: BLE001 - never let reporting raise inside a callback
+            logger.error(
+                "Could not record session failure", extra={"session_id": session_id}, exc_info=True
+            )
+    _evict_if_finished(session_id, session)
+
+
+def _require_admin(principal: Principal) -> None:
+    """Reject non-admin principals with HTTP 403."""
+    if not principal.is_admin:
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+
+
+def _get_or_restore_session(
+    session_id: str, principal: Principal | None = None
+) -> DeliberationSession:
+    """Fetch active session from memory, or rehydrate from store, enforcing ownership."""
+    session = SESSIONS.get(session_id)
+    if session is not None:
+        SESSIONS.move_to_end(session_id)
+        if principal is not None:
+            assert_session_access(principal, session.owner_id)
+        return session
+
+    publisher = EVENT_PUBSUB.publish_sync if EVENT_PUBSUB is not None else None
+    restored = DeliberationSession.restore_from_store(
+        session_id=session_id,
+        store=STORE,
+        event_publisher=publisher,
+    )
+    if restored is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    if principal is not None:
+        assert_session_access(principal, restored.owner_id)
+    _cache_session(session_id, restored)
+    return restored
+
+
+async def _get_or_restore_session_async(
+    session_id: str, principal: Principal | None = None
+) -> DeliberationSession:
+    """Async variant of `_get_or_restore_session` offloading DB hydration to a worker thread."""
+    session = SESSIONS.get(session_id)
+    if session is not None:
+        SESSIONS.move_to_end(session_id)
+        if principal is not None:
+            assert_session_access(principal, session.owner_id)
+        return session
+
+    publisher = EVENT_PUBSUB.publish_sync if EVENT_PUBSUB is not None else None
+    restored = await asyncio.to_thread(
+        DeliberationSession.restore_from_store,
+        session_id=session_id,
+        store=STORE,
+        event_publisher=publisher,
+    )
+    if restored is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    if principal is not None:
+        assert_session_access(principal, restored.owner_id)
+    _cache_session(session_id, restored)
+    return restored
+
+
+@asynccontextmanager
+async def _session_mutation_lock(session_id: str) -> AsyncIterator[None]:
+    """Ensure no active run task or distributed worker lock is held before mutating a session."""
+    if _has_active_run_task(session_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Session is actively auto-running; cancel or wait for completion "
+                "before mutating session state."
+            ),
+        )
+    owner = f"api-{uuid.uuid4().hex}"
+    acquired = await SESSION_LOCK.acquire(session_id, owner, ttl_seconds=120.0)
+    if not acquired:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Session is locked by another operation or worker; "
+                "cancel or wait for completion before retrying."
+            ),
+        )
+    try:
+        yield
+    finally:
+        await SESSION_LOCK.release(session_id, owner)
+
+
+class LoginRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+@public_api.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@public_api.get("/readyz")
+async def readyz() -> JSONResponse:
+    """Unauthenticated readiness probe: status only (details live behind admin auth)."""
+    db_ok = await asyncio.to_thread(STORE.ping)
+    return JSONResponse(
+        status_code=200 if db_ok else 503, content={"status": "ok" if db_ok else "degraded"}
+    )
+
+
+@api.get("/api/admin/readiness")
+async def readiness_details(principal: CurrentPrincipal) -> JSONResponse:
+    """Admin-only readiness detail: storage location (credentials redacted) and prover inventory."""
+    _require_admin(principal)
+    db_ok = await asyncio.to_thread(STORE.ping)
+    mode = get_verifier_mode()
+    break_glass = bool(os.environ.get("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() == "1")
+    sandbox_ok = await asyncio.to_thread(check_remote_sandbox_health) if mode == "remote" else None
+    provers = await asyncio.to_thread(detect_prover_toolchains)
+
+    payload: dict[str, Any] = {
+        "status": "ok" if db_ok else "degraded",
+        "storage": {**STORE.describe(), "ok": db_ok},
+        "provers": provers,
+        "verifier_mode": mode,
+        "break_glass_active": break_glass,
+    }
+    if sandbox_ok is not None:
+        payload["sandbox_ok"] = sandbox_ok
+
+    return JSONResponse(status_code=200 if db_ok else 503, content=payload)
+
+
+@api.get("/metrics")
+async def get_metrics() -> Response:
+    if not metrics_enabled():
+        raise HTTPException(status_code=404, detail="Metrics disabled")
+    set_active_sessions(len(SESSIONS))
+    payload, content_type = render_metrics()
+    return Response(content=payload, media_type=content_type)
+
+
+def _set_session_cookie(response: Response, raw: str, expires: datetime, request: Request) -> None:
+    max_age = max(1, int((expires - datetime.now(UTC)).total_seconds()))
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        raw,
+        httponly=True,
+        samesite="strict",
+        secure=cookie_secure_flag(request.url.scheme),
+        max_age=max_age,
+        path="/",
+    )
+    response.delete_cookie(LEGACY_TOKEN_COOKIE, path="/")
+
+
+@public_api.get("/api/auth/status")
+async def auth_status(request: Request) -> dict[str, Any]:
+    required = auth_is_configured()
+    principal = await resolve_session_principal(request)
+    payload: dict[str, Any] = {
+        "auth_required": required,
+        "authenticated": (not required) or (principal is not None),
+    }
+    if principal is not None:
+        payload["user_id"] = principal.user_id
+        payload["role"] = principal.role
+    if oidc_enabled():
+        payload["oidc_login_url"] = "/api/auth/oidc/login"
+    return payload
+
+
+@public_api.post("/api/auth/login")
+async def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+    """Exchange a service token for an opaque session cookie (the token itself is never stored)."""
+    await _LOGIN_LIMITER.check_async(extract_client_ip(request))
+    if oidc_enabled():
+        raise HTTPException(status_code=403, detail="Token login is disabled; sign in with SSO")
+    principal = authenticate_token(req.token)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    raw, expires = await asyncio.to_thread(AuthSessionStore(STORE).create_session, principal, "token")
+    _set_session_cookie(response, raw, expires, request)
+    return {"ok": True}
+
+
+@public_api.get("/api/auth/oidc/login")
+async def oidc_login(
+    request: Request, next_path: Annotated[str, Query(alias="next", max_length=512)] = "/"
+) -> RedirectResponse:
+    """Start the Authorization Code + PKCE flow: persist state/nonce/verifier, redirect to the IdP."""
+    if not oidc_enabled():
+        raise HTTPException(status_code=404, detail="SSO is not enabled")
+    await _OIDC_LIMITER.check_async(extract_client_ip(request))
+    try:
+        client = get_oidc_client()
+        nonce = secrets.token_urlsafe(32)
+        verifier, challenge = new_pkce_pair()
+        binding = secrets.token_urlsafe(32)
+        auth_store = AuthSessionStore(STORE)
+        state = await asyncio.to_thread(
+            auth_store.create_login_state,
+            nonce=nonce,
+            code_verifier=verifier,
+            binding=binding,
+            next_path=safe_next_path(next_path),
+        )
+        url = await client.build_authorization_url(state=state, nonce=nonce, code_challenge=challenge)
+    except (OIDCConfigError, OIDCError, httpx.HTTPError, ValueError):
+        logger.error("OIDC login could not be started", exc_info=True)
+        raise HTTPException(status_code=503, detail="Single sign-on is currently unavailable") from None
+    await asyncio.to_thread(auth_store.prune_expired)
+    redirect = RedirectResponse(url, status_code=302)
+    redirect.set_cookie(
+        OIDC_BINDING_COOKIE,
+        binding,
+        httponly=True,
+        samesite="lax",  # must accompany the top-level redirect back from the IdP
+        secure=cookie_secure_flag(request.url.scheme),
+        max_age=600,
+        path=OIDC_BINDING_PATH,
+    )
+    return redirect
+
+
+@public_api.get("/api/auth/oidc/callback")
+async def oidc_callback(
+    request: Request,
+    code: Annotated[str | None, Query(max_length=2048)] = None,
+    state: Annotated[str | None, Query(max_length=256)] = None,
+    error: Annotated[str | None, Query(max_length=128)] = None,
+) -> RedirectResponse:
+    """Finish the flow: verify state + browser binding, redeem the code, validate the ID token, log in."""
+    if not oidc_enabled():
+        raise HTTPException(status_code=404, detail="SSO is not enabled")
+    await _OIDC_LIMITER.check_async(extract_client_ip(request))
+
+    def _failed(reason: str) -> RedirectResponse:
+        redirect = RedirectResponse(f"/?login_error={reason}", status_code=302)
+        redirect.delete_cookie(OIDC_BINDING_COOKIE, path=OIDC_BINDING_PATH)
+        return redirect
+
+    if error or not code or not state:
+        logger.warning("OIDC callback without a code", extra={"idp_error": (error or "")[:64]})
+        return _failed("failed")
+    auth_store = AuthSessionStore(STORE)
+    login = await asyncio.to_thread(auth_store.consume_login_state, state)
+    binding = request.cookies.get(OIDC_BINDING_COOKIE, "")
+    if login is None or not binding or not hmac.compare_digest(hash_secret(binding), login.binding_hash):
+        logger.warning("OIDC callback with unknown, expired or foreign state")
+        return _failed("failed")
+    try:
+        client = get_oidc_client()
+        id_token = await client.exchange_code(code, login.code_verifier)
+        claims = await client.validate_id_token(id_token, login.nonce)
+        principal = principal_from_claims(client.config, claims)
+    except OIDCAccessDeniedError:
+        logger.info("OIDC login denied by group policy")
+        return _failed("denied")
+    except (OIDCConfigError, OIDCError, httpx.HTTPError, ValueError):
+        logger.warning("OIDC login failed", exc_info=True)
+        return _failed("failed")
+    raw, expires = await asyncio.to_thread(auth_store.create_session, principal, "oidc")
+    redirect = RedirectResponse(login.next_path, status_code=302)
+    _set_session_cookie(redirect, raw, expires, request)
+    redirect.delete_cookie(OIDC_BINDING_COOKIE, path=OIDC_BINDING_PATH)
+    logger.info("OIDC login succeeded", extra={"user_id": principal.user_id, "role": principal.role})
+    return redirect
+
+
+@public_api.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    """Revoke the server-side session (effective immediately) and clear the cookies."""
+    raw = request.cookies.get(SESSION_COOKIE_NAME, "")
+    if raw:
+        enforce_same_origin_for_cookie_auth(request)
+        await asyncio.to_thread(AuthSessionStore(STORE).revoke, raw)
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(LEGACY_TOKEN_COOKIE, path="/")
+    return {"ok": True}
+
+
+@api.get("/api/researchers")
+async def list_researchers(
+    principal: CurrentPrincipal,
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    researchers = (
+        await asyncio.to_thread(STORE.list_researchers, include_inactive=include_inactive)
+        if STORE
+        else DEFAULT_ROSTER
+    )
+    return {"researchers": [r.model_dump() for r in researchers]}
+
+
+@api.post("/api/researchers")
+async def create_or_update_researcher(
+    req: CreateResearcherRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    prof = AgentProfile(
+        agent_id=req.agent_id,
+        name=req.name,
+        role_title=req.role_title,
+        specialty=req.specialty,
+        home_zone=req.home_zone,
+        role=req.role,
+        is_scholar=req.is_scholar or req.role in {"scholar", "repair_scholar"},
+        avatar_color=req.avatar_color,
+        initials=req.initials,
+        is_default=False,
+        is_active=True,
+    )
+    saved = await asyncio.to_thread(STORE.upsert_researcher, prof)
+    return {"ok": True, "researcher": saved.model_dump()}
+
+
+@api.delete("/api/researchers/{agent_id}")
+async def delete_researcher(
+    agent_id: str,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    active = await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
+    if any(r.agent_id == agent_id for r in active):
+        reason = missing_required_roles(r for r in active if r.agent_id != agent_id)
+        if reason is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot deactivate researcher: {reason}",
+            )
+    ok = await asyncio.to_thread(STORE.soft_delete_researcher, agent_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Active researcher '{agent_id}' not found")
+    return {"ok": True, "agent_id": agent_id, "deleted": True}
+
+
+@api.post("/api/researchers/restore-defaults")
+async def restore_default_researchers(
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    restored = await asyncio.to_thread(STORE.restore_default_roster)
+    return {"ok": True, "researchers": [r.model_dump() for r in restored]}
+
+
+@api.get("/api/projects")
+async def list_projects(principal: CurrentPrincipal) -> dict[str, Any]:
+    projects = await asyncio.to_thread(STORE.list_projects) if STORE else []
+    return {"projects": [p.model_dump() for p in projects]}
+
+
+@api.post("/api/projects")
+async def create_project(
+    req: CreateProjectRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    created = await asyncio.to_thread(
+        STORE.create_project,
+        title=req.title,
+        core_question=req.core_question,
+        boundary_conditions=req.boundary_conditions,
+        symmetries=req.symmetries,
+        known_constraints=req.known_constraints,
+    )
+    return {"ok": True, "project": created.model_dump()}
+
+
+@api.get("/api/presets")
+async def get_presets() -> dict[str, Any]:
+    active_roster = (
+        await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
+        if STORE
+        else DEFAULT_ROSTER
+    )
+    return {
+        "scenarios": PRESET_SCENARIOS,
+        "roster": [a.model_dump() for a in active_roster],
+        "budget_tiers": [
+            {
+                "label": "Quick Smoke Test (B = 5 / agent · 30 total)",
+                "budget_per_agent": 5,
+                "max_generations": 2,
+            },
+            {
+                "label": "Deep Seminar — Default (B = 25 / agent · 150 total)",
+                "budget_per_agent": 25,
+                "max_generations": 2,
+            },
+            {
+                "label": "Frontier MCTS Tree Search (B = 100 / agent · 600 total)",
+                "budget_per_agent": 100,
+                "max_generations": 3,
+            },
+            {
+                "label": "Overnight MCTS Exploration (B = 200 / agent · 1,200 total)",
+                "budget_per_agent": 200,
+                "max_generations": 4,
+            },
+        ],
+        "env_providers": {
+            "gemini_env_set": bool(os.environ.get("GEMINI_API_KEY")),
+            "anthropic_env_set": bool(os.environ.get("ANTHROPIC_API_KEY")),
+            "openai_env_set": bool(os.environ.get("OPENAI_API_KEY")),
+            "deepseek_env_set": bool(os.environ.get("DEEPSEEK_API_KEY")),
+        },
+        "decorrelation_presets": {
+            key: {
+                "label": spec["label"],
+                "description": spec["description"],
+                "assignments": {
+                    aid: cfg.redacted_summary()
+                    for aid, cfg in spec["assignments"].items()
+                },
+            }
+            for key, spec in DECORRELATION_PRESET_SPECS.items()
+        },
+        "provers": await asyncio.to_thread(detect_prover_toolchains),
+        "storage": STORE.describe(),
+    }
+
+
+@api.get("/api/provers")
+async def get_provers() -> dict[str, Any]:
+    provers = await asyncio.to_thread(detect_prover_toolchains)
+    return {"provers": provers}
+
+
+@api.get("/api/storage")
+async def get_storage(principal: CurrentPrincipal) -> dict[str, Any]:
+    owner_filter = None if principal.is_admin else principal.user_id
+    saved_sessions = await asyncio.to_thread(
+        STORE.list_sessions, limit=100, owner_id=owner_filter
+    )
+    return {
+        "storage": STORE.describe(),
+        "saved_sessions_count": len(saved_sessions),
+    }
+
+
+@api.get("/api/sessions")
+async def list_persisted_sessions(
+    principal: CurrentPrincipal,
+    limit: int = Query(default=30, ge=1, le=200),
+    project_id: str | None = Query(default=None, pattern=PROJECT_ID_PATTERN),
+) -> dict[str, Any]:
+    owner_filter = None if principal.is_admin else principal.user_id
+    sessions = await asyncio.to_thread(
+        STORE.list_sessions, limit=limit, owner_id=owner_filter, project_id=project_id
+    )
+    return {
+        "storage": STORE.describe(),
+        "sessions": sessions,
+    }
+
+
+@api.post("/api/sessions", dependencies=[Depends(limit_session_creation)])
+async def create_session(
+    req: CreateSessionRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    if req.project_id and await asyncio.to_thread(STORE.get_project, req.project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if req.auto_run:
+        # Fail fast, before a session is built and persisted. The inline path re-checks right
+        # before starting the task, because building the session yields to other requests.
+        if get_worker_mode() == "external":
+            await _check_queue_capacity()
+        else:
+            _check_run_capacity(principal.user_id)
+    publisher = EVENT_PUBSUB.publish_sync if EVENT_PUBSUB is not None else None
+    session = await asyncio.to_thread(
+        DeliberationSession,
+        problem=req.problem,
+        scenario_key=req.scenario_key,
+        budget_per_agent=req.budget_per_agent,
+        max_generations=req.max_generations,
+        search_mode=req.search_mode,
+        mcts_rollouts=req.mcts_rollouts,
+        exploration_c=req.exploration_c,
+        llm_config=req.llm_config,
+        decorrelation_preset=req.decorrelation_preset,
+        agent_llm_overrides=req.agent_llm_overrides,
+        store=STORE,
+        max_usd_budget=effective_usd_budget(req.max_usd_budget),
+        owner_id=principal.user_id,
+        project_id=req.project_id,
+        event_publisher=publisher,
+    )
+    _cache_session(session.session_id, session)
+
+    if req.auto_run:
+        if get_worker_mode() == "external":
+            if session._requires_client_api_key:
+                missing = session.missing_live_credentials()
+                if not missing:
+                    env_map = {
+                        "gemini": "GEMINI_API_KEY",
+                        "anthropic": "ANTHROPIC_API_KEY",
+                        "openai": "OPENAI_API_KEY",
+                        "deepseek": "DEEPSEEK_API_KEY",
+                    }
+                    missing = sorted(
+                        {
+                            env_var
+                            for cfg in session.llm.agent_configs.values()
+                            if (env_var := env_map.get(cfg.provider))
+                            and not (os.environ.get(env_var) and server_key_allowed_for(cfg.base_url))
+                        }
+                    )
+                if missing:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Cannot enqueue auto-run in external worker mode: client-supplied API keys "
+                            "are not persisted and server credentials are missing "
+                            f"({', '.join(missing)})."
+                        ),
+                    )
+            await _check_queue_capacity()
+            await JOB_QUEUE.clear_cancelled(session.session_id)
+            await JOB_QUEUE.enqueue(
+                DeliberationJob.create(session.session_id, owner_id=principal.user_id)
+            )
+        else:
+            _check_run_capacity(principal.user_id)
+            _start_run_task(session.session_id, session)
+
+    return session.snapshot()
+
+
+@api.get("/api/sessions/{session_id}")
+async def get_session(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    return session.snapshot()
+
+
+@api.post("/api/sessions/{session_id}/advance")
+async def advance_session(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    async with _session_mutation_lock(session_id):
+        try:
+            await session.advance_one_phase()
+        except SandboxUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Verification sandbox unavailable; resume when restored",
+            ) from exc
+        except PhaseExecutionError as exc:
+            session.mark_failed(str(exc))
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        snapshot = session.snapshot()
+        _evict_if_finished(session_id, session)
+        return snapshot
+
+
+@api.post("/api/sessions/{session_id}/cancel")
+async def cancel_session(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    task = SESSION_TASKS.pop(session_id, None)
+    SESSION_TASK_OWNERS.pop(session_id, None)
+    was_running = False
+    if task is not None and not task.done():
+        was_running = True
+        task.cancel()
+        _, pending = await asyncio.wait({task}, timeout=5.0)
+        if pending:
+            logger.warning("Cancel timed out waiting for task", extra={"session_id": session_id})
+        elif not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning(
+                    "Cancelled session task raised on exit",
+                    extra={"session_id": session_id},
+                    exc_info=exc,
+                )
+    locked = await SESSION_LOCK.is_locked(session_id)
+    if get_worker_mode() == "external" or locked:
+        await JOB_QUEUE.mark_cancelled(session_id)
+        if locked:
+            was_running = True
+    if session.phase != PhaseId.COMPLETED and not locked:
+        session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
+        await session._flush_persistence()
+    snapshot = session.snapshot()
+    _evict_if_finished(session_id, session)
+    return {"cancelled": True, "was_running": was_running, "session": snapshot}
+
+
+@api.post("/api/sessions/{session_id}/resume")
+async def resume_persisted_session(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+    auto_run: bool = False,
+) -> dict[str, Any]:
+    """Rehydrate a persisted session after a server restart and optionally resume continuous execution."""
+    session = await _get_or_restore_session_async(session_id, principal)
+    if session.phase != PhaseId.COMPLETED and session._requires_client_api_key:
+        missing = session.missing_live_credentials()
+        if missing:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Cannot resume live session after restart: client-supplied API keys are not "
+                    f"persisted and server credentials are missing ({', '.join(missing)})."
+                ),
+            )
+    if auto_run and session.phase != PhaseId.COMPLETED:
+        if get_worker_mode() == "external":
+            await JOB_QUEUE.clear_cancelled(session_id)
+            if not await SESSION_LOCK.is_locked(session_id):
+                await _check_queue_capacity()
+                await JOB_QUEUE.enqueue(
+                    DeliberationJob.create(session_id, owner_id=principal.user_id)
+                )
+        else:
+            existing = SESSION_TASKS.get(session_id)
+            if existing is None or existing.done():
+                _check_run_capacity(session.owner_id)
+                _start_run_task(session_id, session)
+    return session.snapshot()
+
+
+@api.get("/api/sessions/{session_id}/tree")
+async def get_mcts_tree(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    return session.mcts.summary_dict()
+
+
+@api.post("/api/sessions/{session_id}/mcts-rollout")
+async def trigger_mcts_rollouts(
+    session_id: SessionIdPath,
+    req: MCTSRolloutRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    async with _session_mutation_lock(session_id):
+        try:
+            nodes = await session.run_extra_mcts_rollouts(count=req.rollouts)
+        except SandboxUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Verification sandbox unavailable; resume when restored",
+            ) from exc
+        except PhaseExecutionError as exc:
+            session.mark_failed(str(exc))
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except QuotaExhaustedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "created_nodes": [n.model_dump() for n in nodes],
+            "mcts_tree": session.mcts.summary_dict(),
+            "budgets": session.budget.snapshot(),
+        }
+
+
+@api.post("/api/sessions/{session_id}/fork")
+async def fork_checkpoint_branch(
+    session_id: SessionIdPath,
+    req: ForkBranchRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    async with _session_mutation_lock(session_id):
+        try:
+            node = await session.fork_from_checkpoint(
+                parent_node_id=req.parent_node_id,
+                branch_directive=req.branch_directive,
+                author_id=req.author_id,
+            )
+        except SandboxUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Verification sandbox unavailable; resume when restored",
+            ) from exc
+        except PhaseExecutionError as exc:
+            session.mark_failed(str(exc))
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except KeyError as exc:
+            logger.warning("Fork parent not found", extra={"session_id": session_id, "error": str(exc)})
+            raise HTTPException(status_code=404, detail="Parent node not found") from exc
+        except QuotaExhaustedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RuntimeError:
+            logger.exception("Fork failed", extra={"session_id": session_id})
+            raise HTTPException(status_code=502, detail="Fork failed; see server logs") from None
+        return {
+            "forked_node": node.model_dump(),
+            "mcts_tree": session.mcts.summary_dict(),
+            "budgets": session.budget.snapshot(),
+        }
+
+
+@api.post("/api/sessions/{session_id}/directive")
+async def post_directive(
+    session_id: SessionIdPath,
+    req: ChairDirectiveRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    session = await _get_or_restore_session_async(session_id, principal)
+    session.add_directive(req.directive, flush=False)
+    await session._flush_persistence()
+    return {"ok": True, "directives": session.directives}
+
+
+@api.get("/api/sessions/{session_id}/report.md")
+async def download_report_markdown(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> PlainTextResponse:
+    session = await _get_or_restore_session_async(session_id, principal)
+    if session.report is None:
+        raise HTTPException(status_code=409, detail="Final report is not generated yet")
+    headers = {
+        "Content-Disposition": f'attachment; filename="physics_institute_{session_id}_report.md"'
+    }
+    return PlainTextResponse(
+        content=session.report.to_combined_markdown(),
+        media_type="text/markdown; charset=utf-8",
+        headers=headers,
+    )
+
+
+def _parse_last_event_id(raw: str | None) -> int:
+    """Parse the SSE ``Last-Event-ID`` header; anything invalid means "replay everything"."""
+    if raw is None or not raw.isascii() or not raw.isdigit() or len(raw) > 12:
+        return 0
+    return int(raw)
+
+
+def _format_sse(ev: Any) -> str:
+    return f"id: {ev.seq}\ndata: {json.dumps(ev.model_dump())}\n\n"
+
+
+@api.get("/api/sessions/{session_id}/events")
+async def stream_session_events(
+    session_id: SessionIdPath,
+    request: Request,
+    principal: CurrentPrincipal,
+) -> StreamingResponse:
+    session = await _get_or_restore_session_async(session_id, principal)
+    last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
+    pubsub = EVENT_PUBSUB
+    if pubsub is not None:
+        try:
+            queue = await pubsub.subscribe(session_id)
+        except TooManySubscribersError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+        inc_sse_streams()
+
+        async def _pubsub_event_generator() -> AsyncIterator[str]:
+            sent_seq = last_event_id
+            try:
+                history = (
+                    await asyncio.to_thread(STORE.load_events, session_id)
+                    or list(session.events)
+                )
+                terminal_seen = False
+                for past in history:
+                    if past.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                        terminal_seen = True
+                    if past.seq <= sent_seq:
+                        continue
+                    sent_seq = past.seq
+                    yield _format_sse(past)
+
+                if terminal_seen or session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+                    return
+
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if ev.seq <= sent_seq:
+                            continue
+                        sent_seq = ev.seq
+                        yield _format_sse(ev)
+                        if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                            break
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        rec = await asyncio.to_thread(STORE.load_session_record, session_id)
+                        if rec and (
+                            rec["phase"] == PhaseId.COMPLETED.value
+                            or rec["state"].get("failure_reason") is not None
+                        ):
+                            break
+            finally:
+                dec_sse_streams()
+                await pubsub.unsubscribe(session_id, queue)
+
+        return StreamingResponse(
+            _pubsub_event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        queue = session.subscribe()
+    except TooManySubscribersError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    inc_sse_streams()
+
+    async def _event_generator() -> AsyncIterator[str]:
+        sent_seq = last_event_id
+        try:
+            for past in list(session.events):
+                if past.seq <= sent_seq:
+                    continue
+                sent_seq = past.seq
+                yield _format_sse(past)
+
+            if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+                return
+
+            while True:
+                try:
+                    ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    if ev.seq <= sent_seq:
+                        continue
+                    sent_seq = ev.seq
+                    yield _format_sse(ev)
+                    if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                        break
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+                    if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+                        break
+        finally:
+            dec_sse_streams()
+            session.unsubscribe(queue)
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def serve_index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+def create_app() -> FastAPI:
+    """Build a configured FastAPI application instance with security middleware and routes."""
+    enable_docs = docs_enabled()
+    created = FastAPI(
+        title="Virtual Physics Institute",
+        description=(
+            "Multi-agent theoretical physics deliberation world with SymPy/Cadabra2/Lean 4 verification, "
+            "equal LLM call budgets, heterogeneous multi-model decorrelation, SQLite/PostgreSQL event persistence, "
+            "and UCT MCTS derivation branching."
+        ),
+        version="0.2.0",
+        lifespan=lifespan,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
+    created.add_middleware(SecurityHeadersMiddleware)
+    created.add_middleware(RequestCorrelationMiddleware)
+    created.include_router(public_api)
+    created.include_router(api)
+    if STATIC_DIR.exists():
+        created.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    created.add_api_route("/", serve_index, methods=["GET"])
+    return created
+
+
+app = create_app()

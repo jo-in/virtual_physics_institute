@@ -1,0 +1,22 @@
+# Keep secrets, local state and VCS data out of the Docker build context.
+.env
+.env.*
+!.env.example
+.git
+.github
+.venv
+.mypy_cache
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+data/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+.bob
+tests/
+docs/
+certs/
+secrets/

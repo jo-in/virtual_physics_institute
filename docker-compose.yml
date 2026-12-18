@@ -1,0 +1,163 @@
+# Secrets are read from `.env` next to this file (copy `.env.example`; never commit `.env`).
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks:
+      - vpi_net
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vpi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}
+      POSTGRES_DB: ${POSTGRES_DB:-vpi}
+    volumes:
+      - vpi_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vpi} -d ${POSTGRES_DB:-vpi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  vpi-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - vpi_net
+      - vpi_sandbox_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      vpi-sandbox:
+        condition: service_healthy
+    expose:
+      - "8090"
+    secrets:
+      - sandbox_token
+    environment:
+      VPI_ENV: production
+      VPI_LOG_FORMAT: json
+      VPI_ENABLE_DOCS: ${VPI_ENABLE_DOCS:-0}
+      VPI_TRUST_PROXY_HEADERS: ${VPI_TRUST_PROXY_HEADERS:-1}
+      # Only the nginx service (fixed address on vpi_net) may set X-Forwarded-* headers.
+      VPI_FORWARDED_ALLOW_IPS: ${VPI_FORWARDED_ALLOW_IPS:-${VPI_NGINX_IP:-172.28.0.10}}
+      # nginx terminates TLS, so cookies are always Secure and HSTS is always sent.
+      VPI_COOKIE_SECURE: ${VPI_COOKIE_SECURE:-true}
+      # Set VPI_OIDC_* for browser login and/or VPI_API_TOKEN(S) for service callers.
+      # With neither, every proxied request is rejected (fail closed).
+      VPI_API_TOKEN: ${VPI_API_TOKEN:-}
+      VPI_API_TOKENS: ${VPI_API_TOKENS:-}
+      VPI_OIDC_ISSUER: ${VPI_OIDC_ISSUER:-}
+      VPI_OIDC_CLIENT_ID: ${VPI_OIDC_CLIENT_ID:-}
+      VPI_OIDC_CLIENT_SECRET: ${VPI_OIDC_CLIENT_SECRET:-}
+      VPI_OIDC_REDIRECT_URI: ${VPI_OIDC_REDIRECT_URI:-}
+      VPI_OIDC_SCOPES: ${VPI_OIDC_SCOPES:-}
+      VPI_OIDC_USER_ID_CLAIM: ${VPI_OIDC_USER_ID_CLAIM:-}
+      VPI_OIDC_GROUPS_CLAIM: ${VPI_OIDC_GROUPS_CLAIM:-}
+      VPI_OIDC_ADMIN_GROUPS: ${VPI_OIDC_ADMIN_GROUPS:-}
+      VPI_OIDC_ALLOWED_GROUPS: ${VPI_OIDC_ALLOWED_GROUPS:-}
+      VPI_AUTH_SESSION_MAX_HOURS: ${VPI_AUTH_SESSION_MAX_HOURS:-}
+      VPI_AUTH_SESSION_IDLE_MINUTES: ${VPI_AUTH_SESSION_IDLE_MINUTES:-}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vpi}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}@postgres:5432/${POSTGRES_DB:-vpi}
+      VPI_DB_POOL_MIN: ${VPI_DB_POOL_MIN:-2}
+      VPI_DB_POOL_MAX: ${VPI_DB_POOL_MAX:-10}
+      VPI_VERIFIER_MODE: ${VPI_VERIFIER_MODE:-remote}
+      VPI_VERIFIER_URL: ${VPI_VERIFIER_URL:-http://vpi-sandbox:8091}
+      VPI_ALLOW_INSECURE_VERIFIER_URL: "1"
+      VPI_SANDBOX_AUTH_TOKEN_FILE: /run/secrets/sandbox_token
+      VPI_REQUIRE_CONTAINER_SANDBOX: ${VPI_REQUIRE_CONTAINER_SANDBOX:-0}
+      VPI_SESSION_RETENTION_DAYS: ${VPI_SESSION_RETENTION_DAYS:-30}
+      # Cost-abuse limits; empty means the built-in default (see docs/DEPLOYMENT.md).
+      VPI_MAX_ACTIVE_RUNS_PER_USER: ${VPI_MAX_ACTIVE_RUNS_PER_USER:-}
+      VPI_MAX_ACTIVE_RUNS_GLOBAL: ${VPI_MAX_ACTIVE_RUNS_GLOBAL:-}
+      VPI_DEFAULT_MAX_USD_BUDGET: ${VPI_DEFAULT_MAX_USD_BUDGET:-}
+      VPI_MAX_USD_BUDGET: ${VPI_MAX_USD_BUDGET:-}
+      VPI_RATE_LIMIT_FAIL_MODE: ${VPI_RATE_LIMIT_FAIL_MODE:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    # Unprivileged: non-root user, read-only root filesystem, no capabilities. nginx listens on
+    # 8080/8443 inside the container and writes only to the /tmp tmpfs.
+    user: "101:101"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      vpi_net:
+        ipv4_address: ${VPI_NGINX_IP:-172.28.0.10}
+    ports:
+      # Loopback by default; set VPI_BIND_ADDR to the intended interface to expose the stack.
+      - "${VPI_BIND_ADDR:-127.0.0.1}:${VPI_HTTP_PORT:-80}:8080"
+      - "${VPI_BIND_ADDR:-127.0.0.1}:${VPI_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      # tls.crt and tls.key; see docs/DEPLOYMENT.md. nginx fails to start without them.
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - vpi-app
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  vpi-sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+      target: sympy
+    image: vpi-sandbox:latest
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: "2.0"
+    pids_limit: 128
+    networks:
+      - vpi_sandbox_net
+    environment:
+      VPI_ENV: production
+      VPI_ALLOW_INSECURE_VERIFIER_URL: "1"
+      VPI_SANDBOX_AUTH_TOKEN_FILE: /run/secrets/sandbox_token
+      VPI_SANDBOX_MAX_REQUESTS: "500"
+    secrets:
+      - sandbox_token
+    healthcheck:
+      test: ["CMD", "python", "-m", "sandbox_service", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+secrets:
+  sandbox_token:
+    file: ./secrets/sandbox_token
+
+networks:
+  vpi_net:
+    ipam:
+      config:
+        # Fixed subnet so the proxy has a known address to trust; override both if it clashes.
+        - subnet: ${VPI_NET_SUBNET:-172.28.0.0/24}
+  vpi_sandbox_net:
+    internal: true
+
+volumes:
+  vpi_pgdata:

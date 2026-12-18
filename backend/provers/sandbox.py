@@ -1,0 +1,1120 @@
+"""AST validation, Python subprocess sandbox, native binary containment, and container isolation."""
+
+from __future__ import annotations
+
+import ast
+import functools
+import logging
+import os
+import shutil
+import subprocess  # nosec B404
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import TypeVar, cast
+
+from ..schemas import ProverCheckResult, VerificationStatus
+
+logger = logging.getLogger("backend.verifier")
+
+_T = TypeVar("_T")
+
+ALLOWED_MODULES = {
+    "sympy",
+    "math",
+    "cmath",
+    "fractions",
+    "decimal",
+    "numpy",
+    "itertools",
+    "functools",
+}
+
+FORBIDDEN_BUILTINS = {
+    "open",
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "input",
+    "breakpoint",
+    "globals",
+    "locals",
+    "vars",
+    "getattr",
+    "setattr",
+    "delattr",
+    "memoryview",
+    "exit",
+    "quit",
+    "SystemExit",
+}
+
+# Exception types that, when caught, can swallow a failed `assert` and let the script exit 0.
+_ASSERTION_SWALLOWING_EXCEPTIONS = {"AssertionError", "Exception", "BaseException"}
+
+# Callables / attributes that evaluate strings, touch files, load native code or reach OS modules.
+# `sympify` & friends call `eval` on string arguments, so allowing them defeats the AST filter.
+FORBIDDEN_NAMES = {
+    "sympify",
+    "parse_expr",
+    "parse_latex",
+    "parse_mathematica",
+    "lambdify",
+    "autowrap",
+    "ufuncify",
+    "codegen",
+    "ctypeslib",
+    "ctypes",
+    "f2py",
+    "load",
+    "loadtxt",
+    "genfromtxt",
+    "fromfile",
+    "fromregex",
+    "save",
+    "savez",
+    "savez_compressed",
+    "savetxt",
+    "memmap",
+    "tofile",
+    "dump",
+    "os",
+    "sys",
+    "subprocess",
+    "importlib",
+    "builtins",
+    "pickle",
+    "system",
+    "popen",
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "cr_code",
+    "ag_frame",
+    "ag_code",
+    "f_back",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "f_code",
+    "tb_frame",
+    "tb_next",
+    "co_consts",
+    "format",
+    "format_map",
+}
+
+
+class UnsafeVerificationCodeError(ValueError):
+    """Raised when candidate verification code violates sandbox or soundness rules."""
+
+
+class SandboxOutputLimitError(Exception):
+    """Raised when sandbox subprocess stdout/stderr exceeds the allowed byte limit."""
+
+
+class RemoteModeLocalExecutionError(Exception):
+    """Raised when local subprocess execution is attempted while VPI_VERIFIER_MODE=remote."""
+
+
+def resolve_verifier_hook(name: str, default: _T) -> _T:
+    """Resolve an attribute from `backend.verifier` when loaded so test monkeypatches apply."""
+    mod = sys.modules.get("backend.verifier")
+    if mod is None:
+        return default
+    return cast(_T, getattr(mod, name, default))
+
+
+@functools.lru_cache(maxsize=1)
+def get_sympy_python() -> str:
+    """Return a Python interpreter equipped with SymPy (probed once, on first use, then cached)."""
+    candidates = [
+        sys.executable,
+        "/usr/local/bin/python3",
+        shutil.which("python3") or "",
+    ]
+    for exe in candidates:
+        if not exe:
+            continue
+        try:
+            # Argv is [interpreter, "-c", constant] (bandit B603).
+            probe = subprocess.run(  # nosec B603
+                [exe, "-c", "import sympy"],
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return exe
+        # A broken candidate interpreter just means: try the next one (bandit B112).
+        except Exception:  # nosec B112
+            continue
+    return sys.executable
+
+
+def validate_verification_ast(code: str, require_assertion: bool = False) -> None:
+    """Parse and validate Python verification code before subprocess execution.
+
+    This is a lint-level pre-filter, NOT a security boundary: the real containment is the
+    runtime sandbox in `_SANDBOX_RUNNER` (audit hook + rlimits + isolated cwd/env).
+    """
+    if not code or not code.strip():
+        raise UnsafeVerificationCodeError("Verification script is empty.")
+
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        raise UnsafeVerificationCodeError(f"SyntaxError in verification script: {exc}") from exc
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root not in ALLOWED_MODULES:
+                    raise UnsafeVerificationCodeError(
+                        f"Disallowed import '{alias.name}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                raise UnsafeVerificationCodeError("Relative imports are disallowed.")
+            root = (node.module or "").split(".")[0]
+            if root not in ALLOWED_MODULES:
+                raise UnsafeVerificationCodeError(
+                    f"Disallowed import from '{node.module}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
+                )
+            for alias in node.names:
+                if alias.name in FORBIDDEN_NAMES:
+                    raise UnsafeVerificationCodeError(
+                        f"Forbidden import '{alias.name}' (string evaluation / file / OS access)."
+                    )
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                raise UnsafeVerificationCodeError(
+                    f"Dunder attribute access '{node.attr}' is disallowed."
+                )
+            if node.attr in FORBIDDEN_NAMES:
+                raise UnsafeVerificationCodeError(
+                    f"Forbidden attribute '{node.attr}' (string evaluation / file / OS access)."
+                )
+        elif isinstance(node, ast.ExceptHandler) and _handler_swallows_assertions(node):
+            raise UnsafeVerificationCodeError(
+                "Exception handlers that can catch AssertionError (bare `except`, `Exception`, "
+                "`BaseException`, `AssertionError`) are disallowed: they can hide a failed assertion."
+            )
+        elif isinstance(node, ast.Name):
+            if (
+                node.id in FORBIDDEN_BUILTINS
+                or node.id in FORBIDDEN_NAMES
+                or node.id.startswith("__")
+            ):
+                raise UnsafeVerificationCodeError(
+                    f"Forbidden identifier '{node.id}' in verification script."
+                )
+
+    if require_assertion and not _has_meaningful_assertion(tree):
+        raise UnsafeVerificationCodeError(
+            "Verification script must contain at least one non-trivial `assert` "
+            "(a script that asserts nothing proves nothing)."
+        )
+
+
+def _handler_swallows_assertions(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    for exc in caught:
+        name = exc.id if isinstance(exc, ast.Name) else exc.attr if isinstance(exc, ast.Attribute) else ""
+        if name in _ASSERTION_SWALLOWING_EXCEPTIONS:
+            return True
+    return False
+
+
+def _is_trivial_assert_test(test: ast.expr) -> bool:
+    """True for tests that cannot fail: constants and self-comparisons such as `x == x`."""
+    if isinstance(test, ast.Constant):
+        return True
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], (ast.Eq, ast.LtE, ast.GtE, ast.Is))
+    ):
+        return ast.dump(test.left) == ast.dump(test.comparators[0])
+    return False
+
+
+def _has_meaningful_assertion(tree: ast.AST) -> bool:
+    """True if the script has an `assert` that is not trivially true (`assert True`, `assert x == x`)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and not _is_trivial_assert_test(node.test):
+            return True
+    return False
+
+
+# Runs inside the child interpreter (`python -I -B -c RUNNER <cpu_s> <mem_bytes>`), reading the
+# already AST-validated script from stdin.
+_SANDBOX_RUNNER = r'''
+import ast, os, re, sys
+
+try:
+    import resource
+    _cpu, _mem = int(sys.argv[1]), int(sys.argv[2])
+    for _which, _val in (
+        (resource.RLIMIT_CPU, _cpu),
+        (resource.RLIMIT_FSIZE, 0),
+        (resource.RLIMIT_CORE, 0),
+    ):
+        try:
+            resource.setrlimit(_which, (_val, _val))
+        except (ValueError, OSError):
+            pass
+    if sys.platform.startswith("linux"):
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (_mem, _mem))
+        except (ValueError, OSError):
+            pass
+except ImportError:
+    pass
+
+_code = sys.stdin.read()
+
+_ALLOWED_READ = {os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)}
+_ALLOWED_READ |= {os.path.realpath(p) for p in sys.path if p and os.path.isabs(p)}
+_ALLOWED_READ = tuple(sorted(_ALLOWED_READ))
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+_BLOCKED_EVENTS = frozenset({
+    "os.system", "os.startfile", "os.kill", "os.killpg", "os.remove", "os.rename", "os.rmdir",
+    "os.mkdir", "os.chmod", "os.chown", "os.chdir", "os.chroot", "os.link", "os.symlink",
+    "os.truncate", "os.utime", "os.mkfifo", "os.mknod", "os.setuid", "os.setgid", "os.putenv",
+    "os.unsetenv", "os.fork", "os.forkpty", "os.posix_spawn", "os.add_dll_directory",
+    "pty.spawn", "webbrowser.open", "shutil.rmtree", "shutil.copyfile", "shutil.copytree",
+    "shutil.move", "shutil.make_archive", "shutil.unpack_archive", "shutil.chown",
+})
+_BLOCKED_PREFIXES = (
+    "subprocess.", "socket.", "os.exec", "os.spawn", "urllib.", "http.client.", "smtplib.",
+    "ftplib.", "telnetlib.", "ssl.", "mmap.", "winreg.",
+)
+
+
+def _setup_sandbox():
+    _allowed_read = _ALLOWED_READ
+    _blocked_events = _BLOCKED_EVENTS
+    _blocked_prefixes = _BLOCKED_PREFIXES
+    _write_flags = _WRITE_FLAGS
+    _allowed_roots = frozenset({"sympy", "math", "cmath", "fractions", "decimal", "numpy", "itertools", "functools"})
+    _raw_builtins = __builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__
+    _orig_import = _raw_builtins.get("__import__")
+
+    def _under_allowed(path):
+        try:
+            real = os.path.realpath(os.fsdecode(path))
+        except Exception:
+            return False
+        return any(real == a or real.startswith(a + os.sep) for a in _allowed_read) or real == os.devnull
+
+    def _audit(event, args):
+        if event in _blocked_events or event.startswith(_blocked_prefixes):
+            raise PermissionError("sandbox: blocked audit event " + event)
+        if event == "ctypes.dlopen":
+            if args and args[0] is not None:
+                raise PermissionError("sandbox: native library loading is blocked")
+        elif event.startswith("ctypes."):
+            raise PermissionError("sandbox: blocked audit event " + event)
+        elif event == "open":
+            path = args[0]
+            mode = args[1] if len(args) > 1 else None
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            if isinstance(path, int):
+                return
+            if flags & _write_flags or (isinstance(mode, str) and any(c in mode for c in "wax+")):
+                raise PermissionError("sandbox: file writes are blocked")
+            if not _under_allowed(path):
+                raise PermissionError("sandbox: file reads outside the interpreter paths are blocked")
+        elif event in ("os.listdir", "os.scandir"):
+            path = args[0] if args else None
+            if isinstance(path, (str, bytes, os.PathLike)) and not _under_allowed(path):
+                raise PermissionError("sandbox: directory listing outside the interpreter paths is blocked")
+
+    sys.addaudithook(_audit)
+    sys.dont_write_bytecode = True
+
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level != 0:
+            raise PermissionError("sandbox: relative imports are blocked")
+        root = name.split(".")[0]
+        if root not in _allowed_roots:
+            raise PermissionError(f"sandbox: import of '{name}' is blocked")
+        return _orig_import(name, globals, locals, fromlist, level)
+
+    _allowed_names = (
+        "print", "range", "len", "abs", "sum", "min", "max", "round", "pow", "divmod",
+        "sorted", "reversed", "enumerate", "zip", "map", "filter", "any", "all",
+        "isinstance", "issubclass", "int", "float", "complex", "str", "bool", "list",
+        "tuple", "dict", "set", "frozenset", "slice", "repr", "iter", "next", "object",
+        "AssertionError", "ValueError", "TypeError", "ZeroDivisionError", "ArithmeticError",
+        "OverflowError", "StopIteration", "NotImplementedError", "RuntimeError", "KeyError",
+        "IndexError", "PermissionError", "OSError", "Exception", "BaseException", "__build_class__",
+    )
+
+    _restricted = {k: _raw_builtins[k] for k in _allowed_names if k in _raw_builtins}
+    _restricted["__import__"] = _safe_import
+    return _restricted
+
+
+_RESTRICTED_BUILTINS = _setup_sandbox()
+
+def _setup_sympy_eval_guard(_sp, _sp_parser, _restricted_builtins):
+    _deny_names = frozenset({
+        "lambdify", "parse_expr", "sympify", "S", "var", "preview",
+        "init_session", "init_printing", "print_gtk", "pager_print",
+        "test", "doctest",
+    })
+    _safe_globals = {}
+    for _k in getattr(_sp, "__all__", []):
+        _v = getattr(_sp, _k, None)
+        if _v is None:
+            continue
+        if type(_v).__name__ == "module":
+            continue
+        _m = getattr(_v, "__module__", "") or ""
+        if not _m.startswith("sympy"):
+            continue
+        if _k in _deny_names or _k.startswith("plot"):
+            continue
+        _safe_globals[_k] = _v
+    if hasattr(_sp, "Max"):
+        _safe_globals["max"] = _sp.Max
+    if hasattr(_sp, "Min"):
+        _safe_globals["min"] = _sp.Min
+    for _b in ("abs", "pow", "round"):
+        if _b in _restricted_builtins:
+            _safe_globals[_b] = _restricted_builtins[_b]
+    _safe_globals["__builtins__"] = {}
+
+    def _validate_eval_ast(node, safe_locals):
+        if isinstance(node, ast.Expression):
+            _validate_eval_ast(node.body, safe_locals)
+            return
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str) and len(node.value) > 1000:
+                raise PermissionError("sandbox: string constant too long in sympify expression")
+            if isinstance(node.value, (int, float, complex, str, bool, type(None))):
+                return
+            raise PermissionError("sandbox: forbidden constant type in expression")
+        if isinstance(node, ast.Name):
+            if node.id.startswith("_") or (node.id not in _safe_globals and node.id not in safe_locals):
+                raise PermissionError("sandbox: forbidden name in expression: " + node.id)
+            return
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
+                raise PermissionError("sandbox: forbidden binop in expression")
+            _validate_eval_ast(node.left, safe_locals)
+            _validate_eval_ast(node.right, safe_locals)
+            return
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.USub, ast.UAdd, ast.Not)):
+                raise PermissionError("sandbox: forbidden unary op in expression")
+            _validate_eval_ast(node.operand, safe_locals)
+            return
+        if isinstance(node, ast.BoolOp):
+            for val in node.values:
+                _validate_eval_ast(val, safe_locals)
+            return
+        if isinstance(node, ast.Compare):
+            if not all(isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops):
+                raise PermissionError("sandbox: forbidden comparison op in expression")
+            _validate_eval_ast(node.left, safe_locals)
+            for comp in node.comparators:
+                _validate_eval_ast(comp, safe_locals)
+            return
+        if isinstance(node, (ast.Tuple, ast.List)):
+            if not isinstance(node.ctx, ast.Load):
+                raise PermissionError("sandbox: non-load context in expression")
+            for elt in node.elts:
+                _validate_eval_ast(elt, safe_locals)
+            return
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id.startswith("_") or (node.func.id not in _safe_globals and node.func.id not in safe_locals):
+                    raise PermissionError("sandbox: forbidden call target in expression: " + node.func.id)
+            elif (isinstance(node.func, ast.Call) and
+                  isinstance(node.func.func, ast.Name) and node.func.func.id == "Function" and
+                  len(node.func.args) == 1 and isinstance(node.func.args[0], ast.Constant) and
+                  isinstance(node.func.args[0].value, str) and not node.func.args[0].value.startswith("_") and
+                  not node.func.keywords):
+                pass
+            else:
+                raise PermissionError("sandbox: forbidden call target in expression")
+            for arg in node.args:
+                if isinstance(arg, ast.Starred):
+                    raise PermissionError("sandbox: starred arguments forbidden in expression")
+                _validate_eval_ast(arg, safe_locals)
+            for kw in node.keywords:
+                if kw.arg is None or kw.arg.startswith("_"):
+                    raise PermissionError("sandbox: **kwargs or forbidden kwarg in expression")
+                _validate_eval_ast(kw.value, safe_locals)
+            return
+        raise PermissionError(f"sandbox: forbidden AST node in eval expression: {type(node).__name__}")
+
+    def _guarded_eval_expr(code, local_dict, global_dict):
+        expr_str = code if isinstance(code, str) else ""
+        try:
+            parsed = ast.parse(expr_str, mode="eval")
+        except Exception as _e:
+            raise PermissionError(f"sandbox: invalid expression syntax: {_e}")
+        safe_locals = {}
+        if local_dict:
+            for k, v in local_dict.items():
+                if isinstance(k, str) and not k.startswith("_"):
+                    if isinstance(v, (int, float, complex, str)):
+                        safe_locals[k] = v
+                    else:
+                        m = getattr(type(v), "__module__", "") or ""
+                        if m.startswith("sympy") or m.startswith("mpmath"):
+                            safe_locals[k] = v
+        _validate_eval_ast(parsed, safe_locals)
+        eval_globals = dict(_safe_globals)
+        return eval(compile(parsed, "<string-eval>", "eval"), eval_globals, safe_locals)
+
+    _sp_parser.eval_expr = _guarded_eval_expr
+
+
+if "sympy" in _code:
+    import sympy as _sp
+    import sympy.parsing.sympy_parser as _sp_parser
+    _setup_sympy_eval_guard(_sp, _sp_parser, _RESTRICTED_BUILTINS)
+
+
+def _make_exec_namespace():
+    return {
+        "__name__": "__main__",
+        "__builtins__": dict(_RESTRICTED_BUILTINS),
+    }
+
+
+_ns = _make_exec_namespace()
+for _g in list(globals().keys()):
+    if _g.startswith("_") and _g not in ("_code", "_ns", "_sp", "_sp_parser"):
+        globals().pop(_g, None)
+
+try:
+    exec(compile(_code, "<verification>", "exec"), _ns)
+except BaseException as _exc:
+    import traceback
+    _tb = _exc.__traceback__
+    traceback.print_exception(type(_exc), _exc, _tb.tb_next if _tb is not None else None)
+    sys.exit(1)
+'''
+
+_SANDBOX_MEMORY_BYTES = 2 * 1024**3
+DEFAULT_VERIFIER_IMAGE = "vpi-verifier:latest"
+# Container-private ephemeral tmpfs mount (not a host /tmp file).
+_CONTAINER_TMPFS_SPEC = "/tmp:rw,noexec,nosuid,size=64m"  # nosec B108
+
+
+def _is_production() -> bool:
+    return os.environ.get("VPI_ENV", "").strip().lower() == "production"
+
+
+def is_native_verifier_request(prover: str, code: str) -> bool:
+    """Return True if this verification request will execute a native binary (vs SymPy bridge)."""
+    if prover == "cadabra2":
+        from .cadabra_prover import _BRIDGE_ONLY_DIRECTIVES, _resolve_cadabra_binary
+
+        resolver = resolve_verifier_hook("_resolve_cadabra_binary", _resolve_cadabra_binary)
+        cdb_bin = resolver()
+        has_bridge = any(d in code for d in _BRIDGE_ONLY_DIRECTIVES)
+        return bool(cdb_bin and not has_bridge)
+    if prover == "lean4":
+        from .lean4_prover import _resolve_lean4_binary
+
+        lean_resolver = resolve_verifier_hook("_resolve_lean4_binary", _resolve_lean4_binary)
+        lean_bin, _ = lean_resolver()
+        return bool(lean_bin)
+    return False
+
+
+def get_verifier_mode() -> str:
+    """Return active verification isolation mode: `subprocess`, `remote`, or `container`."""
+    raw = os.environ.get("VPI_VERIFIER_MODE", "").strip().lower()
+    is_prod = _is_production()
+    require_container = os.environ.get("VPI_REQUIRE_CONTAINER_SANDBOX", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    if raw == "container":
+        logger.warning(
+            "VPI_VERIFIER_MODE=container is deprecated and will be removed in a future release. "
+            "Use VPI_VERIFIER_MODE=remote with vpi-sandbox instead."
+        )
+        return "container"
+
+    if raw == "remote":
+        return "remote"
+
+    if raw in ("", "subprocess"):
+        if is_prod and raw == "":
+            return "remote"
+        if is_prod and raw == "subprocess":
+            if os.environ.get("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() != "1":
+                raise RuntimeError(
+                    "VPI_VERIFIER_MODE=subprocess is disallowed in production. "
+                    "Deploy vpi-sandbox and use VPI_VERIFIER_MODE=remote, or set "
+                    "VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1 as a temporary break-glass."
+                )
+            return "subprocess"
+        if require_container:
+            raise RuntimeError(
+                "VPI_REQUIRE_CONTAINER_SANDBOX=1 requires VPI_VERIFIER_MODE=remote or container"
+            )
+        return "subprocess"
+
+    if is_prod:
+        raise RuntimeError(
+            f"Invalid VPI_VERIFIER_MODE={raw!r} in production; expected 'remote' or 'subprocess' (with break-glass)"
+        )
+    logger.warning("Invalid VPI_VERIFIER_MODE=%r; defaulting to 'subprocess'", raw)
+    if require_container:
+        raise RuntimeError(
+            "VPI_REQUIRE_CONTAINER_SANDBOX=1 requires VPI_VERIFIER_MODE=remote or container"
+        )
+    return "subprocess"
+
+
+def get_verifier_url() -> str:
+    """Return the base URL of the remote verification sandbox service."""
+    return os.environ.get("VPI_VERIFIER_URL", "").strip().rstrip("/")
+
+
+def get_verifier_auth_token() -> str:
+    """Return configured authentication token for the sandbox service, from env or token file."""
+    token = os.environ.get("VPI_SANDBOX_AUTH_TOKEN", "").strip()
+    if token:
+        return token
+    token_file = os.environ.get("VPI_SANDBOX_AUTH_TOKEN_FILE", "").strip()
+    if token_file:
+        p = Path(token_file)
+        if p.is_file():
+            return p.read_text().strip()
+    return ""
+
+
+def validate_verifier_settings() -> None:
+    """Validate sandbox configuration at application/worker startup."""
+    mode = get_verifier_mode()
+    is_prod = _is_production()
+
+    if is_prod and mode == "subprocess":
+        if os.environ.get("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() == "1":
+            logger.warning(
+                "SECURITY WARNING: Running untrusted verification in-process in production "
+                "via VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1 break-glass."
+            )
+        else:
+            raise RuntimeError(
+                "VPI_VERIFIER_MODE=subprocess is disallowed in production without break-glass."
+            )
+
+    if mode == "remote":
+        url = get_verifier_url()
+        if not url:
+            raise RuntimeError("VPI_VERIFIER_MODE=remote requires VPI_VERIFIER_URL to be set.")
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise RuntimeError(f"VPI_VERIFIER_URL must start with http:// or https:// (got {url!r})")
+        if "@" in url:
+            raise RuntimeError("VPI_VERIFIER_URL must not contain embedded credentials.")
+
+        if is_prod:
+            token = get_verifier_auth_token()
+            if not token:
+                raise RuntimeError(
+                    "VPI_SANDBOX_AUTH_TOKEN or VPI_SANDBOX_AUTH_TOKEN_FILE is required when VPI_ENV=production."
+                )
+            if url.startswith("http://"):
+                allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
+                if not allow_insecure:
+                    raise RuntimeError(
+                        "VPI_VERIFIER_URL must use https:// in production, or set "
+                        "VPI_ALLOW_INSECURE_VERIFIER_URL=1 for internal networks."
+                    )
+
+
+def get_verifier_image() -> str:
+    """Return configured container image for isolated verifier runs."""
+    return os.environ.get("VPI_VERIFIER_IMAGE", "").strip() or DEFAULT_VERIFIER_IMAGE
+
+
+def _resolve_container_runtime() -> str | None:
+    explicit = os.environ.get("VPI_CONTAINER_RUNTIME", "").strip()
+    if explicit:
+        return explicit if Path(explicit).is_file() else shutil.which(explicit)
+    return shutil.which("docker") or shutil.which("podman")
+
+
+def _build_container_command(
+    runtime: str,
+    image: str,
+    workdir: str,
+    inner_cmd: list[str],
+    *,
+    memory_limit: str = "1g",
+    cpus: str = "1",
+    pids_limit: int = 64,
+    readonly_workdir: bool = False,
+    container_name: str | None = None,
+    extra_mounts: list[tuple[str, str, str]] | None = None,
+) -> list[str]:
+    mount_mode = "ro" if readonly_workdir else "rw"
+    cmd = [
+        runtime,
+        "run",
+        "--rm",
+        "-i",
+    ]
+    if container_name:
+        cmd.extend(["--name", container_name])
+    cmd.extend([
+        "--network=none",
+        "--read-only",
+        "--tmpfs",
+        _CONTAINER_TMPFS_SPEC,
+        f"--pids-limit={pids_limit}",
+        f"--memory={memory_limit}",
+        f"--cpus={cpus}",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user",
+        "65532:65532",
+        "-v",
+        f"{workdir}:/work:{mount_mode}",
+    ])
+    if extra_mounts:
+        for host, dest, mode in extra_mounts:
+            cmd.extend(["-v", f"{host}:{dest}:{mode}"])
+    cmd.extend([
+        "-w",
+        "/work",
+        "-e",
+        "HOME=/tmp",
+        image,
+        *inner_cmd,
+    ])
+    return cmd
+
+
+def _run_container_contained(
+    inner_cmd: list[str],
+    *,
+    timeout_seconds: float,
+    workdir: str,
+    stdin_text: str | None = None,
+    memory_limit: str = "1g",
+    cpus: str = "1",
+    pids_limit: int = 64,
+    readonly_workdir: bool = False,
+    extra_mounts: list[tuple[str, str, str]] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    runtime_fn = resolve_verifier_hook("_resolve_container_runtime", _resolve_container_runtime)
+    runtime = runtime_fn()
+    if not runtime:
+        raise RuntimeError("VPI_VERIFIER_MODE=container requires docker or podman on PATH")
+    cname = f"vpi-verify-{uuid.uuid4().hex[:12]}"
+    argv = _build_container_command(
+        runtime=runtime,
+        image=get_verifier_image(),
+        workdir=workdir,
+        inner_cmd=inner_cmd,
+        memory_limit=memory_limit,
+        cpus=cpus,
+        pids_limit=pids_limit,
+        readonly_workdir=readonly_workdir,
+        container_name=cname,
+        extra_mounts=extra_mounts,
+    )
+    # Hardened rootless/no-network container CLI invocation (bandit B603).
+    try:
+        return subprocess.run(  # nosec B603
+            argv,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run(  # nosec B603
+                [runtime, "rm", "-f", cname],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001  # nosec B110
+            pass
+        raise
+
+
+def _sandbox_env(scratch: str | None = None) -> dict[str, str]:
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    if scratch is not None:
+        env["HOME"] = scratch
+    return env
+
+
+_NATIVE_LAUNCHER = r'''
+import os, sys
+try:
+    import resource
+    _cpu, _fsize, _mem = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+    for _which, _val in (
+        (resource.RLIMIT_CPU, _cpu),
+        (resource.RLIMIT_FSIZE, _fsize),
+        (resource.RLIMIT_CORE, 0),
+    ):
+        try:
+            resource.setrlimit(_which, (_val, _val))
+        except (ValueError, OSError):
+            pass
+    if _mem > 0 and sys.platform.startswith("linux"):
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (_mem, _mem))
+        except (ValueError, OSError):
+            pass
+except ImportError:
+    pass
+os.execv(sys.argv[4], sys.argv[4:])
+'''
+
+_NATIVE_FSIZE_BYTES = 16 * 1024**2
+_NATIVE_CADABRA_MEMORY_BYTES = 2 * 1024**3
+_NATIVE_LEAN_MEMORY_BYTES = 8 * 1024**3  # Mathlib-backed elaboration is memory hungry (Linux only)
+_NATIVE_ENV_PASSTHROUGH = ("ELAN_HOME", "LANG", "LC_ALL")
+
+
+def _native_env(binary: str, *, home_dir: str | None = None) -> dict[str, str]:
+    """Minimal environment for a native prover: PATH + scratch HOME + explicitly configured locale/ELAN."""
+    path_dirs = [str(Path(binary).parent), "/usr/local/bin", "/usr/bin", "/bin"]
+    env = {
+        "PATH": os.pathsep.join(dict.fromkeys(path_dirs)),
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    if home_dir is not None:
+        env["HOME"] = home_dir
+    for key in _NATIVE_ENV_PASSTHROUGH:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def _run_bounded_subprocess(
+    argv: list[str],
+    *,
+    input_text: str | None = None,
+    timeout_seconds: float = 5.0,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    max_output_bytes: int = 64 * 1024,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with bounded stdout/stderr and process group termination on timeout or limit."""
+    import signal
+    import threading
+
+    is_posix = os.name == "posix"
+    proc = subprocess.Popen(  # nosec B603
+        argv,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+        start_new_session=is_posix,
+    )
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    limit_exceeded = threading.Event()
+
+    def _kill_proc_group() -> None:
+        if is_posix:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        else:
+            try:
+                proc.kill()
+            except Exception:  # nosec B110
+                pass
+
+    def _feed_stdin() -> None:
+        if proc.stdin is not None and input_text is not None:
+            try:
+                proc.stdin.write(input_text)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+
+    def _read_stream(stream, chunks: list[str]) -> None:
+        if stream is None:
+            return
+        total_bytes = 0
+        try:
+            for line in iter(stream.readline, ""):
+                if limit_exceeded.is_set():
+                    break
+                total_bytes += len(line.encode("utf-8", errors="replace"))
+                if total_bytes > max_output_bytes:
+                    limit_exceeded.set()
+                    _kill_proc_group()
+                    break
+                chunks.append(line)
+        except Exception:  # nosec B110
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:  # nosec B110
+                pass
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stdout_thread = threading.Thread(target=_read_stream, args=(proc.stdout, stdout_chunks), daemon=True)
+    stderr_thread = threading.Thread(target=_read_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+
+    stdin_thread.start()
+    stdout_thread.start()
+    stderr_thread.start()
+
+    try:
+        proc.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        _kill_proc_group()
+        proc.wait()
+        stdout_thread.join(timeout=1.0)
+        stderr_thread.join(timeout=1.0)
+        raise subprocess.TimeoutExpired(argv, timeout_seconds) from None
+
+    stdout_thread.join(timeout=1.0)
+    stderr_thread.join(timeout=1.0)
+
+    if limit_exceeded.is_set():
+        raise SandboxOutputLimitError(f"Output exceeded {max_output_bytes} bytes limit.")
+
+    return subprocess.CompletedProcess(
+        args=argv,
+        returncode=proc.returncode,
+        stdout="".join(stdout_chunks),
+        stderr="".join(stderr_chunks),
+    )
+
+
+def _run_native_contained(
+    cmd: list[str],
+    *,
+    timeout_seconds: float,
+    cwd: str,
+    memory_bytes: int = _NATIVE_CADABRA_MEMORY_BYTES,
+) -> subprocess.CompletedProcess[str]:
+    """Run a native prover binary (absolute path in `cmd[0]`) with scratch cwd, scrubbed env, and rlimits."""
+    if get_verifier_mode() == "remote":
+        raise RemoteModeLocalExecutionError(
+            "Local native execution is disallowed when VPI_VERIFIER_MODE=remote."
+        )
+
+    if get_verifier_mode() == "container":
+        cwd_real = os.path.realpath(cwd)
+        inner_cmd = [Path(cmd[0]).name]
+        extra_mounts: list[tuple[str, str, str]] = []
+        for idx, arg in enumerate(cmd[1:]):
+            try:
+                arg_real = os.path.realpath(arg)
+                if arg_real.startswith(cwd_real + os.sep):
+                    inner_cmd.append("/work/" + os.path.relpath(arg_real, cwd_real))
+                elif os.path.isfile(arg_real):
+                    parent_real = os.path.dirname(arg_real)
+                    basename = os.path.basename(arg_real)
+                    dest_dir = f"/work-input-{idx}"
+                    extra_mounts.append((parent_real, dest_dir, "ro"))
+                    inner_cmd.append(f"{dest_dir}/{basename}")
+                else:
+                    inner_cmd.append(arg)
+            except Exception:  # noqa: BLE001
+                inner_cmd.append(arg)
+        mem_gb = max(1, memory_bytes // (1024**3))
+        container_runner = resolve_verifier_hook(
+            "_run_container_contained", _run_container_contained
+        )
+        if extra_mounts:
+            return container_runner(
+                inner_cmd,
+                timeout_seconds=timeout_seconds,
+                workdir=cwd,
+                memory_limit=f"{mem_gb}g",
+                extra_mounts=extra_mounts,
+            )
+        return container_runner(
+            inner_cmd,
+            timeout_seconds=timeout_seconds,
+            workdir=cwd,
+            memory_limit=f"{mem_gb}g",
+        )
+
+    argv = [
+        get_sympy_python(),
+        "-I",
+        "-B",
+        "-c",
+        _NATIVE_LAUNCHER,
+        str(int(timeout_seconds) + 2),
+        str(_NATIVE_FSIZE_BYTES),
+        str(memory_bytes),
+        *cmd,
+    ]
+    bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)
+    return bounded_runner(
+        argv,
+        timeout_seconds=timeout_seconds,
+        cwd=cwd,
+        env=_native_env(cmd[0], home_dir=cwd),
+    )
+
+
+def _execute_python_sandbox(
+    code: str,
+    prover: str,
+    engine_used: str,
+    display_code: str,
+    timeout_seconds: float = 5.0,
+    require_assertion: bool = False,
+) -> ProverCheckResult:
+    if get_verifier_mode() == "remote":
+        raise RemoteModeLocalExecutionError(
+            "Local Python sandbox execution is disallowed when VPI_VERIFIER_MODE=remote."
+        )
+
+    started = time.perf_counter()
+    validator = resolve_verifier_hook("validate_verification_ast", validate_verification_ast)
+    try:
+        validator(code, require_assertion=require_assertion)
+    except UnsafeVerificationCodeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover=prover,  # type: ignore[arg-type]
+            engine_used=engine_used,
+            code=display_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"AST Sandbox Rejection: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )
+
+    try:
+        mode = get_verifier_mode()
+        with tempfile.TemporaryDirectory(prefix="vpi-sandbox-") as scratch:
+            if mode == "container":
+                container_runner = resolve_verifier_hook(
+                    "_run_container_contained", _run_container_contained
+                )
+                proc = container_runner(
+                    [
+                        "python3",
+                        "-I",
+                        "-B",
+                        "-c",
+                        _SANDBOX_RUNNER,
+                        str(int(timeout_seconds) + 2),
+                        str(_SANDBOX_MEMORY_BYTES),
+                    ],
+                    timeout_seconds=timeout_seconds,
+                    workdir=scratch,
+                    stdin_text=code,
+                    readonly_workdir=True,
+                )
+            else:
+                bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)
+                proc = bounded_runner(
+                    [
+                        get_sympy_python(),
+                        "-I",
+                        "-B",
+                        "-c",
+                        _SANDBOX_RUNNER,
+                        str(int(timeout_seconds) + 2),
+                        str(_SANDBOX_MEMORY_BYTES),
+                    ],
+                    input_text=code,
+                    timeout_seconds=timeout_seconds,
+                    cwd=scratch,
+                    env=_sandbox_env(scratch),
+                )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+
+        if proc.returncode != 0:
+            status: VerificationStatus = "FAILED"
+        elif "WARNING:" in stdout:
+            status = "WARNING"
+        else:
+            status = "VERIFIED"
+
+        return ProverCheckResult(
+            prover=prover,  # type: ignore[arg-type]
+            engine_used=engine_used,
+            code=display_code,
+            status=status,
+            stdout=stdout[:3000],
+            stderr=stderr[:3000],
+            duration_ms=round(elapsed_ms, 2),
+        )
+    except subprocess.TimeoutExpired:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover=prover,  # type: ignore[arg-type]
+            engine_used=engine_used,
+            code=display_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Execution timed out after {timeout_seconds:.1f}s.",
+            duration_ms=round(elapsed_ms, 2),
+        )
+    except SandboxOutputLimitError:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover=prover,  # type: ignore[arg-type]
+            engine_used=engine_used,
+            code=display_code,
+            status="FAILED",
+            stdout="",
+            stderr="Output exceeded 64 KiB limit.",
+            duration_ms=round(elapsed_ms, 2),
+        )
+    except RuntimeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover=prover,  # type: ignore[arg-type]
+            engine_used=engine_used,
+            code=display_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Container Sandbox Error: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )

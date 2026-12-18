@@ -1,0 +1,508 @@
+"""Durable background deliberation worker, job queue backends, and distributed session locks."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import time
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol
+
+from .orchestrator import DeliberationSession, PhaseExecutionError, SandboxUnavailableError
+from .persistence import PersistenceStore
+from .provers.remote_client import close_remote_sandbox_client
+from .provers.sandbox import validate_verifier_settings
+from .pubsub import EventPubSub, build_pubsub_from_env, get_redis_url
+from .schemas import PhaseId
+
+logger = logging.getLogger(__name__)
+
+_REDIS_UNLOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+_REDIS_RENEW_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('EXPIRE', KEYS[1], ARGV[2])
+    return 1
+end
+return 0
+"""
+
+
+def get_worker_mode() -> Literal["inline", "external"]:
+    """Return active background execution mode: `inline` (in-process) or `external` (worker queue)."""
+    raw = os.environ.get("VPI_WORKER_MODE", "").strip().lower()
+    if raw == "external":
+        return "external"
+    return "inline"
+
+
+@dataclass(frozen=True)
+class DeliberationJob:
+    """Serializable background job unit for a deliberation session."""
+
+    job_id: str
+    session_id: str
+    action: Literal["run_all"] = "run_all"
+    owner_id: str = "local"
+    enqueued_at: str = ""
+
+    @classmethod
+    def create(cls, session_id: str, owner_id: str = "local") -> DeliberationJob:
+        return cls(
+            job_id=uuid.uuid4().hex,
+            session_id=session_id,
+            action="run_all",
+            owner_id=owner_id,
+            enqueued_at=datetime.now(UTC).isoformat(),
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_json(cls, raw: str | bytes) -> DeliberationJob:
+        text = raw.decode() if isinstance(raw, bytes) else raw
+        data = json.loads(text)
+        return cls(
+            job_id=str(data["job_id"]),
+            session_id=str(data["session_id"]),
+            action="run_all",
+            owner_id=str(data.get("owner_id", "local")),
+            enqueued_at=str(data.get("enqueued_at", "")),
+        )
+
+
+def session_advisory_lock_key(session_id: str) -> int:
+    """Deterministic signed 64-bit integer key for PostgreSQL `pg_advisory_lock`."""
+    digest = hashlib.blake2b(f"vpi:{session_id}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "big", signed=True)
+
+
+class SessionLockBackend(Protocol):
+    """Distributed per-session mutual-exclusion lock."""
+
+    async def acquire(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool: ...
+
+    async def renew(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool: ...
+
+    async def release(self, session_id: str, owner: str) -> None: ...
+
+    async def is_locked(self, session_id: str) -> bool: ...
+
+
+class JobQueueBackend(Protocol):
+    """Durable or in-memory job queue for `DeliberationJob`s."""
+
+    async def enqueue(self, job: DeliberationJob) -> None: ...
+
+    async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None: ...
+
+    async def ack(self, job: DeliberationJob) -> None: ...
+
+    async def mark_cancelled(self, session_id: str) -> None: ...
+
+    async def is_cancelled(self, session_id: str) -> bool: ...
+
+    async def clear_cancelled(self, session_id: str) -> None: ...
+
+    async def pending_count(self) -> int: ...
+
+
+class InMemorySessionLock:
+    """Single-process async lock with TTL expiry (also used for multi-worker tests)."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, tuple[str, float]] = {}
+        self._mu = asyncio.Lock()
+
+    def _purge_expired(self, now: float) -> None:
+        expired = [sid for sid, (_, exp) in self._locks.items() if exp <= now]
+        for sid in expired:
+            del self._locks[sid]
+
+    async def acquire(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+        now = time.monotonic()
+        async with self._mu:
+            self._purge_expired(now)
+            if session_id in self._locks:
+                return False
+            self._locks[session_id] = (owner, now + max(1.0, ttl_seconds))
+            return True
+
+    async def renew(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+        now = time.monotonic()
+        async with self._mu:
+            self._purge_expired(now)
+            entry = self._locks.get(session_id)
+            if entry is None or entry[0] != owner:
+                return False
+            self._locks[session_id] = (owner, now + max(1.0, ttl_seconds))
+            return True
+
+    async def release(self, session_id: str, owner: str) -> None:
+        async with self._mu:
+            entry = self._locks.get(session_id)
+            if entry is not None and entry[0] == owner:
+                del self._locks[session_id]
+
+    async def is_locked(self, session_id: str) -> bool:
+        now = time.monotonic()
+        async with self._mu:
+            self._purge_expired(now)
+            return session_id in self._locks
+
+
+class RedisSessionLock:
+    """Redis SET NX EX per-session lock with atomic compare-and-delete release."""
+
+    def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
+        self._url = (redis_url or "").strip() or get_redis_url()
+        self._client = client
+        self._unlock_script: Any | None = None
+        self._renew_script: Any | None = None
+
+    def _redis(self) -> Any:
+        if self._client is None:
+            import redis.asyncio as aioredis
+
+            self._client = aioredis.from_url(self._url)
+        return self._client
+
+    async def acquire(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+        ok = await self._redis().set(
+            f"vpi:lock:{session_id}",
+            owner,
+            nx=True,
+            ex=max(1, int(ttl_seconds)),
+        )
+        return bool(ok)
+
+    async def renew(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+        client = self._redis()
+        if self._renew_script is None:
+            self._renew_script = client.register_script(_REDIS_RENEW_LUA)
+        res = await self._renew_script(
+            keys=[f"vpi:lock:{session_id}"],
+            args=[owner, str(max(1, int(ttl_seconds)))],
+        )
+        return bool(res)
+
+    async def release(self, session_id: str, owner: str) -> None:
+        client = self._redis()
+        if self._unlock_script is None:
+            self._unlock_script = client.register_script(_REDIS_UNLOCK_LUA)
+        await self._unlock_script(keys=[f"vpi:lock:{session_id}"], args=[owner])
+
+    async def is_locked(self, session_id: str) -> bool:
+        return bool(await self._redis().exists(f"vpi:lock:{session_id}"))
+
+
+class PostgresAdvisoryLock:
+    """PostgreSQL `pg_try_advisory_lock` per-session lock for Redis-free multi-replica setups."""
+
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._conns: dict[tuple[str, str], Any] = {}
+
+    async def acquire(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+        import psycopg
+
+        key = session_advisory_lock_key(session_id)
+        conn = await psycopg.AsyncConnection.connect(self._dsn, autocommit=True)
+        row = await (await conn.execute("SELECT pg_try_advisory_lock(%s)", (key,))).fetchone()
+        if row and bool(row[0]):
+            self._conns[(session_id, owner)] = conn
+            return True
+        await conn.close()
+        return False
+
+    async def renew(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+        return (session_id, owner) in self._conns
+
+    async def release(self, session_id: str, owner: str) -> None:
+        conn = self._conns.pop((session_id, owner), None)
+        if conn is not None:
+            key = session_advisory_lock_key(session_id)
+            try:
+                await conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            finally:
+                await conn.close()
+
+    async def is_locked(self, session_id: str) -> bool:
+        import psycopg
+
+        key = session_advisory_lock_key(session_id)
+        classid = (key >> 32) & 0xFFFFFFFF
+        objid = key & 0xFFFFFFFF
+        async with await psycopg.AsyncConnection.connect(self._dsn, autocommit=True) as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                    "AND objsubid = 1 AND classid = %s AND objid = %s)",
+                    (classid, objid),
+                )
+            ).fetchone()
+            return bool(row and row[0])
+
+
+class InMemoryJobQueue:
+    """Async FIFO queue for single-process testing of the external worker lifecycle."""
+
+    def __init__(self) -> None:
+        self._q: asyncio.Queue[DeliberationJob] = asyncio.Queue()
+        self._cancelled: set[str] = set()
+
+    async def enqueue(self, job: DeliberationJob) -> None:
+        await self._q.put(job)
+
+    async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None:
+        try:
+            return await asyncio.wait_for(self._q.get(), timeout=timeout_seconds)
+        except TimeoutError:
+            return None
+
+    async def ack(self, job: DeliberationJob) -> None:
+        return None
+
+    async def mark_cancelled(self, session_id: str) -> None:
+        self._cancelled.add(session_id)
+
+    async def is_cancelled(self, session_id: str) -> bool:
+        return session_id in self._cancelled
+
+    async def clear_cancelled(self, session_id: str) -> None:
+        self._cancelled.discard(session_id)
+
+    async def pending_count(self) -> int:
+        return self._q.qsize()
+
+
+class RedisJobQueue:
+    """Redis list-backed durable job queue (`RPUSH`/`BLMOVE`) with cancellation flags."""
+
+    QUEUE_KEY = "vpi:jobs:deliberation"
+    PROCESSING_KEY = "vpi:jobs:deliberation:processing"
+
+    def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
+        self._url = (redis_url or "").strip() or get_redis_url()
+        self._client = client
+
+    def _redis(self) -> Any:
+        if self._client is None:
+            import redis.asyncio as aioredis
+
+            self._client = aioredis.from_url(self._url)
+        return self._client
+
+    async def enqueue(self, job: DeliberationJob) -> None:
+        await self._redis().rpush(self.QUEUE_KEY, job.to_json())
+
+    async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None:
+        raw = await self._redis().blmove(
+            self.QUEUE_KEY,
+            self.PROCESSING_KEY,
+            timeout=max(1, int(timeout_seconds)),
+            src="LEFT",
+            dest="RIGHT",
+        )
+        if not raw:
+            return None
+        return DeliberationJob.from_json(raw)
+
+    async def ack(self, job: DeliberationJob) -> None:
+        await self._redis().lrem(self.PROCESSING_KEY, 1, job.to_json())
+
+    async def requeue_inflight(self) -> int:
+        client = self._redis()
+        count = 0
+        while (
+            await client.lmove(self.PROCESSING_KEY, self.QUEUE_KEY, src="RIGHT", dest="LEFT")
+            is not None
+        ):
+            count += 1
+        return count
+
+    async def mark_cancelled(self, session_id: str) -> None:
+        await self._redis().set(f"vpi:cancel:{session_id}", "1", ex=3600)
+
+    async def is_cancelled(self, session_id: str) -> bool:
+        return bool(await self._redis().exists(f"vpi:cancel:{session_id}"))
+
+    async def clear_cancelled(self, session_id: str) -> None:
+        await self._redis().delete(f"vpi:cancel:{session_id}")
+
+    async def pending_count(self) -> int:
+        return int(await self._redis().llen(self.QUEUE_KEY))
+
+
+class DeliberationWorker:
+    """Background worker executing queued deliberation jobs under distributed session locks."""
+
+    def __init__(
+        self,
+        store: PersistenceStore,
+        queue: JobQueueBackend,
+        lock: SessionLockBackend,
+        pubsub: EventPubSub | None = None,
+        *,
+        lock_ttl_seconds: float = 300.0,
+        pace_seconds: float = 0.05,
+    ) -> None:
+        self.store = store
+        self.queue = queue
+        self.lock = lock
+        self.pubsub = pubsub
+        self.lock_ttl_seconds = lock_ttl_seconds
+        self.pace_seconds = pace_seconds
+
+    async def execute_session_job(
+        self, session_id: str
+    ) -> Literal["completed", "cancelled", "failed", "not_found", "locked"]:
+        """Execute all remaining phases for `session_id` while holding its distributed lock."""
+        owner = uuid.uuid4().hex
+        acquired = await self.lock.acquire(
+            session_id, owner, ttl_seconds=self.lock_ttl_seconds
+        )
+        if not acquired:
+            logger.info("Skipping session job; lock already held", extra={"session_id": session_id})
+            return "locked"
+
+        interval = max(0.05, self.lock_ttl_seconds / 3.0)
+
+        async def _heartbeat() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    await self.lock.renew(session_id, owner, ttl_seconds=self.lock_ttl_seconds)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to renew session lock",
+                        extra={"session_id": session_id},
+                        exc_info=True,
+                    )
+
+        heartbeat_task = asyncio.create_task(_heartbeat())
+        try:
+            publisher = self.pubsub.publish_sync if self.pubsub is not None else None
+            session = DeliberationSession.restore_from_store(
+                session_id=session_id,
+                store=self.store,
+                pace_seconds=self.pace_seconds,
+                event_publisher=publisher,
+            )
+            if session is None:
+                return "not_found"
+
+            session.failure_reason = None
+            try:
+                while session.phase != PhaseId.COMPLETED:
+                    if await self.queue.is_cancelled(session_id):
+                        session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
+                        await session._flush_persistence()
+                        await self.queue.clear_cancelled(session_id)
+                        return "cancelled"
+                    await session.advance_one_phase()
+                    if self.pace_seconds > 0:
+                        await asyncio.sleep(self.pace_seconds)
+                return "completed"
+            except SandboxUnavailableError as exc:
+                logger.error(
+                    "Worker session job failed due to sandbox outage",
+                    extra={"session_id": session_id},
+                    exc_info=exc,
+                )
+                session.mark_failed(
+                    "Verification sandbox unavailable; resume this session when it is restored."
+                )
+                return "failed"
+            except PhaseExecutionError as exc:
+                logger.error(
+                    "Worker session job failed in phase execution",
+                    extra={"session_id": session_id},
+                    exc_info=exc,
+                )
+                session.mark_failed(str(exc))
+                return "failed"
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Worker session job failed", extra={"session_id": session_id}, exc_info=exc)
+                session.mark_failed("An internal error stopped this session. See server logs.")
+                return "failed"
+        finally:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            await self.lock.release(session_id, owner)
+
+    async def process_one(self, timeout_seconds: float = 0.5) -> str | None:
+        """Dequeue and execute at most one job; returns outcome or None if queue was empty."""
+        job = await self.queue.dequeue(timeout_seconds=timeout_seconds)
+        if job is None:
+            return None
+        try:
+            return await self.execute_session_job(job.session_id)
+        finally:
+            await self.queue.ack(job)
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        """Continuously process queued jobs until `stop_event` is set."""
+        while stop_event is None or not stop_event.is_set():
+            await self.process_one(timeout_seconds=0.5)
+
+
+async def run_session_job(ctx: dict[str, Any], session_id: str) -> str:
+    """ARQ-compatible task entrypoint delegating to `DeliberationWorker`."""
+    store = ctx.get("store") or PersistenceStore()
+    queue = ctx.get("queue")
+    if queue is None:
+        queue = RedisJobQueue() if get_redis_url() else InMemoryJobQueue()
+    lock = ctx.get("lock") or RedisSessionLock()
+    pubsub = ctx.get("pubsub")
+    worker = DeliberationWorker(store=store, queue=queue, lock=lock, pubsub=pubsub)
+    return await worker.execute_session_job(session_id)
+
+
+class WorkerSettings:
+    """ARQ worker configuration (`arq backend.worker.WorkerSettings`)."""
+
+    functions = [run_session_job]
+
+
+async def _run_cli_worker() -> None:  # pragma: no cover - CLI entrypoint
+    validate_verifier_settings()
+    store = PersistenceStore()
+    redis_url = get_redis_url()
+    if not redis_url:
+        raise RuntimeError("VPI_REDIS_URL must be set to run the standalone worker.")
+    pubsub = build_pubsub_from_env()
+    worker = DeliberationWorker(
+        store=store,
+        queue=RedisJobQueue(redis_url=redis_url),
+        lock=RedisSessionLock(redis_url=redis_url),
+        pubsub=pubsub,
+    )
+    try:
+        await worker.run_forever()
+    finally:
+        if pubsub is not None:
+            await pubsub.close()
+        try:
+            close_remote_sandbox_client()
+        except Exception:  # noqa: BLE001
+            logger.debug("Failed to close remote sandbox client on worker exit", exc_info=True)
+        store.close()
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI entrypoint
+    asyncio.run(_run_cli_worker())

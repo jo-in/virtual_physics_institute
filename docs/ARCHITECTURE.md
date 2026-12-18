@@ -1,0 +1,253 @@
+# Architecture & Design Choices — Virtual Physics Institute
+
+This document outlines the system architecture, key design decisions, and trade-offs behind the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent virtual world built for deliberating advanced theoretical and observational physics problems (Quantum Chromodynamics, General Relativity, Quantum Gravity, and Particle Phenomenology).
+
+---
+
+## 1. Design Philosophy: Why Standard Multi-Agent Chat Fails in Hard Physics
+
+Putting multiple LLM agents in an unstructured group chat produces three predictable failure modes on frontier science problems:
+
+1. **Anchoring & Groupthink:** Once the first agent proposes an ansatz, subsequent agents copy its framing rather than exploring orthogonal mathematical formulations.
+2. **Rhetorical Eloquence over Mathematical Truth:** Agents frequently vote for fluent prose while overlooking broken gauge symmetries, missing factors, or dimensional inconsistencies.
+3. **Context Window Degradation at Scale:** Scaling a session to `150–1,200+` LLM calls by appending raw chat transcripts fills context windows with abandoned algebra, causing reasoning quality to degrade after ~20 turns.
+
+To overcome these failure modes, the architecture separates **the deliberation engine** (a tool-gated evolutionary state machine) from **the spatial world layer** (a 5-zone institute driven by real-time Server-Sent Events).
+
+---
+
+## 2. System Topology
+
+```mermaid
+flowchart TB
+    subgraph Client["Browser Client (Zero-Build ES Modules + SVG + KaTeX)"]
+        UI_Map["5-Zone Spatial Floorplan (Animated SVG Avatars)"]
+        UI_Board["Chalkboard Derivation Graph (KaTeX Equations & Step Critiques)"]
+        UI_Pub["Dual-Format Publication Reader (ASD-STE100 + Technical Math Paper)"]
+        UI_Lab["Compute Lab Console, Rubric Matrix & Budget Meters"]
+        UI_Chair["Seminar Chair Controls (Quotas, Stepping, Directives)"]
+    end
+
+    subgraph Ingress["Ingress / Reverse Proxy (nginx.conf)"]
+        Nginx["NGINX Proxy (Unbuffered SSE, HTTP/1.1 Upstream Keepalive, Header Forwarding)"]
+    end
+
+    subgraph Server["FastAPI Backend (backend/)"]
+        API["REST + SSE Endpoints (app.py)"]
+        Orch["Multi-Generation & UCT MCTS Orchestrator (orchestrator/ + mcts.py)"]
+        Store["Persistent Event & Checkpoint Store: SQLite WAL / PostgreSQL Pool (persistence.py)"]
+        Compressor["Bounded Blackboard Compressor (schemas.py)"]
+        Budget["Hard Equal Quota & Cost Enforcer (budget.py :: BudgetGuard)"]
+        LLM["Pooled & Retried LLM Gateway (llm_provider.py)"]
+        Sandbox["Multi-Prover Verifier: SymPy + Cadabra2 + Lean 4 (provers/ via verifier.py)"]
+        Arxiv["arXiv Atom API + Curated Fallback (arxiv_client.py)"]
+        SecObs["OIDC / Sessions / RBAC, Rate Limit, Run Limits, Logs & Prometheus Metrics (security.py, oidc.py, auth_sessions.py, run_limits.py, logging_config.py, metrics.py)"]
+        Scale["Job Queue, Session Locks & Event Pub/Sub (worker.py, pubsub.py)"]
+    end
+
+    subgraph External["External / Isolated Execution"]
+        Providers["Heterogeneous LLMs: Gemini / Claude / OpenAI & o-series / DeepSeek-R1 / Ollama / Benchmark"]
+        Redis["Optional Redis (jobs, locks, pub/sub, shared rate limits) + external worker processes"]
+        Subproc["Isolated Subprocesses or Rootless Container (Dockerfile.verifier): SymPy / Cadabra2 / Lean 4"]
+        ArxivAPI["export.arxiv.org"]
+    end
+
+    UI_Chair -->|"POST /api/sessions, /advance, /cancel, /directive"| Nginx
+    Nginx -->|"Proxy with X-Forwarded-*, Host"| API
+    API -->|"GET /api/sessions/{id}/events (SSE + Last-Event-ID)"| Nginx
+    Nginx -->|"Unbuffered SSE Stream (X-Accel-Buffering: no)"| UI_Map
+    Nginx -->|"SSE Events"| UI_Board
+    Nginx -->|"SSE Events"| UI_Pub
+    Nginx -->|"SSE Events"| UI_Lab
+
+    API --> SecObs
+    API --> Scale
+    Scale -.->|"only with VPI_REDIS_URL"| Redis
+    Redis -.->|"VPI_WORKER_MODE=external"| Orch
+    API --> Orch
+    Orch --> Store
+    Orch --> Compressor
+    Orch --> Budget
+    Budget -->|"Blocks if calls_used == B or USD cap reached"| LLM
+    LLM --> Providers
+    Orch --> Sandbox
+    Sandbox --> Subproc
+    Orch --> Arxiv
+    Arxiv --> ArxivAPI
+```
+
+---
+
+## 3. Core Architectural Choices (ADRs)
+
+### ADR-01: Evolutionary State Machine Instead of Free-Form Group Chat
+* **Choice:** Enforce an explicit 5-phase state machine (`Grounding & Isolated Brainstorm` $\to$ `Formalize & SymPy Self-Repair` $\to$ `Adversarial Debate` $\to$ `Referee Gate & Rubric Vote` $\to$ `Next Generation Evolution OR Dual-Format Publication`).
+* **Rationale:**
+  * **Phase 1 runs concurrently in isolation (`asyncio.gather`):** Proposing agents cannot see each other's drafts during initial brainstorming, eliminating early anchoring and forcing genuine diversity of ansätze.
+  * **Multi-generation outer loop ($g = 1 \dots G$):** Frontier derivations rarely converge in one pass. After Phase 4 prunes invalid branches, surviving frameworks mutate and merge open critiques into Generation $g+1$ until mathematical and rubric convergence criteria pass (or closing budget reserves trigger final publication).
+
+```mermaid
+stateDiagram-v2
+    [*] --> GroundingAndBrainstorm
+    GroundingAndBrainstorm --> FormalizeAndVerify : Parallel Isolated Ansätze + Wildcards
+    FormalizeAndVerify --> FormalizeAndVerify : Inner SymPy Self-Repair Loop
+    FormalizeAndVerify --> AdversarialDebate : Verified / Patched Scripts
+    AdversarialDebate --> RefereeGateAndVote : Step-Pinned Critiques & Rebuttals
+    RefereeGateAndVote --> GroundingAndBrainstorm : Gen g+1 Evolution (Prune & Mutate)
+    RefereeGateAndVote --> SynthesizeAndPublish : Converged OR Closing Reserve Reached
+    SynthesizeAndPublish --> [*] : Part I (ASD-STE100) + Part II (Technical Paper)
+```
+
+---
+
+### ADR-02: Methodological Specialists + Cross-Stage Roaming PhD Scholars
+* **Choice:** Model the 6-agent roster as **4 senior methodological specialists** (`Dr. Noether` Formal Theorist, `Dr. Landau` Computational/Lattice Specialist, `Dr. Rubin` Phenomenologist, `Dr. Pauli` Adversarial Referee) paired with **2 roaming PhD Scholars** (`Maya Lin` and `Leo Alvarez`) based in **Scholars' Commons**.
+* **Rationale:**
+  * Generic personality prompts (*"Creative optimist"*) produce shallow physics. Splitting roles by epistemic lens (symmetries/limits vs. symbolic execution vs. empirical `arXiv`/PDG bounds vs. adversarial no-go hunting) forces orthogonal failure checks.
+  * Senior specialists follow structured phase responsibilities, whereas the **2 PhD Scholars operate via cross-stage interjection hooks**: they can spend their call budget in *any* stage—injecting an unorthodox wildcard ansatz in Phase 1, rescuing an intriguing but algebraically broken `SymPy` script in Phase 2, proposing lateral dualities during Phase 3 deadlocks, voting in Phase 4, or co-authoring synthesis upgrades in Generation 2+.
+
+---
+
+### ADR-03: Gateway-Enforced Equal Per-Agent LLM Quotas (`BudgetGuard`)
+* **Choice:** Assign every agent (all 6 agents equally) an identical integer quota $B$ (`default B = 25` / `150` total calls, configurable from `B = 4` up to `B = 250` / `1,500` calls) enforced deterministically in `BudgetGuard` (`backend/budget.py`), with a `closing_reserve = 1`. Every session also carries a USD ceiling: the client's `max_usd_budget` is clamped by `effective_usd_budget()` (`backend/run_limits.py`) to `VPI_MAX_USD_BUDGET` (default `100`), and `VPI_DEFAULT_MAX_USD_BUDGET` (default `10`) applies when the client sends none.
+* **Rationale:**
+  * **Hard Invariant over Prompt Instructions:** Telling an LLM *"don't talk too much"* does not enforce a budget. Routing every `BudgetedLLMClient` call through `BudgetGuard.consume()` guarantees $0 \le \text{calls}(a) \le B$ at all times and raises `QuotaExhaustedError` before any network call can exceed $B$. Multi-provider token usage extraction (`extract_token_usage`) also tracks `prompt_tokens`, `completion_tokens`, and `estimated_cost_usd`, enforcing an optional session-wide `max_usd_budget` ceiling alongside per-agent call quotas.
+  * **Equal Voice Across Hierarchy:** Giving PhD Scholars the exact same call budget $B$ as senior specialists prevents senior roles from monopolizing compute while forcing scholars to ration where across generations their interjections add peak value.
+  * **Closing Reserve Protection:** Protecting the final call (`closing_reserve = 1`) from exploratory loops ensures agents never burn 100% of their budget in Generation 2 debate and starve Phase 5 publication.
+
+---
+
+### ADR-04: AST-Validated Multi-Prover Sandbox & Dedicated Container Service (`vpi-sandbox`)
+* **Choice:** Require every proposal to carry executable verification scripts (SymPy, Cadabra2, or Lean 4), validate code ASTs against strict whitelists, and execute verification in a dedicated `vpi-sandbox` container service (`sandbox_service/`, `Dockerfile.sandbox`) in production (`VPI_VERIFIER_MODE=remote`) over an internal network with zero egress (`internal: true`).
+* **Rationale:**
+  * **Truth Grounding:** Symbolic algebra (`SymPy`), tensor canonicalization (`Cadabra2`), and formal theorem verification (`Lean 4` / `PhysLean`) deterministically validate derivations.
+  * **Remote Microservice Isolation:** Untrusted LLM-generated code runs strictly in `vpi-sandbox` (non-root `65532:65532`, `read_only: true`, `cap_drop: [ALL]`, `pids_limit: 128`, `prctl(PR_SET_DUMPABLE, 0)`), authenticated via `X-Sandbox-Token`. The sandbox container mounts no database, LLM, or OIDC secrets.
+  * **Outage Resilience & Circuit Breaker:** Outages result in `UNAVAILABLE` status, bypassing LLM repair loops and scoring neutral rewards in MCTS. Consecutive outages trip the circuit breaker (`VPI_SANDBOX_BREAKER_THRESHOLD`, default `3`) with phase and generation rollback.
+  * **Inner Repair Loop:** Real physics derivations often fail first-pass verification due to minor index or normalization bugs; inner repair loops rescue viable theories while leaving broken physics marked `FAILED`.
+
+---
+
+### ADR-05: Structured "Derivation Graph" Blackboard & Bounded Context Compression
+* **Choice:** Store proposals as structured Pydantic nodes (`assumptions`, `core_ansatz_latex`, numbered `DerivationStep` items, `limiting_cases`, `falsifiable_prediction`, `VerificationArtifact`) and feed agents bounded `compress_blackboard()` snapshots (`backend/schemas.py`, enforcing `BLACKBOARD_MAX_PROPOSALS = 5`, `BLACKBOARD_MAX_STEPS = 6`, and `BLACKBOARD_CHAR_BUDGET = 9000`).
+* **Rationale:**
+  * **Pinpoint Critiques:** Numbered derivation steps force critiques to target exact mathematical transitions (e.g., `Proposal P1 → Step 2`) rather than arguing in vague paragraphs.
+  * **Hard Context Bounds at Scale:** `compress_blackboard()` caps surviving/latest proposals and derivation steps per proposal, trims critique/audit digests, and drops low-priority keys if serialized JSON exceeds `BLACKBOARD_CHAR_BUDGET` (9,000 chars), preventing prompt bloat as `MCTS` trees and generations grow while keeping the full event log intact in the store.
+
+---
+
+### ADR-06: Pre-Vote Referee Gate + Anti-Self Multi-Axis Rubric Tally
+* **Choice:** Combine a deterministic pre-vote **Referee Gate** (penalizing and pruning `SymPy == FAILED` proposals) with a 4-axis JSON rubric tallied deterministically in Python with self-voting prohibited (`voter_id != proposal.author_id`).
+* **Rationale:**
+  * In theoretical physics, majority consensus cannot override a violated conservation law or broken symmetry. The Referee Gate prevents an eloquent but mathematically invalid ansatz from winning on rhetoric.
+  * Computing averages and penalties in Python (rather than asking a moderator LLM to pick a winner) makes winner selection auditable, reproducible, and immune to self-promotion bias.
+
+---
+
+### ADR-07: Dual-Format Final Deliverable (ASD-STE100 + Full Technical Paper)
+* **Choice:** Compile Phase 5 output into a single downloadable Markdown artifact (`DualFormatReport`) with two mandatory sections in fixed order:
+  1. **Part I — Plain Simplified Technical English Report (ASD-STE100):** Short active-voice sentences ($\le 20\text{–}25$ words), one thought per sentence, controlled everyday technical vocabulary, explaining the problem, competing tests, verification outcome, and experimental testability.
+  2. **Part II — Full Technical Physics Paper:** Rigorous theoretical manuscript with complete LaTeX derivations, `arXiv` references, validity caveats, and an executable `SymPy` verification appendix.
+* **Rationale:** Frontier theoretical output is useless to broader engineering/leadership stakeholders if locked solely in tensor notation, and useless to physicists if stripped of derivations. Generating both from the same verified blackboard state guarantees consistency between the plain-language summary and the formal mathematics.
+
+---
+
+### ADR-08: FastAPI + SSE (`Last-Event-ID`) + Zero-Build ES Modules / SVG / KaTeX Stack
+* **Choice:** Serve zero-build native ES modules (`static/index.html`, `static/styles.css`, `static/theme-init.js`, `static/js/*.js`) and vendored KaTeX (`static/vendor/katex/`) with strict `script-src 'self'` CSP headers, using **Server-Sent Events (SSE)** with `Last-Event-ID` replay for real-time world streaming, **SVG + CSS transforms** for the 5-room spatial map, and an **unbuffered NGINX reverse proxy layer** (`nginx.conf`) for production ingress.
+* **Rationale:**
+  * **SSE with Replay & Deduplication:** World state streaming is predominantly server-to-client, while client actions (`create session`, `advance phase`, `cancel`, `inject Chair directive`) are discrete transactional REST calls. Every SSE frame carries `id: <seq>` so reconnecting browsers send `Last-Event-ID`, `stream_session_events` replays only `seq > last_id`, `static/js/sse.js` deduplicates by `seq` and closes cleanly on terminal events (`session_completed`, `session_failed`, `session_cancelled`), and slow consumers are dropped once bounded per-subscriber queues (`maxsize=256`) saturate. At most `VPI_MAX_SSE_PER_SESSION` (default `20`) streams per session are accepted; more are answered with `429`. When an event pub/sub is configured (ADR-15), history is replayed from the persistent store and live events arrive through the bus, so the stream can be served by a replica that does not run the session.
+  * **Production Reverse Proxy & SSE Buffer Bypassing:** When deployed behind NGINX in `docker-compose.yml`, proxy buffering is disabled (`proxy_buffering off;`, `proxy_cache off;`, `X-Accel-Buffering: no`), upstream keepalive is maintained with HTTP/1.1 (`proxy_http_version 1.1; proxy_set_header Connection "";`), and proxy timeouts (`proxy_read_timeout 3600s;`) prevent premature termination of hours-long deliberation streams, while forwarding `X-Forwarded-*` headers to allow FastAPI's `SecurityHeadersMiddleware` and rate limiters to resolve client IPs accurately.
+  * **5-Room Spatial Institute over Pixel-Sprite Game Engine:** Heavy 2D/3D game engines obscure dense LaTeX derivations. A crisp 5-room observatory floorplan (*arXiv Library*, *Chalkboard Hall*, *Scholars' Commons*, *Compute Lab*, *Seminar Podium*) gives immediate spatial intuition of *who is doing what where* while keeping HTML-escaped KaTeX equations and prover logs front and center.
+  * **Pluggable Zero-Key Portability:** Supporting live `Gemini`, `Anthropic`, `OpenAI`, `DeepSeek`, and local `Ollama` alongside a built-in `Benchmark` engine (which still executes live `SymPy` subprocesses) ensures deterministic CI testing and instant evaluation without mandatory external credentials.
+
+---
+
+### ADR-09: Tri-Prover Verification Suite (`SymPy` + `Cadabra2` + `Lean 4 / PhysLean`)
+* **Choice:** Structure `backend/provers/` (re-exported via compatibility facade `backend/verifier.py`) to execute a three-pillar verification pipeline (`run_verification_suite`, `run_verification_suite_async`) across every proposal and final publication appendix, pairing **native binary auto-detection** with **zero-dependency verified kernel bridges**:
+  1. **`SymPy` Symbolic & Dimensional Sandbox (`sympy_prover.py`):** Natural-unit ($\hbar = c = 1$) dimensional homogeneity, $1/N_c$ asymptotic series, differential extremization, and zeta-regularized constants, requiring at least one non-trivial `assert`.
+  2. **`Cadabra2` Field-Theory & GR Tensor Verifier (`cadabra_prover.py`):** Executes native `cadabra2python` / `cadabra2` when present (in contained scratch/rlimit or container mode), or compiles `.cdb` tensor declarations (`::Indices`, `::RiemannTensor`, `::AntiSymmetric`, `::Symmetric`, `canonicalise`, `young_project_tensor`, `bianchi_ym_cyclic_check`, `fierz_chiral_check`, `fierz_lr_check`, `assert_zero`) into an AST-whitelisted `sympy.tensor.tensor` Butler–Portugal canonicalizer (`canon_bp`), Riemann cyclic Young projector (`riemann_cyclic`), non-commutative Yang–Mills Jacobi commutator check, and 256-component 4D Dirac spinor Fierz identity checker (`mgamma`).
+  3. **`Lean 4 / PhysLean` Verifier (`lean4_prover.py`):** Enforces a strict **Soundness & Anti-Metaprogramming Gate** (blocking `sorry`, `admit`, `axiom`, `unsafe`, `native_decide`, `elab`, `run_cmd`, `#eval`, `IO.*`, and non-`PhysLean`/`Mathlib` imports), runs native `lake env lean` (against `PHYSLEAN_PROJECT_DIR`) or `lean` when installed (`~/.elan/bin`), and otherwise falls back to an isolated **SymPy Equational & `calc`-Chain Kernel** that translates typed theorem binders, positivity hypotheses, and `calc` steps into symbolic algebraic checks (**explicitly labeled in outputs as a SymPy symbolic identity check, NOT a formal Lean kernel proof**).
+* **Rationale:**
+  * Different branches of theoretical physics fail in different ways: phenomenology fails on dimensions/limits (`SymPy`), gauge/gravity derivations fail on index symmetries, Bianchi identities, and spinor Fierz signs (`Cadabra2`), and theorem claims fail on hidden `sorry` assumptions or broken equational steps (`Lean 4 / PhysLean`).
+  * **Conjunction Semantics & Bounded Concurrency:** `VerificationArtifact.status` resolves to `VERIFIED` **if and only if** every attached prover passes; failure in *any* single prover marks the proposal `FAILED`, and `run_verification_suite_async()` bounds simultaneous OS/container executions via `VPI_MAX_CONCURRENT_VERIFICATIONS`.
+
+---
+
+### ADR-10: Heterogeneous Multi-Model Decorrelation & Referee Family Independence
+* **Choice:** Support per-agent `LLMConfig` routing (`agent_llm_overrides`) and curated cross-lab ensembles (`frontier_decorrelated` and `local_ollama_ensemble`) inside `BudgetedLLMClient` (`backend/llm_provider.py`), spanning six provider backends: **Google Gemini**, **Anthropic Claude** (with extended thinking support), **OpenAI GPT & o-series** (`o1`/`o3`/`o4` reasoning-effort aware), **DeepSeek** (`deepseek-reasoner` `<think>`-strip aware), **Local Ollama** (`Qwen`, `DeepSeek-R1`, `Llama`, `Mistral`), and **Benchmark**.
+* **Rationale:**
+  * **Eliminating Correlated Blind Spots:** Agents backed by a single base model tend to share identical pretraining misconceptions and validate each other's subtle errors during peer review.
+  * **Adversarial Referee Independence (`referee_decorrelated`):** By isolating **Dr. Wolfgang Pauli** (`referee`) on a reasoning family disjoint from every proposing agent (`theorist`, `computational`, `phenomenologist`, `scholar_1`), adversarial red-teaming probes genuinely orthogonal failure modes.
+  * **Quantified Diversity & Hard Quota Preservation:** `compute_decorrelation_summary()` calculates `unique_families_count`, `pairwise_diversity_index` $\in [0, 1]$, and `referee_decorrelated` (recorded in session snapshots and the final publication header), while **every per-agent dispatch still traverses the single shared `BudgetGuard.consume()` gate first**, preserving $0 \le \text{calls}(a) \le B$ identically across heterogeneous APIs and redacting `api_key` values from all snapshots/events.
+
+---
+
+### ADR-11: Persistent Event Store (SQLite WAL / PostgreSQL Pool) & UCT Monte Carlo Tree Search
+* **Choice:** Persist every session record, `WorldEvent` stream (`vpi_world_events`), `BudgetRecord` ledger (`vpi_budget_ledger`), `MCTSNodeCheckpoint` tree (`vpi_mcts_checkpoints`), dynamic researcher roster (`vpi_researchers`), projects (`vpi_projects`), and login sessions (`vpi_auth_sessions`, `vpi_oidc_login_state`) via a dual-driver `PersistenceStore` (`backend/persistence.py`) with versioned SQL migrations (`migrations/001`–`008`, recorded in `vpi_schema_migrations`), off-hot-path batched async flushing (`asyncio.to_thread`), SQLite connection reuse / `psycopg_pool.ConnectionPool`, and optional retention pruning (`VPI_SESSION_RETENTION_DAYS`), paired with an automated + interactive **UCT Monte Carlo Tree Search** engine (`backend/mcts.py`).
+* **Rationale:**
+  * **Crash & Restart Resilience with Non-Blocking I/O:** Long `B = 100–250` sessions (`600–1,500` total LLM calls) flush event, ledger, and dirty MCTS node batches at phase/rollout boundaries on worker threads rather than rewriting full JSON blobs per event. `DeliberationSession.restore_from_store()` rehydrates the timeline, MCTS checkpoints, and exact `BudgetGuard` ledger across restarts without resetting quotas (and returns HTTP `409` on `/resume` if client-supplied live keys cannot be rehydrated).
+  * **Automated UCT Exploration + Interactive Checkpoint Forking:** Storing a `BlackboardSnapshot` on every `MCTSNodeCheckpoint` enables both **automated UCT rollouts** ($\mathrm{UCT}(v) = Q(v) + c P(v)\sqrt{\ln(N_{\text{parent}}+1)/(N_v+1)}$, masking pruned `FAILED` branches and backpropagating multi-prover rewards $r \in [0, 1]$) and **manual Seminar Chair branch forking** (`POST /api/sessions/{id}/fork`) from any historical node in the tree.
+
+---
+
+### ADR-12: Database-Backed Researcher Roster with Soft Deletion & Default Restoration
+* **Choice:** Store researcher profiles in the database (`vpi_researchers` table), seeded with the canonical 6 default researchers via migration `005_researcher_roster.sql`, with a per-researcher `role` (`proposer`, `formal_theorist`, `computational`, `phenomenologist`, `referee`, `scholar`, `repair_scholar`; migration `006_researcher_roles.sql`). Support runtime additions (`POST /api/researchers`), soft deletions via `is_active = 0` (`DELETE /api/researchers/{id}`), and one-click default team restoration (`POST /api/researchers/restore-defaults`), all admin-only, while enforcing that researchers are never hard deleted from historical records.
+* **Rationale:**
+  * **Dynamic Research Extensibility:** Physicists can introduce custom research specialists (e.g., relativistic Dirac spinors or lattice specialists) into the institute at runtime with dedicated rooms, specialties, and model overrides without editing source files.
+  * **Any Team Can Run:** The orchestrator addresses agents by role, not by fixed id. `backend/orchestrator/roles.py` resolves the best-suited active researcher for each phase duty, falling back along an ordered role chain (`ROLE_FALLBACKS`), and `missing_required_roles()` requires at least 2 active researchers and at least one non-referee author. Deactivating a researcher that would break this returns `400`.
+  * **Historical Integrity via Soft Deletes:** Deactivating a researcher marks `is_active = 0` but retains their profile in the database. Historical session replays, budget ledgers, and author citations remain fully resolvable across server restarts.
+  * **Fail-Safe Default Restoration:** Flagging canonical members with `is_default = 1` allows users to reset the roster to the baseline 6-agent team without losing custom agent records.
+
+---
+
+### ADR-13: Projects as the Top-Level Context
+* **Choice:** Store projects in `vpi_projects` (migration `007_projects.sql`) and link each session through `vpi_sessions.project_id`. Expose `GET/POST /api/projects`, an optional `project_id` filter on `GET /api/sessions`, and an optional `project_id` on `POST /api/sessions` (unknown ids return `404`). The two benchmark scenarios are seeded as default projects whose ids equal the preset scenario keys. Existing sessions are back-filled to the matching seeded project, or to an `Unassigned Sessions` (`legacy`) project that exists only when needed.
+* **Rationale:**
+  * **One Problem, Many Runs:** A project holds the problem definition (core question, boundary conditions, symmetries, known constraints). Sessions are runs of that project. The composed definition is sent in the existing `problem` field, so the orchestrator needs no change.
+  * **Project-Scoped UI, Global Team:** All views except *Research Team & Models* reset on a project switch and then load the newest session of the target project read-only. The roster stays global. The active project is kept in `localStorage` (`vpi-active-project`), so the server stays stateless.
+  * **Safe Custom Runs:** New projects use their own id as `scenario_key`, so they take the problem-agnostic path and never replay a canned preset blueprint.
+
+### ADR-14: OIDC Login with Opaque Server-Side Sessions
+* **Choice:** Browser users authenticate through OpenID Connect (authorization code + PKCE, `backend/oidc.py`). After the callback the server issues a random opaque session id in an HttpOnly cookie (`vpi_session`) and stores only its SHA-256 hash in `vpi_auth_sessions` (migration `008_auth_sessions.sql`, `backend/auth_sessions.py`). Static `VPI_API_TOKEN(S)` remain for service callers; the UI token form exchanges a token for the same kind of session. Unauthenticated loopback use stays available only when neither tokens nor OIDC are configured.
+* **Rationale:**
+  * **No Credentials in the Browser:** The cookie holds neither the IdP token nor a static secret, so a stolen cookie can be revoked server-side (`revoke`, `revoke_user`) and expires on an absolute and an idle timeout.
+  * **Strict Token Validation:** ID tokens are verified against the IdP JWKS with asymmetric algorithms only, and `iss`, `aud`, `azp`, `exp`, `iat` and `nonce` are checked. Login state is single-use and bound to the initiating browser by a `vpi_oidc_bind` cookie.
+  * **CSRF and Redirects:** Cookie-authenticated mutations must be same-origin, and the post-login `next` target is restricted to local paths.
+  * **Fail Closed:** Incomplete OIDC settings stop startup instead of silently disabling login. The login (`10`/min) and OIDC (`30`/min) endpoints are rate-limited per client address by limiters that answer `503` rather than fall back to per-process counters when a configured shared Redis backend fails (`VPI_RATE_LIMIT_FAIL_MODE` overrides this). nginx adds its own per-address limit in front.
+  * **Details:** See [`AUTHENTICATION.md`](AUTHENTICATION.md) for the login flow, configuration and the loopback-only development exception.
+
+---
+
+### ADR-15: Optional Horizontal Scaling — External Workers, Distributed Locks & Event Pub/Sub
+* **Choice:** Keep the single-process mode as the default (auto-runs are `asyncio` tasks in the API process, events fan out in memory) and add pluggable backends behind small protocols: `JobQueueBackend` (`InMemoryJobQueue`, `RedisJobQueue`), `SessionLockBackend` (`InMemorySessionLock`, `RedisSessionLock`, `PostgresAdvisoryLock`) and `EventPubSub` (`InMemoryPubSub`, `RedisPubSub`, `PostgresNotifyPubSub`) in `backend/worker.py` and `backend/pubsub.py`. Setting `VPI_REDIS_URL` enables Redis event pub/sub and shared rate limits; adding `VPI_WORKER_MODE=external` makes `POST /api/sessions` (and `/resume?auto_run=true`) enqueue a `DeliberationJob` that a separate `DeliberationWorker` (`python -m backend.worker`, or the ARQ `WorkerSettings`) executes. `PostgresAdvisoryLock` and `PostgresNotifyPubSub` exist for Redis-free setups but are not selected from environment variables; install them with `set_scale_backends()`. Requires the `scale` extra (`redis`, `arq`); the bundled Docker image and Compose stack do not include Redis or a worker service.
+* **Rationale:**
+  * **Single Writer per Session:** A worker holds a per-session lock (renewed by a heartbeat at one third of the TTL) while it runs phases, and API mutations (`advance`, `mcts-rollout`, `fork`) take the same lock (a shared Redis lock in external worker mode, otherwise a per-process one), so two processes never advance one session. A running API-side task also blocks them with `409`.
+  * **Crash-Safe Delivery:** `RedisJobQueue` moves jobs to a processing list (`BLMOVE`) and acknowledges them after completion, so interrupted jobs can be requeued. Cancellation is a Redis flag the worker checks between phases.
+  * **State Lives in the Store:** Workers rehydrate sessions with `DeliberationSession.restore_from_store()`, so the database (use PostgreSQL) is the shared source of truth; only server-held provider keys work in this mode because client-supplied keys are never persisted (such requests get `409`).
+  * **Bounded Cost:** `VPI_MAX_ACTIVE_RUNS_PER_USER` and `VPI_MAX_ACTIVE_RUNS_GLOBAL` (`backend/run_limits.py`) cap concurrent auto-runs and answer `429` with `Retry-After`; in external mode the global cap bounds the queue length. Caps are counted per API process.
+
+---
+
+## 4. Module Responsibility Map
+
+| Path | Responsibility |
+| :--- | :--- |
+| `backend/schemas.py` | Pydantic domain schemas, `MCTSNodeCheckpoint`, `LLMConfig` + `infer_model_family()`, `DecorrelationSummary`, `ProverCheckResult`, 6-agent `DEFAULT_ROSTER`, 5 `ZoneId` rooms, `DualFormatReport`, and bounded `compress_blackboard()`. |
+| `backend/payloads.py` | Pydantic validation (`coerce_payload`, `coerce_steps`, `coerce_ballots`) sanitizing untrusted LLM JSON payloads with per-field fallbacks. |
+| `backend/budget.py` | `BudgetGuard` state tracker, `restore_from_ledger()`, closing reserve logic, provider/model/token/USD-tagged `BudgetRecord` ledger, `estimate_cost_usd()`, and `QuotaExhaustedError` enforcement. |
+| `backend/persistence.py` | Unified **SQLite (WAL)** and **`psycopg_pool` PostgreSQL** repository, batched `write_rows()`, versioned migrations (`migrations/`), and retention cleanup. |
+| `backend/mcts.py` | `MCTSDerivationTree` implementing UCT selection, `BlackboardSnapshot` checkpoint expansion, multi-prover reward scoring, dirty-node batching, reward backpropagation, and best-branch selection. |
+| `backend/provers/` + `backend/verifier.py` | Modular verification engine (`sandbox.py`, `sympy_prover.py`, `cadabra_prover.py`, `lean4_prover.py`, `suite.py`) + compatibility facade `verifier.py` providing AST/subprocess/container isolation and bounded async concurrency. |
+| `backend/arxiv_client.py` | Pooled async `export.arxiv.org` Atom XML client (safe XML parsing, DNS pinning) with curated physics fallback cards. |
+| `backend/llm_provider.py` | `BudgetedLLMClient` pooled & jitter-retried router (`Gemini`, `Claude`, `OpenAI / o-series`, `DeepSeek-R1`, `Ollama`, `Benchmark`), `DECORRELATION_PRESET_SPECS`, token extraction, and SSRF-safe `base_url` validation. |
+| `backend/scenarios.py` | Multi-generation physics benchmarks (*Large-$N_c$ QCD $k$-Strings* & *Black Hole Page Curve Islands*) and neutral custom-problem scaffolds. |
+| `backend/orchestrator/` | Modular `DeliberationSession` package (`__init__.py`, `session.py`, `phases.py`, `mcts_runner.py`, `prompts.py`, `report_fallback.py`, `roles.py`) managing state transitions, batched persistence, MCTS rollouts/forks, role-based agent resolution, and bounded SSE fanout. |
+| `backend/worker.py` | `DeliberationJob`, in-memory/Redis job queues, in-memory/Redis/PostgreSQL-advisory session locks, `DeliberationWorker` (heartbeat-renewed lock, cancellation check, `restore_from_store`), ARQ `WorkerSettings`, and the `python -m backend.worker` entrypoint. |
+| `backend/pubsub.py` | `EventPubSub` backends (in-memory, Redis, PostgreSQL `LISTEN/NOTIFY`) delivering `WorldEvent`s to SSE subscribers on any replica; `build_pubsub_from_env()` selects Redis when `VPI_REDIS_URL` is set. |
+| `backend/run_limits.py` | Env-driven cost-abuse limits: concurrent auto-runs per user/global and the default/maximum USD budget ceiling; invalid values fall back to safe defaults. |
+| `backend/security.py`, `backend/logging_config.py`, `backend/metrics.py` | Multi-user RBAC (`VPI_API_TOKENS`, `Principal`), session-cookie and Bearer principal resolution, sliding-window rate limiters with optional Redis backend and fail-closed mode, proxy-safe client IP resolution, SSRF-safe LLM `base_url` validation, CSP/HSTS headers, request/session-correlated JSON logging with key redaction, and Prometheus `/metrics`. |
+| `backend/oidc.py`, `backend/auth_sessions.py` | OIDC client (discovery, JWKS, PKCE, ID-token validation, claim-to-role mapping) and the hashed opaque login-session / single-use login-state store. |
+| `backend/app.py` | FastAPI application factory (`create_app`), `lifespan` (scale-backend wiring, OIDC validation, graceful shutdown), `/healthz` + `/readyz`, admin-only `/api/admin/readiness`, `/api/auth/*` (`status`, `login`, `logout`, `oidc/login`, `oidc/callback`), `/api/presets`, `/api/provers`, `/api/storage`, admin-gated `/api/researchers*` & `POST /api/projects`, `/api/sessions` (scoped by `owner_id`, per-user/global run caps, `SESSION_LOCK`-guarded mutations, inline task or external-worker enqueue), `/cancel`, `/resume`, `/mcts-rollout`, `/fork`, `/directive`, `Last-Event-ID` SSE stream, and `.md` export. |
+| `migrations/` | Versioned SQL DDL scripts (`001_initial_schema.sql` through `008_auth_sessions.sql`): schema, indexes, budget usage columns, session `owner_id`, researcher roster and roles, projects, and auth sessions. |
+| `Dockerfile`, `Dockerfile.verifier`, `docker-compose.yml`, `nginx.conf` | Production multi-stage non-root image, isolated rootless verifier image, NGINX reverse proxy with unbuffered SSE streaming, and Compose stack (`postgres`, `vpi-app`, `nginx`, optional `vpi-verifier`). Kubernetes/OpenShift reference manifests are in `docs/KUBERNETES.md`. |
+| `static/` & `static/js/` | Zero-build ES modules (`main.js`, `state.js`, `api.js`, `sse.js`, `map.js`, `chalkboard.js`, `mcts.js`, `report.js`), vendored KaTeX, 5-zone SVG spatial floorplan, MCTS checkpoint tree, and Dual-Format Publication viewer. |
+| `tests/unit/`, `tests/integration/` | Unit/static tests (`unit`, `static`) and integration/E2E tests (`integration`, `e2e`) covering quotas across restarts/forks, SQLite/PostgreSQL migrations & pooling, auth/RBAC, SSRF/sandbox containment, SSE replay/backpressure, observability, and STE-100 bounds. |

@@ -1,0 +1,116 @@
+name: CI
+
+# Lives in the project directory. GitHub only reads `.github/workflows` at the repository root, so if this
+# project stays inside a larger repo, move the file there and add `working-directory: virtual_physics_institute`
+# (or `defaults.run.working-directory`) to the jobs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"  # weekly: new advisories can appear without any code change
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"  # always install exactly what uv.lock pins
+
+jobs:
+  lint:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv
+      - run: uv sync --extra dev
+      - run: uv run ruff check .
+      - run: uv run mypy
+
+  security:
+    name: SAST and dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv
+      - run: uv sync --extra dev --extra postgres
+      # SAST on application code; intentional findings carry a `# nosec Bxxx` with the reason next to it.
+      - run: uv run bandit -q -r backend -c pyproject.toml
+      # Known-vulnerability scan of every installed (locked) dependency; any finding fails the job.
+      - run: uv run pip-audit --local
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install uv
+      - run: uv sync --extra dev
+      - run: uv run pytest -q
+
+  postgres-integration:
+    name: PostgreSQL integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: vpi
+          POSTGRES_PASSWORD: vpi
+          POSTGRES_DB: vpi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vpi -d vpi_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv
+      - run: uv sync --extra dev --extra postgres
+      - name: Run Postgres integration tests
+        env:
+          VPI_TEST_POSTGRES_URL: postgresql://vpi:vpi@127.0.0.1:5432/vpi_test
+        run: uv run pytest tests/integration/test_postgres_store.py -v
+
+  real-sandbox:
+    name: Real Sandbox Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv
+      - run: uv sync --extra dev
+      - name: Run full test suite without verification cache
+        env:
+          VPI_TEST_REAL_VERIFY: "1"
+        run: uv run pytest -q

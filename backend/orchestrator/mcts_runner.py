@@ -1,0 +1,491 @@
+"""Automated UCT MCTS rollout and manual checkpoint branch forking runners."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from ..logging_config import bind_session_id
+from ..mcts import compute_proposal_reward
+from ..payloads import MCTSScorePayload, coerce_payload
+from ..schemas import MCTSNodeCheckpoint, PhaseId, ZoneId
+from .prompts import build_mcts_expansion_prompt, build_mcts_fork_prompt
+
+if TYPE_CHECKING:
+    from ..schemas import Proposal, VerificationArtifact
+    from .session import DeliberationSession
+
+
+def checkpoint_fallback_template(
+    session: DeliberationSession,
+    node: MCTSNodeCheckpoint | None,
+    default_title: str,
+) -> dict[str, Any]:
+    """Build a fallback template dict for MCTS/fork/Gen-2 expansion without QCD/BH bleed."""
+    base_g2 = dict(session._blueprint["gen2_refined_proposal"])
+    if session.is_preset_scenario or not session.llm.is_live_provider:
+        base_g2["title"] = default_title
+        return base_g2
+
+    src: dict[str, Any] | None = None
+    if node is not None and node.proposal_snapshot:
+        src = node.proposal_snapshot
+    elif session.proposals:
+        valid_props = [p for p in session.proposals if not p.pruned]
+        chosen = (
+            max(valid_props, key=lambda p: (p.average_score, p.generation))
+            if valid_props
+            else session.proposals[-1]
+        )
+        src = chosen.model_dump()
+
+    if src is None:
+        base_g2["title"] = default_title
+        return base_g2
+
+    verif = src.get("verification") or {}
+    fallback_author_id = session.role_agent("formal_theorist") or next(iter(session.agents))
+    return {
+        "proposal_id": src.get("proposal_id", "P-CUSTOM"),
+        "author_id": src.get("author_id", fallback_author_id),
+        "author_name": src.get("author_name", session.agents[fallback_author_id].profile.name),
+        "is_wildcard_scholar": bool(src.get("is_wildcard_scholar", False)),
+        "title": default_title,
+        "physical_regime": src.get("physical_regime", "Custom problem regime"),
+        "assumptions": list(src.get("assumptions") or []),
+        "core_ansatz_latex": src.get("core_ansatz_latex", ""),
+        "steps": list(src.get("steps") or []),
+        "limiting_cases": list(src.get("limiting_cases") or []),
+        "falsifiable_prediction": src.get("falsifiable_prediction", ""),
+        "sympy_code": verif.get("code", ""),
+        "cadabra_code": verif.get("cadabra_code", ""),
+        "lean4_code": verif.get("lean4_code", ""),
+    }
+
+
+async def _score_verified_branch(
+    session: DeliberationSession,
+    prop: Proposal,
+    verif: VerificationArtifact,
+    *,
+    default_score: float,
+    purpose: str,
+    min_remaining: int = 0,
+) -> float:
+    """Evaluate a verified branch with the referee when spendable, else return default_score."""
+    referee_id = session.role_agent("referee")
+    if (
+        referee_id is None
+        or session.budget.remaining(referee_id) <= min_remaining
+        or not session.budget.can_spend(referee_id, allow_reserve=False)
+    ):
+        return default_score
+
+    referee_live = session.llm.is_live_for_agent(referee_id)
+    referee = session.agents[referee_id]
+    pid = prop.proposal_id
+    session._move_agent(
+        referee_id,
+        ZoneId.PODIUM,
+        f"Evaluating MCTS branch {pid}",
+        f"Auditing MCTS branch {pid} limiting regimes and prover certificates.",
+    )
+    candidate_summary = {
+        "proposal_id": pid,
+        "title": prop.title,
+        "physical_regime": prop.physical_regime,
+        "core_ansatz_latex": prop.core_ansatz_latex,
+        "steps": [s.model_dump() for s in prop.steps[:6]],
+        "falsifiable_prediction": prop.falsifiable_prediction,
+        "verification_status": verif.status,
+        "prover_checks": [
+            {
+                "prover": c.prover,
+                "status": c.status,
+                "output": (c.stdout or c.stderr)[:240],
+            }
+            for c in verif.checks
+        ],
+    }
+    score_fallback: dict[str, Any] = {
+        "score": default_score,
+        "rationale": f"Evaluated MCTS branch {pid} prover checks and limits.",
+    }
+    sdata, _ = await session.llm.call_agent_json(
+        agent_id=referee_id,
+        agent_Role_prompt=f"You are {referee.profile.name}, {referee.profile.role_title}.",
+        phase=session.phase.value,
+        generation=session.generation,
+        purpose=purpose,
+        user_prompt=(
+            f"Compressed Blackboard: {json.dumps(session._blackboard_dict())}\n"
+            f"Candidate MCTS Branch: {json.dumps(candidate_summary)}\n"
+            "Score this MCTS branch from 1..10 on mathematical consistency, limiting regimes, "
+            "and falsifiability. Return JSON: {score, rationale}."
+        ),
+        fallback_payload=score_fallback,
+        allow_reserve=False,
+    )
+    coerced_score = coerce_payload(
+        sdata,
+        MCTSScorePayload,
+        score_fallback,
+        context=f"mcts_score:{pid}",
+    )
+    base_score = session._clamp_score(coerced_score["score"])
+    if referee_live and coerced_score.get("rationale"):
+        referee.last_speech = f"MCTS {pid} ({base_score}/10): {coerced_score['rationale']}"
+    return base_score
+
+
+async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
+    """Run remaining configured automated UCT MCTS rollouts before Phase 5 synthesis."""
+    session.generation += 1
+    created = 0
+    while session._can_run_more_mcts_rollouts():
+        node = await execute_single_mcts_rollout(session)
+        if node is None:
+            break
+        created += 1
+        await session._pause()
+    if (
+        session.llm.is_live_provider
+        and created > 0
+        and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
+    ):
+        await session._run_phase4_referee_gate_and_vote()
+    session.converged = True
+
+
+async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeCheckpoint | None:
+    """Execute one full UCT MCTS iteration: Select -> Expand -> Verify -> Score -> Backprop."""
+    available = [
+        a for a in session.expander_ids() if session.budget.can_spend(a, allow_reserve=False)
+    ]
+    if not available:
+        return None
+
+    # 1. SELECT via UCT
+    selected = session.mcts.select_promising_node()
+    session.active_node_id = selected.node_id
+    author_id = available[session.mcts_rollouts_completed % len(available)]
+    author = session.agents[author_id]
+
+    r_idx = session.mcts_rollouts_completed + 1
+    pid = f"P-MCTS-{r_idx}"
+    nid = f"N-{pid}"
+
+    session._emit(
+        "mcts_node_selected",
+        {
+            "rollout": r_idx,
+            "selected_node_id": selected.node_id,
+            "selected_uct": selected.uct_score,
+            "expander_id": author_id,
+        },
+    )
+
+    # 2. EXPAND from selected checkpoint's BlackboardSnapshot
+    author_live = session.llm.is_live_for_agent(author_id)
+    session._move_agent(
+        author_id,
+        ZoneId.CHALKBOARD,
+        f"MCTS Rollout #{r_idx} expanding {selected.node_id}",
+        f"Expanding MCTS branch {pid} from checkpoint {selected.node_id} (UCT={selected.uct_score:.2f}).",
+    )
+
+    checkpoint_bb = json.dumps(selected.blackboard_snapshot or session._blackboard_dict())
+    expansion_prompt = build_mcts_expansion_prompt(
+        selected.node_id, selected.branch_label, checkpoint_bb
+    )
+    if not session.is_preset_scenario and author_live:
+        fallback_tpl = checkpoint_fallback_template(
+            session, selected, default_title=f"MCTS Branch #{r_idx} from {selected.node_id}"
+        )
+        exp_res = await session.llm.call_agent_json_ex(
+            agent_id=author_id,
+            agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose=f"MCTS Rollout #{r_idx} Expansion from {selected.node_id}",
+            user_prompt=expansion_prompt,
+            fallback_payload=fallback_tpl,
+            allow_reserve=False,
+        )
+        if exp_res.fallback_reason is not None:
+            author.status_text = f"MCTS rollout #{r_idx} skipped (provider fallback)"
+            return None
+        data = exp_res.data
+    else:
+        g2_tpl = session._blueprint["gen2_refined_proposal"]
+        variant_titles = [
+            g2_tpl["title"],
+            f"MCTS Branch #{r_idx}: Non-Perturbative Subleading Worldsheet & Symmetry Refinement",
+            f"MCTS Branch #{r_idx}: Asymptotic RG Crossover & Analytical Continuation Bound",
+            f"MCTS Branch #{r_idx}: Dual Geometric-Entanglement Saddle Regularization",
+        ]
+        branch_title = variant_titles[(r_idx - 1) % len(variant_titles)]
+        fallback_tpl = dict(g2_tpl)
+        fallback_tpl["title"] = branch_title
+        data, _ = await session.llm.call_agent_json(
+            agent_id=author_id,
+            agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose=f"MCTS Rollout #{r_idx} Expansion from {selected.node_id}",
+            user_prompt=expansion_prompt,
+            fallback_payload=fallback_tpl,
+            allow_reserve=False,
+        )
+
+    child_prop = session._build_proposal_from_data(
+        proposal_id=pid,
+        author_id=author_id,
+        author_name=author.profile.name,
+        is_scholar=author.profile.is_scholar,
+        data=data,
+        tpl=fallback_tpl,
+    )
+
+    # 3. VERIFY & SIMULATE (Tri-Prover Suite + Optional Referee Evaluation)
+    session._move_agent(
+        author_id,
+        ZoneId.COMPUTE_LAB,
+        f"MCTS Rollout #{r_idx} verifying {pid}",
+        f"Running SymPy + Cadabra2 + Lean 4 verification on MCTS branch {pid}.",
+    )
+    verif = await session._run_verification(
+        child_prop.verification.code,
+        child_prop.verification.cadabra_code,
+        child_prop.verification.lean4_code,
+        5.0,
+        0,
+        None,
+    )
+    child_prop.verification = verif
+    session.mcts_rollouts_completed += 1
+
+    if verif.status == "VERIFIED":
+        referee_id = session.role_agent("referee")
+        referee_live = referee_id is not None and session.llm.is_live_for_agent(referee_id)
+        default_score = (
+            7.5 if referee_live else round(min(9.8, 9.1 + 0.12 * min(r_idx, 4)), 2)
+        )
+        child_prop.average_score = await _score_verified_branch(
+            session,
+            child_prop,
+            verif,
+            default_score=default_score,
+            purpose=f"MCTS Rollout #{r_idx} Branch Value Simulation",
+            min_remaining=3,
+        )
+    elif verif.status == "UNAVAILABLE":
+        child_prop.pruned = False
+        child_prop.referee_gate_penalty = 0.0
+        child_prop.average_score = 6.0
+    else:
+        child_prop.pruned = True
+        child_prop.referee_gate_penalty = 3.5
+        child_prop.average_score = 2.5
+
+    session.proposals.append(child_prop)
+    session._emit("proposal_posted", {"proposal": child_prop.model_dump()})
+    session._emit(
+        "verification_completed",
+        {"proposal_id": child_prop.proposal_id, "verification": verif.model_dump()},
+    )
+
+    # 4. CHECKPOINT & BACKPROPAGATE
+    bb_now = session._blackboard_dict()
+    node = session.mcts.add_child_checkpoint(
+        node_id=nid,
+        parent_node_id=selected.node_id,
+        branch_label=f"{pid}: {child_prop.title[:58]}",
+        proposal=child_prop,
+        author_id=author_id,
+        author_name=author.profile.name,
+        blackboard_snapshot=bb_now,
+        prior_score=0.88 if author.profile.is_scholar else 0.90,
+    )
+    reward = compute_proposal_reward(child_prop)
+    path = session.mcts.backpropagate(nid, reward)
+    session._backpropagated_proposals.add(pid)
+    session.active_node_id = nid
+
+    best = session.mcts.best_verified_node()
+    if best and best.proposal_id:
+        session.winning_proposal_id = best.proposal_id
+
+    session._emit(
+        "mcts_tree_updated",
+        {
+            "rollout": r_idx,
+            "new_node_id": nid,
+            "reward": reward,
+            "backprop_path": path,
+            "tree": session.mcts.summary_dict(),
+        },
+    )
+    await session._flush_persistence()
+    return node
+
+
+async def fork_from_checkpoint(
+    session: DeliberationSession,
+    parent_node_id: str,
+    branch_directive: str = "",
+    author_id: str | None = None,
+) -> MCTSNodeCheckpoint:
+    """Manually fork a new derivation branch from any persisted checkpoint (sharing quota B)."""
+    with bind_session_id(session.session_id):
+        async with session._lock:
+            if author_id is None:
+                author_id = session.role_agent("scholar") or next(iter(session.agents), None)
+                if author_id is None:
+                    raise KeyError("No active researcher available to author a fork.")
+            session.mcts.ensure_root(session.problem, session._blackboard_dict())
+            if parent_node_id not in session.mcts.nodes:
+                raise KeyError(f"Checkpoint '{parent_node_id}' not found in MCTS tree.")
+            if author_id not in session.agents:
+                raise KeyError(f"Unknown researcher '{author_id}'.")
+
+            parent = session.mcts.nodes[parent_node_id]
+            author = session.agents[author_id]
+            allow_res = session.phase == PhaseId.COMPLETED
+
+            try:
+                fork_num = sum(1 for n in session.mcts.nodes.values() if n.is_manual_fork) + 1
+                pid = f"P-FORK-{fork_num}"
+                nid = f"N-FORK-{fork_num}"
+
+                directive_note = (
+                    branch_directive.strip() or "Alternative analytical continuation & symmetry test"
+                )
+                fallback_tpl = checkpoint_fallback_template(
+                    session,
+                    parent,
+                    default_title=f"Forked Branch ({parent_node_id}): {directive_note[:54]}",
+                )
+                author_live = session.llm.is_live_for_agent(author_id)
+
+                session._move_agent(
+                    author_id,
+                    ZoneId.CHALKBOARD,
+                    f"Forking checkpoint {parent_node_id}",
+                    f"Forking new branch {pid} from {parent_node_id}: {directive_note}",
+                )
+
+                fork_prompt = build_mcts_fork_prompt(
+                    parent_node_id,
+                    json.dumps(parent.blackboard_snapshot),
+                    directive_note,
+                )
+                if not session.is_preset_scenario and author_live:
+                    fork_res = await session.llm.call_agent_json_ex(
+                        agent_id=author_id,
+                        agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose=f"Manual Checkpoint Fork from {parent_node_id}",
+                        user_prompt=fork_prompt,
+                        fallback_payload=fallback_tpl,
+                        allow_reserve=allow_res,
+                    )
+                    if fork_res.fallback_reason is not None:
+                        raise RuntimeError(
+                            f"Checkpoint fork aborted: live LLM failed ({fork_res.fallback_reason})."
+                        )
+                    data = fork_res.data
+                else:
+                    data, _ = await session.llm.call_agent_json(
+                        agent_id=author_id,
+                        agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose=f"Manual Checkpoint Fork from {parent_node_id}",
+                        user_prompt=fork_prompt,
+                        fallback_payload=fallback_tpl,
+                        allow_reserve=allow_res,
+                    )
+
+                fork_prop = session._build_proposal_from_data(
+                    proposal_id=pid,
+                    author_id=author_id,
+                    author_name=author.profile.name,
+                    is_scholar=author.profile.is_scholar,
+                    data=data,
+                    tpl=fallback_tpl,
+                )
+
+                session._move_agent(
+                    author_id,
+                    ZoneId.COMPUTE_LAB,
+                    f"Verifying forked branch {pid}",
+                    f"Executing SymPy + Cadabra2 + Lean 4 verification on forked branch {pid}.",
+                )
+                verif = await session._run_verification(
+                    fork_prop.verification.code,
+                    fork_prop.verification.cadabra_code,
+                    fork_prop.verification.lean4_code,
+                    5.0,
+                    0,
+                    None,
+                )
+                fork_prop.verification = verif
+                if verif.status == "VERIFIED":
+                    fork_prop.average_score = await _score_verified_branch(
+                        session,
+                        fork_prop,
+                        verif,
+                        default_score=7.5,
+                        purpose=f"Manual Fork {pid} Branch Value Simulation",
+                    )
+                elif verif.status == "UNAVAILABLE":
+                    fork_prop.average_score = 6.0
+                else:
+                    fork_prop.average_score = 2.5
+                fork_prop.pruned = verif.status == "FAILED"
+
+                session.proposals.append(fork_prop)
+                session._emit("proposal_posted", {"proposal": fork_prop.model_dump()})
+                session._emit(
+                    "verification_completed",
+                    {"proposal_id": fork_prop.proposal_id, "verification": verif.model_dump()},
+                )
+
+                bb_fork = dict(parent.blackboard_snapshot or session._blackboard_dict())
+                bb_fork["fork_directive"] = directive_note
+
+                node = session.mcts.add_child_checkpoint(
+                    node_id=nid,
+                    parent_node_id=parent_node_id,
+                    branch_label=f"⑂ {pid}: {directive_note[:48]}",
+                    proposal=fork_prop,
+                    author_id=author_id,
+                    author_name=author.profile.name,
+                    blackboard_snapshot=bb_fork,
+                    prior_score=0.90,
+                    is_manual_fork=True,
+                    fork_directive=directive_note,
+                )
+                reward = compute_proposal_reward(fork_prop)
+                path = session.mcts.backpropagate(nid, reward)
+                session._backpropagated_proposals.add(pid)
+                session.active_node_id = nid
+
+                best = session.mcts.best_verified_node()
+                if best and best.proposal_id:
+                    session.winning_proposal_id = best.proposal_id
+
+                session._emit(
+                    "mcts_branch_forked",
+                    {
+                        "node": node.model_dump(),
+                        "reward": reward,
+                        "backprop_path": path,
+                        "tree": session.mcts.summary_dict(),
+                    },
+                )
+                return node
+            finally:
+                await session._flush_persistence()

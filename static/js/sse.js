@@ -1,0 +1,324 @@
+/* Server-Sent Events (SSE) subscription client with sequence deduplication and event dispatch. */
+
+import { refreshCompressedBlackboard, refreshSavedSessionsList } from "./api.js";
+import {
+  renderAgentRoster,
+  renderArxivList,
+  renderChalkboardPreview,
+  renderLabPreview,
+  renderLeaderboard,
+  renderLibraryPreview,
+  renderProposals,
+  renderSeminarPreview,
+  renderSympyConsole,
+  renderTeamPreview,
+} from "./chalkboard.js";
+import { renderMapPreview, renderSpatialAvatars } from "./map.js";
+import { renderMctsPreview, renderMctsTree } from "./mcts.js";
+import { renderFinalReport, renderReportPreview } from "./report.js";
+import {
+  appendFeedItem,
+  formatPhaseName,
+  formatZoneName,
+  markTileUnread,
+  renderLaunchPreview,
+  setCancelButtonState,
+  setLaunchError,
+  state,
+  updateLiveTicker,
+  updatePhaseStepper,
+  updateSpeechBanner,
+} from "./state.js";
+
+export function connectSSE(sessionId) {
+  const es = new EventSource(`/api/sessions/${sessionId}/events`);
+  state.eventSource = es;
+  state.lastEventSeq = 0;
+
+  // The server tags each event with `id: <seq>`, so the browser sends Last-Event-ID on
+  // auto-reconnect. Dedupe by seq as well in case a replay overlaps already-handled events.
+  es.onmessage = async (msg) => {
+    const ev = JSON.parse(msg.data);
+    if (ev.seq <= state.lastEventSeq) return;
+    state.lastEventSeq = ev.seq;
+    handleWorldEvent(ev);
+    if (
+      ev.event_type === "session_completed" ||
+      ev.event_type === "session_failed" ||
+      ev.event_type === "session_cancelled"
+    ) {
+      es.close();
+    }
+  };
+
+  es.onerror = () => {
+    if (state.phase === "completed" && state.eventSource) {
+      state.eventSource.close();
+    }
+  };
+}
+
+export async function handleWorldEvent(ev) {
+  state.eventCount += 1;
+  document.getElementById("event-counter").textContent = `${state.eventCount} events`;
+  state.generation = ev.generation;
+  document.getElementById("metric-gen").textContent = `Gen ${ev.generation}`;
+
+  const p = ev.payload || {};
+
+  switch (ev.event_type) {
+    case "phase_changed":
+      state.phase = p.phase;
+      updatePhaseStepper(p.phase);
+      appendFeedItem(`Phase → ${formatPhaseName(p.phase)} (Gen ${p.generation})`, "State transition", false);
+      updateLiveTicker(`Phase ${formatPhaseName(p.phase)} · Generation ${p.generation}`);
+      refreshCompressedBlackboard();
+      renderLaunchPreview();
+      break;
+
+    case "agent_moved": {
+      const ag = state.agents[p.agent_id];
+      if (ag) {
+        ag.current_zone = p.zone;
+        ag.status_text = p.status_text;
+        if (p.speech) ag.last_speech = p.speech;
+      }
+      renderSpatialAvatars();
+      renderAgentRoster();
+      renderMapPreview();
+      if (p.speech) {
+        state.lastSpeech = { speaker: p.agent_name, text: p.speech };
+        updateSpeechBanner(p.agent_name, p.speech);
+        updateLiveTicker(`${p.agent_name} → ${formatZoneName(p.zone)}: ${p.speech}`);
+        appendFeedItem(
+          `${p.agent_name} → ${formatZoneName(p.zone)}`,
+          p.speech,
+          Boolean(p.is_scholar)
+        );
+      }
+      markTileUnread("map");
+      break;
+    }
+
+    case "budget_updated": {
+      const ag = state.agents[p.agent_id];
+      if (ag) {
+        ag.calls_used = p.calls_used;
+        ag.max_calls = p.max_calls;
+      }
+      state.totalCallsUsed = p.total_calls_used;
+      state.totalCapacity = p.total_session_capacity;
+      document.getElementById("metric-total-calls").textContent = `${state.totalCallsUsed} / ${state.totalCapacity}`;
+      renderAgentRoster();
+      renderTeamPreview();
+      break;
+    }
+
+    case "arxiv_loaded":
+      state.papers = p.papers || [];
+      renderArxivList();
+      renderLibraryPreview();
+      markTileUnread("library");
+      appendFeedItem("arXiv Library Grounded", `Pinned ${state.papers.length} relevant preprints & symmetry bounds.`, false);
+      break;
+
+    case "proposal_posted":
+      state.proposals[p.proposal.proposal_id] = p.proposal;
+      renderProposals(state.winningProposalId);
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      break;
+
+    case "verification_completed":
+      if (state.proposals[p.proposal_id]) {
+        state.proposals[p.proposal_id].verification = p.verification;
+      }
+      renderProposals(state.winningProposalId);
+      renderSympyConsole();
+      renderChalkboardPreview();
+      renderLabPreview();
+      markTileUnread("lab");
+      appendFeedItem(
+        `Compute Lab Suite: ${p.proposal_id} → ${p.verification.status}`,
+        (p.verification.status === "FAILED" || p.verification.status === "UNAVAILABLE")
+          ? p.verification.stderr
+          : p.verification.stdout,
+        false
+      );
+      break;
+
+    case "verification_unavailable":
+      appendFeedItem(
+        `⚠ Verification Sandbox Unavailable (${p.proposal_id || "suite"})`,
+        p.reason || "Verification check could not run due to sandbox service outage.",
+        false
+      );
+      break;
+
+    case "llm_fallback":
+      appendFeedItem(
+        `⚠ LIVE LLM FAILED — canned data used (${p.agent_name})`,
+        `${p.provider}:${p.model} · ${p.purpose} · ${p.reason}`,
+        false
+      );
+      markTileUnread("seminar");
+      updateLiveTicker(`LLM fallback (${p.agent_name}): ${p.reason || "live call failed"}`);
+      break;
+
+    case "session_failed":
+      setCancelButtonState(false);
+      setLaunchError(p.reason || "Session stopped by an internal error");
+      appendFeedItem(
+        "⚠ Session stopped by an internal error",
+        `${p.reason} (phase: ${p.failed_in_phase}). Resume the session to retry.`,
+        true
+      );
+      markTileUnread("seminar");
+      updateLiveTicker(`Session failed: ${p.reason || "internal error"}`);
+      break;
+
+    case "session_cancelled":
+      setCancelButtonState(false);
+      {
+        const sBtn = document.getElementById("step-btn");
+        if (sBtn && state.phase !== "completed") sBtn.disabled = false;
+      }
+      appendFeedItem(
+        "⏹ Session run cancelled",
+        `${p.reason || "Cancelled by Seminar Chair"} (phase: ${p.cancelled_in_phase || state.phase}).`,
+        true
+      );
+      updateLiveTicker("Session run cancelled");
+      refreshSavedSessionsList();
+      renderLaunchPreview();
+      break;
+
+    case "repair_skipped":
+      appendFeedItem(
+        `⚠ Repair skipped on ${p.proposal_id} (${p.scholar_name})`,
+        `Live scholar call failed (${p.reason}); canned patch NOT applied.`,
+        true
+      );
+      break;
+
+    case "scholar_patch_applied":
+      state.proposals[p.proposal.proposal_id] = p.proposal;
+      renderProposals(state.winningProposalId);
+      renderSympyConsole();
+      renderChalkboardPreview();
+      renderLabPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        `★ PhD Scholar Rescue (${p.scholar_name}) on ${p.proposal.proposal_id}`,
+        `${p.explanation} → Status: ${p.proposal.verification.status}`,
+        true
+      );
+      break;
+
+    case "critique_posted":
+      if (!state.critiques.some((c) => c.critique_id === p.critique.critique_id)) {
+        state.critiques.push(p.critique);
+      }
+      renderProposals(state.winningProposalId);
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        `Critique [${p.critique.severity}] on ${p.critique.target_proposal_id} Step ${p.critique.target_step_number}`,
+        `${p.critique.reviewer_name}: ${p.critique.objection}`,
+        Boolean(p.critique.is_scholar_interjection)
+      );
+      break;
+
+    case "vote_tallied":
+      state.leaderboard = p.leaderboard || [];
+      state.winningProposalId = p.winning_proposal_id;
+      state.leaderboard.forEach((row) => {
+        if (state.proposals[row.proposal_id]) {
+          state.proposals[row.proposal_id].average_score = row.final_score;
+          state.proposals[row.proposal_id].pruned = row.pruned;
+        }
+      });
+      renderProposals(p.winning_proposal_id);
+      renderLeaderboard(p.winning_proposal_id);
+      renderSeminarPreview();
+      markTileUnread("seminar");
+      appendFeedItem(
+        `Gen ${p.generation} Rubric Tally Winner: ${p.winning_proposal_id || "none (no proposal passed verification)"}`,
+        p.leaderboard.map((r) => `${r.proposal_id}: ${r.final_score}`).join(" · "),
+        false
+      );
+      break;
+
+    case "mcts_node_selected":
+      appendFeedItem(
+        `MCTS UCT Select → ${p.selected_node_id} (UCT=${p.selected_uct})`,
+        `Rollout #${p.rollout} expanding from checkpoint ${p.selected_node_id} via ${p.expander_id}.`,
+        false
+      );
+      break;
+
+    case "mcts_tree_updated":
+      state.mctsTree = p.tree || state.mctsTree;
+      renderMctsTree();
+      renderMctsPreview();
+      markTileUnread("mcts");
+      if (p.new_node_id) {
+        appendFeedItem(
+          `MCTS Backprop: ${p.new_node_id} (Reward=${p.reward})`,
+          `Updated path: ${(p.backprop_path || []).join(" → ")}`,
+          true
+        );
+      }
+      break;
+
+    case "mcts_branch_forked":
+      state.mctsTree = p.tree || state.mctsTree;
+      renderMctsTree();
+      renderMctsPreview();
+      markTileUnread("mcts");
+      appendFeedItem(
+        `⑂ Checkpoint Forked → ${p.node.node_id}`,
+        `${p.node.branch_label} (Reward=${p.reward})`,
+        true
+      );
+      break;
+
+    case "synthesis_ready":
+      state.report = p.report;
+      renderFinalReport();
+      renderReportPreview();
+      markTileUnread("report");
+      {
+        const tickerBtn = document.getElementById("ticker-report-btn");
+        if (tickerBtn) tickerBtn.classList.remove("hidden");
+      }
+      appendFeedItem(
+        "Dual-Format Final Report Published",
+        "Part I (ASD-STE100 Plain Simplified Technical English) + Part II (Full Technical Math Paper) ready.",
+        false
+      );
+      updateLiveTicker(`Final Publication ready: ${p.report.title}`);
+      break;
+
+    case "session_completed":
+      state.phase = "completed";
+      document.getElementById("metric-phase").textContent = "Completed ✓";
+      setCancelButtonState(false);
+      {
+        const stepBtn = document.getElementById("step-btn");
+        if (stepBtn) stepBtn.disabled = true;
+      }
+      refreshCompressedBlackboard();
+      refreshSavedSessionsList();
+      renderLaunchPreview();
+      break;
+
+    case "chair_directive_added":
+      appendFeedItem("Seminar Chair Directive Injected", p.directive, false);
+      updateLiveTicker(`Chair Directive: ${p.directive}`);
+      refreshCompressedBlackboard();
+      break;
+  }
+
+  renderSeminarPreview();
+}

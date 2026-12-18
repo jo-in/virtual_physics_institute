@@ -1,0 +1,181 @@
+"""Structured JSON/text logging, secret redaction, and request/session correlation."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import Any
+
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+request_id_var: ContextVar[str | None] = ContextVar("vpi_request_id", default=None)
+session_id_var: ContextVar[str | None] = ContextVar("vpi_session_id", default=None)
+
+_VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SENSITIVE_EXTRA_KEYS = ("api_key", "token", "secret", "password", "authorization")
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}")
+_KV_SECRET_RE = re.compile(
+    r"((?:api_key|key|token|secret|password)=)[^\s&\"']+", re.IGNORECASE
+)
+
+_STANDARD_RECORD_ATTRS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()) | {
+    "message",
+    "asctime",
+    "taskName",
+}
+
+
+def get_request_id() -> str | None:
+    return request_id_var.get()
+
+
+def get_session_id() -> str | None:
+    return session_id_var.get()
+
+
+@contextmanager
+def bind_request_id(request_id: str) -> Iterator[None]:
+    tok = request_id_var.set(request_id)
+    try:
+        yield
+    finally:
+        request_id_var.reset(tok)
+
+
+@contextmanager
+def bind_session_id(session_id: str) -> Iterator[None]:
+    tok = session_id_var.set(session_id)
+    try:
+        yield
+    finally:
+        session_id_var.reset(tok)
+
+
+def redact_text(text: str) -> str:
+    """Scrub API keys, Bearer tokens, and query-param secrets from log strings."""
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _SK_KEY_RE.sub("sk-[REDACTED]", cleaned)
+    return _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+
+
+def _extract_safe_extras(record: logging.LogRecord) -> dict[str, Any]:
+    extras: dict[str, Any] = {}
+    for k, v in record.__dict__.items():
+        if k in _STANDARD_RECORD_ATTRS or k in {"request_id", "session_id"}:
+            continue
+        if any(marker in k.lower() for marker in _SENSITIVE_EXTRA_KEYS):
+            continue
+        if isinstance(v, str):
+            extras[k] = redact_text(v)
+        elif isinstance(v, (int, float, bool)) or v is None:
+            extras[k] = v
+        else:
+            extras[k] = redact_text(str(v))
+    return extras
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Single-line JSON log formatter enriched with correlation IDs and redacted fields."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.fromtimestamp(record.created, tz=UTC).isoformat()
+        payload: dict[str, Any] = {
+            "timestamp": ts,
+            "level": record.levelname,
+            "logger": record.name,
+            "message": redact_text(record.getMessage()),
+            "request_id": getattr(record, "request_id", None) or request_id_var.get(),
+            "session_id": getattr(record, "session_id", None) or session_id_var.get(),
+        }
+        payload.update(_extract_safe_extras(record))
+        if record.exc_info:
+            payload["exception"] = redact_text(self.formatException(record.exc_info))
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+class TextLogFormatter(logging.Formatter):
+    """Human-readable log formatter carrying correlation context and redacted secrets."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+        req_id = getattr(record, "request_id", None) or request_id_var.get()
+        sess_id = getattr(record, "session_id", None) or session_id_var.get()
+        ctx_parts: list[str] = []
+        if req_id:
+            ctx_parts.append(f"req={req_id}")
+        if sess_id:
+            ctx_parts.append(f"sess={sess_id}")
+        ctx = f" [{' '.join(ctx_parts)}]" if ctx_parts else ""
+        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {redact_text(record.getMessage())}"
+        if record.exc_info:
+            line += "\n" + redact_text(self.formatException(record.exc_info))
+        return line
+
+
+def _resolved_log_format() -> str:
+    raw = os.environ.get("VPI_LOG_FORMAT", "").strip().lower()
+    if raw in {"json", "text"}:
+        return raw
+    if os.environ.get("VPI_ENV", "").strip().lower() == "production":
+        return "json"
+    return "text"
+
+
+def _resolved_log_level() -> int:
+    raw = os.environ.get("VPI_LOG_LEVEL", "INFO").strip().upper()
+    level = getattr(logging, raw, None)
+    return level if isinstance(level, int) else logging.INFO
+
+
+def configure_logging(*, force: bool = False) -> logging.Logger:
+    """Configure the `backend` logger hierarchy while leaving pytest caplog propagation intact."""
+    pkg_logger = logging.getLogger("backend")
+    pkg_logger.setLevel(_resolved_log_level())
+    pkg_logger.propagate = True
+
+    if pkg_logger.handlers and not force:
+        return pkg_logger
+
+    if force:
+        for handler in list(pkg_logger.handlers):
+            pkg_logger.removeHandler(handler)
+
+    handler = logging.StreamHandler()
+    fmt = _resolved_log_format()
+    handler.setFormatter(JsonLogFormatter() if fmt == "json" else TextLogFormatter())
+    pkg_logger.addHandler(handler)
+    return pkg_logger
+
+
+class RequestCorrelationMiddleware:
+    """Pure ASGI middleware (safe for SSE streams) binding `X-Request-ID` per request."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = Headers(scope=scope)
+        incoming = (req_headers.get("x-request-id") or "").strip()
+        req_id = incoming if _VALID_REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex[:16]
+
+        async def send_with_request_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = req_id
+            await send(message)
+
+        with bind_request_id(req_id):
+            await self.app(scope, receive, send_with_request_id)

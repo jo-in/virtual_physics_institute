@@ -1,0 +1,398 @@
+/* Shared client state, room metadata, escaping, markdown/KaTeX helpers, and status banners. */
+
+export const ROOM_SLOTS = {
+  library: [
+    { x: 58, y: 95 }, { x: 100, y: 95 }, { x: 142, y: 95 },
+    { x: 58, y: 122 }, { x: 100, y: 122 }, { x: 142, y: 122 },
+  ],
+  chalkboard: [
+    { x: 330, y: 95 }, { x: 372, y: 95 }, { x: 414, y: 95 },
+    { x: 330, y: 122 }, { x: 372, y: 122 }, { x: 414, y: 122 },
+  ],
+  scholars_commons: [
+    { x: 215, y: 210 }, { x: 285, y: 210 }, { x: 250, y: 210 },
+    { x: 195, y: 210 }, { x: 305, y: 210 }, { x: 250, y: 198 },
+  ],
+  compute_lab: [
+    { x: 58, y: 318 }, { x: 100, y: 318 }, { x: 142, y: 318 },
+    { x: 58, y: 345 }, { x: 100, y: 345 }, { x: 142, y: 345 },
+  ],
+  podium: [
+    { x: 330, y: 318 }, { x: 372, y: 318 }, { x: 414, y: 318 },
+    { x: 330, y: 345 }, { x: 372, y: 345 }, { x: 414, y: 345 },
+  ],
+};
+
+export const PHASE_ORDER = [
+  "grounding_and_brainstorm",
+  "formalize_and_verify",
+  "adversarial_debate",
+  "referee_gate_and_vote",
+  "synthesize_and_publish",
+];
+
+export const ACTIVE_PROJECT_STORAGE_KEY = "vpi-active-project";
+
+export const TILE_META = [
+  { id: "projects", icon: "📁", title: "Projects" },
+  { id: "help", icon: "📖", title: "User Guide & Research Playbook" },
+  { id: "launch", icon: "🚀", title: "Launch Console" },
+  { id: "map", icon: "🗺️", title: "Institute Spatial Map" },
+  { id: "team", icon: "👥", title: "Research Team & Models" },
+  { id: "chalkboard", icon: "∑", title: "Chalkboard Derivation Graph" },
+  { id: "mcts", icon: "🌳", title: "MCTS Tree & Checkpoints" },
+  { id: "lab", icon: "⚙️", title: "Compute Lab" },
+  { id: "seminar", icon: "⚖️", title: "Seminar & Rubric" },
+  { id: "library", icon: "📚", title: "arXiv Library" },
+  { id: "report", icon: "📄", title: "Final Publication" },
+  { id: "sessions", icon: "💾", title: "Run History" },
+];
+
+export const state = {
+  projects: [],
+  activeProjectId: null,
+  decorrelationPresets: {},
+  provers: {},
+  savedSessions: [],
+  rosterList: [],
+  sessionId: null,
+  eventSource: null,
+  eventCount: 0,
+  lastEventSeq: 0,
+  agents: {},
+  papers: [],
+  proposals: {},
+  critiques: [],
+  leaderboard: [],
+  winningProposalId: null,
+  mctsTree: { total_nodes: 0, nodes: [], best_node_id: null },
+  report: null,
+  phase: "idle",
+  generation: 1,
+  budgetPerAgent: 25,
+  totalCallsUsed: 0,
+  totalCapacity: 150,
+  activeModal: null,
+  lastSpeech: { speaker: "Institute Ready", text: "Click Launch Console to start a physics deliberation." },
+};
+
+export function getActiveProject() {
+  return state.projects.find((p) => p.project_id === state.activeProjectId) || null;
+}
+
+/* The session `problem` carries the full project definition: core question plus any non-empty sections. */
+export function composeProblemStatement(project) {
+  if (!project) return "";
+  const sections = [
+    ["Boundary conditions", project.boundary_conditions],
+    ["Symmetries", project.symmetries],
+    ["Known constraints", project.known_constraints],
+  ]
+    .filter(([, text]) => text && text.trim())
+    .map(([label, text]) => `${label}: ${text.trim()}`);
+  return [project.core_question.trim(), ...sections].join("\n\n");
+}
+
+export function renderHeaderProject() {
+  const project = getActiveProject();
+  const el = document.getElementById("header-session-sub");
+  if (el) {
+    el.textContent = project ? project.title : "No project selected";
+    el.title = project ? project.core_question : "";
+  }
+  const launchEl = document.getElementById("launch-project-display");
+  if (launchEl) {
+    launchEl.textContent = project ? project.title : "No project selected";
+    launchEl.title = project ? project.core_question : "";
+  }
+}
+
+export function renderProjectsList() {
+  const container = document.getElementById("projects-list");
+  if (!container) return;
+  if (!state.projects.length) {
+    container.innerHTML = '<p class="empty-hint">No projects yet. Create one to get started.</p>';
+    return;
+  }
+  container.innerHTML = state.projects
+    .map((p) => {
+      const active = p.project_id === state.activeProjectId;
+      return `
+      <div class="saved-session-card project-card ${active ? "active" : ""}">
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:13px;">
+            <strong>${escapeHtml(p.title)}</strong>
+            ${p.is_default ? '<span class="badge">Default</span>' : ""}
+            ${active ? '<span class="badge badge-scholar">Active</span>' : ""}
+          </div>
+          <div class="subtitle project-excerpt">${escapeHtml(p.core_question)}</div>
+        </div>
+        ${
+          active
+            ? ""
+            : `<button type="button" class="btn btn-secondary" data-switch-project="${escapeHtml(p.project_id)}">Open →</button>`
+        }
+      </div>`;
+    })
+    .join("");
+}
+
+export function escapeHtml(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/* Only http(s) URLs may reach an href; anything else (e.g. `javascript:`) becomes an inert "#". */
+export function safeHttpUrl(val) {
+  try {
+    const u = new URL(String(val ?? ""), window.location.origin);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : "#";
+  } catch (_) {
+    return "#";
+  }
+}
+
+export function formatZoneName(z) {
+  const names = {
+    library: "arXiv Library",
+    chalkboard: "Chalkboard Hall",
+    compute_lab: "Compute Lab",
+    podium: "Seminar Podium",
+    scholars_commons: "Scholars' Commons",
+  };
+  return names[z] || z;
+}
+
+export function formatPhaseName(p) {
+  const names = {
+    idle: "Idle",
+    grounding_and_brainstorm: "1. Brainstorm",
+    formalize_and_verify: "2. Formalize & Verify",
+    adversarial_debate: "3. Adversarial Debate",
+    referee_gate_and_vote: "4. Referee Gate & Vote",
+    synthesize_and_publish: "5. Publish",
+    completed: "Completed ✓",
+  };
+  return names[p] || p;
+}
+
+export function typesetMath(element) {
+  if (!element || !window.renderMathInElement) return;
+  try {
+    window.renderMathInElement(element, {
+      delimiters: [
+        { left: "$$", right: "$$", display: true },
+        { left: "$", right: "$", display: false },
+      ],
+      throwOnError: false,
+    });
+  } catch (_) {}
+}
+
+export function formatInlineMd(str) {
+  let s = escapeHtml(str);
+  s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  return s;
+}
+
+/* Lightweight Markdown + Math Preserving Renderer */
+export function renderMarkdownToHtml(md) {
+  if (!md) return "";
+  const mathBlocks = [];
+  const text = md.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => {
+    const token = `@@MATHBLOCK_${mathBlocks.length}@@`;
+    mathBlocks.push(`<div class="ansatz-box">$$${escapeHtml(expr)}$$</div>`);
+    return token;
+  });
+
+  const lines = text.split("\n");
+  const out = [];
+  let inList = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      continue;
+    }
+    if (line.startsWith("@@MATHBLOCK_")) {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith("### ")) {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      out.push(`<h3>${formatInlineMd(line.slice(4))}</h3>`);
+    } else if (line.startsWith("* ") || line.startsWith("- ") || /^\d+\.\s/.test(line)) {
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      const cleaned = line.replace(/^(\*|-|\d+\.)\s+/, "");
+      out.push(`<li>${formatInlineMd(cleaned)}</li>`);
+    } else {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      out.push(`<p>${formatInlineMd(line)}</p>`);
+    }
+  }
+  if (inList) out.push("</ul>");
+
+  let html = out.join("\n");
+  mathBlocks.forEach((block, idx) => {
+    html = html.replace(`@@MATHBLOCK_${idx}@@`, block);
+  });
+  return html;
+}
+
+export function updatePhaseStepper(phase) {
+  const mEl = document.getElementById("metric-phase");
+  if (mEl) mEl.textContent = formatPhaseName(phase);
+  const currentIdx = PHASE_ORDER.indexOf(phase);
+  document.querySelectorAll(".phase-step").forEach((el) => {
+    const idx = PHASE_ORDER.indexOf(el.dataset.phase);
+    el.classList.remove("active", "done");
+    if (idx === currentIdx) el.classList.add("active");
+    else if (currentIdx > idx || phase === "completed") el.classList.add("done");
+  });
+}
+
+export function updateSpeechBanner(speaker, speech) {
+  const banner = document.getElementById("speech-banner");
+  if (banner) {
+    banner.innerHTML = `<span class="speech-speaker">${escapeHtml(speaker)}:</span> <span class="speech-text">${escapeHtml(speech)}</span>`;
+  }
+}
+
+export function updateLiveTicker(text) {
+  const el = document.getElementById("live-ticker-text");
+  if (el) el.textContent = text;
+}
+
+export function appendFeedItem(title, body, isScholar) {
+  const feed = document.getElementById("event-feed");
+  if (!feed) return;
+  const item = document.createElement("div");
+  item.className = `feed-item ${isScholar ? "scholar-event" : ""}`;
+  const now = new Date().toLocaleTimeString();
+  item.innerHTML = `
+    <div class="feed-meta">
+      <strong>${escapeHtml(title)}</strong>
+      <span>${now}</span>
+    </div>
+    <div>${escapeHtml((body || "").slice(0, 240))}</div>
+  `;
+  feed.prepend(item);
+}
+
+export function markTileUnread(tileId) {
+  if (state.activeModal === tileId) return;
+  const dot = document.getElementById(`unread-${tileId}`);
+  if (dot) dot.classList.remove("hidden");
+}
+
+export function clearTileUnread(tileId) {
+  const dot = document.getElementById(`unread-${tileId}`);
+  if (dot) dot.classList.add("hidden");
+}
+
+export function setCancelButtonState(activeRunning) {
+  const cancelBtn = document.getElementById("cancel-btn");
+  if (!cancelBtn) return;
+  cancelBtn.classList.toggle("hidden", !activeRunning);
+  cancelBtn.disabled = !activeRunning;
+}
+
+export function renderLaunchPreview() {
+  const el = document.getElementById("preview-launch");
+  if (!el) return;
+  const budget = document.getElementById("budget-input")?.value || state.budgetPerAgent || 25;
+  const mode = document.getElementById("search-mode-select")?.value === "standard" ? "Linear Multi-Gen" : "UCT MCTS";
+  const rollouts = document.getElementById("mcts-rollouts-input")?.value || 3;
+  const prov = document.getElementById("provider-select")?.value || "benchmark";
+  const problem = document.getElementById("problem-input")?.value.trim() || "No active project selected — switch or create one via 📁 Projects";
+  el.innerHTML = `
+    <div style="font-size:14px;color:var(--text-main);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+      ${escapeHtml(problem)}
+    </div>
+    <div class="preview-row">
+      <span class="badge">B = ${escapeHtml(budget)} / agent</span>
+      <span class="badge">${escapeHtml(mode)}${mode === "UCT MCTS" ? ` · ${escapeHtml(rollouts)} rollouts` : ""}</span>
+      <span class="badge">Backend: ${escapeHtml(prov)}</span>
+      <span class="badge">${state.sessionId ? `Active: ${escapeHtml(state.sessionId)}` : "Ready to launch"}</span>
+    </div>
+  `;
+}
+
+export function renderSessionsPreview() {
+  const el = document.getElementById("preview-sessions");
+  if (!el) return;
+  const list = state.savedSessions || [];
+  const latest = list[0];
+  el.innerHTML = `
+    <div class="preview-row">
+      <span class="badge">${list.length} ${list.length === 1 ? "run" : "runs"}</span>
+      ${latest ? `<span class="badge">Last: ${escapeHtml(latest.session_id)} (${escapeHtml(formatPhaseName(latest.phase))})</span>` : ""}
+    </div>
+    <div class="subtitle">${latest ? `${latest.total_calls_used}/${latest.total_capacity} calls · ${latest.mcts_nodes_count} MCTS nodes` : "Project run history appears here"}</div>
+  `;
+}
+
+export function renderSavedSessionsList(list) {
+  const container = document.getElementById("saved-sessions-list");
+  if (!container) return;
+  if (!list.length) {
+    container.innerHTML = '<p class="empty-hint">No sessions in this project yet. Launch a deliberation to create one.</p>';
+    return;
+  }
+  container.innerHTML = list
+    .map(
+      (s) => `
+      <div class="saved-session-card">
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:13px;">
+            <strong>[${escapeHtml(s.session_id)}]</strong>
+            <span class="badge">${escapeHtml(s.phase)}</span>
+            <span class="badge">Gen ${s.generation}</span>
+            <span class="badge">Calls ${s.total_calls_used}/${s.total_capacity}</span>
+            <span class="badge">MCTS ${s.mcts_nodes_count} nodes</span>
+          </div>
+          <div class="subtitle" style="margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+            ${escapeHtml(s.problem)}
+          </div>
+        </div>
+        <button type="button" class="btn btn-secondary" data-resume-session="${escapeHtml(s.session_id)}">
+          Resume / Open →
+        </button>
+      </div>`
+    )
+    .join("");
+}
+
+export function setLaunchError(message) {
+  const el = document.getElementById("launch-error-banner");
+  if (!el) return;
+  if (!message) {
+    el.textContent = "";
+    el.classList.add("hidden");
+  } else {
+    el.textContent = message;
+    el.classList.remove("hidden");
+  }
+}

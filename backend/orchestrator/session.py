@@ -1,0 +1,987 @@
+"""DeliberationSession state machine, persistence batching, and SSE subscription hub."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+from ..budget import BudgetGuard, BudgetRecord
+from ..llm_provider import BudgetedLLMClient
+from ..logging_config import bind_session_id
+from ..mcts import MCTSDerivationTree
+from ..payloads import ProposalPayload, coerce_payload, coerce_steps
+from ..persistence import PersistenceStore, Row
+from ..scenarios import (
+    get_benchmark_blueprint,
+    get_custom_problem_scaffold,
+    is_preset_scenario,
+)
+from ..schemas import (
+    DEFAULT_ROSTER,
+    AgentProfile,
+    AgentRuntimeState,
+    ArxivPaper,
+    DecorrelationPresetName,
+    DerivationStep,
+    DualFormatReport,
+    LLMConfig,
+    MCTSNodeCheckpoint,
+    PhaseId,
+    Proposal,
+    ResearcherRole,
+    RubricVote,
+    SearchMode,
+    StepCritique,
+    VerificationArtifact,
+    WorldEvent,
+    ZoneId,
+    compress_blackboard,
+)
+from ..security import server_key_allowed_for
+from ..verifier import run_verification_suite_async
+from .mcts_runner import (
+    checkpoint_fallback_template,
+    execute_single_mcts_rollout,
+    fork_from_checkpoint,
+    run_automated_mcts_search_batch,
+)
+from .phases import (
+    plan_debate_pairs,
+    run_next_generation_evolution,
+    run_phase1_grounding_and_brainstorm,
+    run_phase2_formalize_and_verify,
+    run_phase3_adversarial_debate,
+    run_phase4_referee_gate_and_vote,
+    run_phase5_synthesize_and_publish,
+)
+from .report_fallback import build_custom_paper_fallback, build_custom_ste100_fallback
+from .roles import role_candidates
+
+logger = logging.getLogger("backend.orchestrator")
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the verification sandbox is unavailable for consecutive checks."""
+
+
+class PhaseExecutionError(RuntimeError):
+    """Raised when a deliberation phase fails cleanly and can be surfaced to the user."""
+
+DEFAULT_SSE_QUEUE_MAXSIZE = 256
+DEFAULT_MAX_SSE_PER_SESSION = 20
+
+
+class TooManySubscribersError(RuntimeError):
+    """Raised when a session exceeds VPI_MAX_SSE_PER_SESSION concurrent SSE subscribers."""
+
+
+def get_max_sse_per_session() -> int:
+    """Return configured max SSE subscribers per session."""
+    raw = os.environ.get("VPI_MAX_SSE_PER_SESSION", "")
+    if not raw.strip():
+        return DEFAULT_MAX_SSE_PER_SESSION
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        return DEFAULT_MAX_SSE_PER_SESSION
+
+
+class DeliberationSession:
+    """Manages state, spatial events, equal budgets, MCTS checkpoints, and persistence for one physics problem."""
+
+    def __init__(
+        self,
+        problem: str,
+        scenario_key: str = "qcd_k_string",
+        budget_per_agent: int = 25,
+        max_generations: int = 2,
+        search_mode: SearchMode = "mcts",
+        mcts_rollouts: int = 4,
+        exploration_c: float = 1.14,
+        llm_config: LLMConfig | None = None,
+        decorrelation_preset: DecorrelationPresetName = "uniform",
+        agent_llm_overrides: dict[str, LLMConfig] | None = None,
+        pace_seconds: float = 0.18,
+        max_repair_retries: int = 2,
+        store: PersistenceStore | None = None,
+        session_id: str | None = None,
+        persist_initial: bool = True,
+        max_usd_budget: float | None = None,
+        owner_id: str = "local",
+        project_id: str = "",
+        requires_client_api_key: bool | None = None,
+        roster: list[AgentProfile] | None = None,
+        event_publisher: Callable[[str, WorldEvent], None] | None = None,
+    ) -> None:
+        self.session_id = session_id or uuid.uuid4().hex[:10]
+        self.owner_id = owner_id
+        self.project_id = project_id
+        self.problem = problem
+        self.scenario_key = scenario_key
+        self.max_generations = max_generations
+        self.search_mode: SearchMode = search_mode
+        self.mcts_rollouts = mcts_rollouts
+        self.mcts_rollouts_completed = 0
+        self.exploration_c = exploration_c
+        self.pace_seconds = pace_seconds
+        self.max_repair_retries = max(0, max_repair_retries)
+        self.llm_config = llm_config or LLMConfig()
+        self.decorrelation_preset: DecorrelationPresetName = decorrelation_preset
+        client_supplied_key = bool(self.llm_config.api_key) or any(
+            bool(c.api_key) for c in (agent_llm_overrides or {}).values()
+        )
+        self._requires_client_api_key = (
+            client_supplied_key if requires_client_api_key is None else bool(requires_client_api_key)
+        )
+        self.store = store
+        self._event_publisher = event_publisher
+        self._suppress_persistence = False
+        self._created_at: str | None = None
+
+        self.phase: PhaseId = PhaseId.IDLE
+        self.generation: int = 1
+        self.converged: bool = False
+
+        active_roster = roster or (
+            self.store.list_researchers(include_inactive=False)
+            if self.store
+            else DEFAULT_ROSTER
+        )
+        if not active_roster:
+            active_roster = DEFAULT_ROSTER
+
+        self.agents: dict[str, AgentRuntimeState] = {
+            prof.agent_id: AgentRuntimeState(
+                profile=prof,
+                current_zone=prof.home_zone,
+                max_calls=budget_per_agent,
+            )
+            for prof in active_roster
+        }
+
+        self.events: list[WorldEvent] = []
+        self._subscribers: list[asyncio.Queue[WorldEvent]] = []
+        self._lock = asyncio.Lock()
+        self._persist_lock = asyncio.Lock()
+        self._pending_event_rows: list[Row] = []
+        self._pending_ledger_rows: list[Row] = []
+        self._pending_node_rows: list[Row] = []
+
+        self.budget = BudgetGuard(
+            agent_ids=list(self.agents.keys()),
+            max_calls_per_agent=budget_per_agent,
+            closing_reserve=1,
+            on_consume=self._on_budget_consumed,
+            max_usd_budget=max_usd_budget,
+        )
+        self.llm = BudgetedLLMClient(
+            config=self.llm_config,
+            budget_guard=self.budget,
+            decorrelation_preset=decorrelation_preset,
+            agent_overrides=agent_llm_overrides,
+            agent_ids=list(self.agents.keys()),
+            agent_roles={aid: ag.profile.role for aid, ag in self.agents.items()},
+        )
+        self.llm.on_fallback = self._on_llm_fallback
+        self.llm.on_usage_updated = self._on_budget_usage_updated
+        for aid, ag_state in self.agents.items():
+            acfg = self.llm.config_for_agent(aid)
+            ag_state.assigned_provider = acfg.provider
+            ag_state.assigned_model = acfg.effective_model()
+            ag_state.model_family = acfg.model_family()
+
+        self.mcts = MCTSDerivationTree(
+            session_id=self.session_id,
+            exploration_c=exploration_c,
+        )
+
+        self.directives: list[str] = []
+        self.papers: list[ArxivPaper] = []
+        self.proposals: list[Proposal] = []
+        self.critiques: list[StepCritique] = []
+        self.audit_flags: list[str] = []
+        self.votes: list[RubricVote] = []
+        self.winning_proposal_id: str | None = None
+        self.failure_reason: str | None = None
+        self.active_node_id: str = "root"
+        self.report: DualFormatReport | None = None
+        self._backpropagated_proposals: set[str] = set()
+        self._consecutive_sandbox_unavailable_count: int = 0
+
+        self.is_preset_scenario: bool = is_preset_scenario(self.scenario_key)
+        self.benchmark_only_notice: str = ""
+        if self.is_preset_scenario:
+            self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
+        elif self.llm.is_live_provider:
+            self._blueprint = get_custom_problem_scaffold(self.problem)
+        else:
+            self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
+            self.benchmark_only_notice = (
+                f"Benchmark-only demonstration: scenario_key '{self.scenario_key}' is a custom problem "
+                "with no live LLM configured, so this run replays a reference preset blueprint rather "
+                "than solving the custom prompt."
+            )
+
+        if persist_initial:
+            self.mcts.ensure_root(self.problem, self._blackboard_dict())
+            self._flush_persistence_sync()
+
+    @classmethod
+    def restore_from_store(
+        cls,
+        session_id: str,
+        store: PersistenceStore,
+        pace_seconds: float = 0.12,
+        event_publisher: Callable[[str, WorldEvent], None] | None = None,
+    ) -> DeliberationSession | None:
+        """Rehydrate a complete session, event log, equal budget ledger, and MCTS tree across server restarts."""
+        rec = store.load_session_record(session_id)
+        if rec is None:
+            return None
+
+        cfg_blob = rec["config"]
+        default_llm = LLMConfig(**cfg_blob.get("default_llm", {}))
+        overrides = {
+            aid: LLMConfig(**ocfg)
+            for aid, ocfg in cfg_blob.get("agent_overrides", {}).items()
+        }
+
+        st = rec["state"]
+        saved_agents = st.get("agents", [])
+        restored_roster: list[AgentProfile] = []
+        for saved_ag in saved_agents:
+            prof_data = dict(saved_ag["profile"])
+            aid = prof_data["agent_id"]
+            if "role" not in prof_data:
+                # Sessions persisted before roles existed: inherit the default role.
+                prof_data["role"] = next(
+                    (p.role for p in DEFAULT_ROSTER if p.agent_id == aid), "proposer"
+                )
+            restored_roster.append(AgentProfile(**prof_data))
+
+        session = cls(
+            problem=rec["problem"],
+            scenario_key=rec["scenario_key"],
+            budget_per_agent=rec["budget_per_agent"],
+            max_generations=rec["max_generations"],
+            search_mode=rec["search_mode"],
+            mcts_rollouts=rec["mcts_rollouts"],
+            exploration_c=rec["exploration_c"],
+            llm_config=default_llm,
+            decorrelation_preset=rec["decorrelation_preset"],
+            agent_llm_overrides=overrides,
+            roster=restored_roster or None,
+            pace_seconds=pace_seconds,
+            max_repair_retries=int(cfg_blob.get("max_repair_retries", 2)),
+            store=store,
+            session_id=rec["session_id"],
+            persist_initial=False,
+            max_usd_budget=cfg_blob.get("max_usd_budget"),
+            owner_id=str(rec.get("owner_id") or "local"),
+            project_id=str(rec.get("project_id") or ""),
+            requires_client_api_key=bool(cfg_blob.get("requires_client_api_key", False)),
+            event_publisher=event_publisher,
+        )
+        session._suppress_persistence = True
+        session._created_at = rec["created_at"]
+        session.phase = PhaseId(rec["phase"])
+        session.generation = rec["generation"]
+        session.converged = bool(st.get("converged", False))
+        session.mcts_rollouts_completed = int(st.get("mcts_rollouts_completed", 0))
+        session.directives = list(st.get("directives", []))
+        session.papers = [ArxivPaper(**p) for p in st.get("papers", [])]
+        session.proposals = [Proposal(**p) for p in st.get("proposals", [])]
+        session.critiques = [StepCritique(**c) for c in st.get("critiques", [])]
+        session.audit_flags = list(st.get("audit_flags", []))
+        session.votes = [RubricVote(**v) for v in st.get("votes", [])]
+        session.winning_proposal_id = st.get("winning_proposal_id")
+        session.failure_reason = st.get("failure_reason")
+        session.active_node_id = str(st.get("active_node_id", "root"))
+        session._backpropagated_proposals = set(st.get("backpropagated_proposals", []))
+        if st.get("report"):
+            session.report = DualFormatReport(**st["report"])
+
+        for saved_ag in st.get("agents", []):
+            aid = saved_ag["profile"]["agent_id"]
+            if "role" not in saved_ag["profile"]:
+                # Sessions persisted before roles existed: inherit the current/default role.
+                known = session.agents.get(aid)
+                saved_ag["profile"]["role"] = (
+                    known.profile.role
+                    if known is not None
+                    else next((p.role for p in DEFAULT_ROSTER if p.agent_id == aid), "proposer")
+                )
+            session.agents[aid] = AgentRuntimeState(**saved_ag)
+
+        ledger_records = store.load_budget_ledger(session_id)
+        session.budget.restore_from_ledger(ledger_records)
+        for aid, ag in session.agents.items():
+            ag.calls_used = session.budget.used(aid)
+            ag.max_calls = session.budget.max_calls_per_agent
+
+        session.events = store.load_events(session_id)
+        saved_nodes = store.load_mcts_nodes(session_id)
+        if saved_nodes:
+            session.mcts.restore_nodes(saved_nodes)
+            session.mcts.drain_dirty()
+        else:
+            session.mcts.ensure_root(session.problem, session._blackboard_dict())
+
+        session._suppress_persistence = False
+        return session
+
+    def subscribe(self, *, maxsize: int = DEFAULT_SSE_QUEUE_MAXSIZE) -> asyncio.Queue[WorldEvent]:
+        if len(self._subscribers) >= get_max_sse_per_session():
+            raise TooManySubscribersError(
+                "Too many active SSE subscribers for this session; close another tab and retry."
+            )
+        q: asyncio.Queue[WorldEvent] = asyncio.Queue(maxsize=maxsize)
+        self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[WorldEvent]) -> None:
+        if q in self._subscribers:
+            self._subscribers.remove(q)
+
+    def add_directive(self, directive: str, *, flush: bool = True) -> None:
+        cleaned = directive.strip()
+        if not cleaned:
+            return
+        self.directives.append(cleaned)
+        self._emit(
+            "chair_directive_added",
+            {"directive": cleaned, "directives_count": len(self.directives)},
+        )
+        if flush:
+            self._flush_persistence_sync()
+
+    def _blackboard_dict(self) -> dict[str, Any]:
+        return compress_blackboard(
+            self.problem,
+            self.generation,
+            self.directives,
+            self.papers,
+            self.proposals,
+            self.critiques,
+            audit_flags=self.audit_flags,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "owner_id": self.owner_id,
+            "project_id": self.project_id,
+            "problem": self.problem,
+            "scenario_key": self.scenario_key,
+            "is_preset_scenario": self.is_preset_scenario,
+            "benchmark_only_notice": self.benchmark_only_notice,
+            "phase": self.phase.value,
+            "generation": self.generation,
+            "max_generations": self.max_generations,
+            "search_mode": self.search_mode,
+            "mcts_rollouts": self.mcts_rollouts,
+            "mcts_rollouts_completed": self.mcts_rollouts_completed,
+            "active_node_id": self.active_node_id,
+            "converged": self.converged,
+            "budget_per_agent": self.budget.max_calls_per_agent,
+            "total_calls_used": self.budget.total_calls_used,
+            "total_session_capacity": self.budget.total_session_capacity,
+            "budgets": self.budget.snapshot(),
+            "cost_summary": self.budget.cost_summary(),
+            "decorrelation": self.llm.decorrelation_summary.model_dump(),
+            "storage": self.store.describe() if self.store else {"backend": "memory"},
+            "agents": [a.model_dump() for a in self.agents.values()],
+            "directives": self.directives,
+            "papers": [p.model_dump() for p in self.papers],
+            "proposals": [p.model_dump() for p in self.proposals],
+            "critiques": [c.model_dump() for c in self.critiques],
+            "audit_flags": self.audit_flags,
+            "votes": [v.model_dump() for v in self.votes],
+            "winning_proposal_id": self.winning_proposal_id,
+            "failure_reason": self.failure_reason,
+            "compressed_blackboard": self._blackboard_dict(),
+            "mcts_tree": self.mcts.summary_dict(),
+            "report": self.report.model_dump() if self.report else None,
+        }
+
+    def mark_failed(self, reason: str) -> None:
+        """Record that continuous execution aborted; the reason is client-visible, so keep it generic."""
+        self.failure_reason = reason
+        self._emit("session_failed", {"reason": reason, "failed_in_phase": self.phase.value})
+        self._flush_persistence_sync()
+
+    def mark_cancelled(
+        self, reason: str = "Cancelled by Seminar Chair", *, flush: bool = True
+    ) -> None:
+        """Record an explicit Seminar Chair cancellation and notify SSE subscribers."""
+        self.failure_reason = reason
+        self._emit(
+            "session_cancelled",
+            {"reason": reason, "cancelled_in_phase": self.phase.value},
+        )
+        if flush:
+            self._flush_persistence_sync()
+
+    async def run_all(self) -> None:
+        """Continuously advance phases & MCTS rollouts until COMPLETED."""
+        self.failure_reason = None
+        while self.phase != PhaseId.COMPLETED:
+            await self.advance_one_phase()
+            if self.pace_seconds > 0:
+                await asyncio.sleep(self.pace_seconds)
+
+    async def advance_one_phase(self) -> PhaseId:
+        """Deterministically execute the next state-machine transition."""
+        with bind_session_id(self.session_id):
+            async with self._lock:
+                if self.phase == PhaseId.COMPLETED:
+                    return self.phase
+
+                pre_phase = self.phase
+                pre_gen = self.generation
+                try:
+                    if self.phase == PhaseId.IDLE:
+                        await self._run_phase1_grounding_and_brainstorm()
+                    elif self.phase == PhaseId.GROUNDING_BRAINSTORM:
+                        await self._run_phase2_formalize_and_verify()
+                    elif self.phase == PhaseId.FORMALIZE_VERIFY:
+                        await self._run_phase3_adversarial_debate()
+                    elif self.phase == PhaseId.ADVERSARIAL_DEBATE:
+                        await self._run_phase4_referee_gate_and_vote()
+                    elif self.phase == PhaseId.REFEREE_GATE_VOTE:
+                        if self.search_mode == "mcts" and self._can_run_more_mcts_rollouts():
+                            await self._run_automated_mcts_search_batch()
+                        elif self._should_continue_to_next_generation():
+                            self.generation += 1
+                            await self._run_next_generation_evolution()
+                        else:
+                            await self._run_phase5_synthesize_and_publish()
+                    elif self.phase == PhaseId.SYNTHESIZE_PUBLISH:
+                        self._set_phase(PhaseId.COMPLETED)
+                        self._emit(
+                            "session_completed",
+                            {
+                                "winning_proposal_id": self.winning_proposal_id,
+                                "generations_completed": self.generation,
+                                "total_calls_used": self.budget.total_calls_used,
+                            },
+                        )
+                    return self.phase
+                except (SandboxUnavailableError, PhaseExecutionError):
+                    self.phase = pre_phase
+                    self.generation = pre_gen
+                    raise
+                finally:
+                    await self._flush_persistence()
+
+    # -------------------------------------------------------------------------
+    # Delegated MCTS & Phase Entrypoints
+    # -------------------------------------------------------------------------
+
+    def role_agent(
+        self,
+        role: ResearcherRole,
+        *,
+        spendable: bool = False,
+        allow_reserve: bool = False,
+    ) -> str | None:
+        """Resolve the active researcher filling `role` (with fallbacks), or None if nobody can."""
+        for aid in role_candidates((a.profile for a in self.agents.values()), role):
+            if not spendable or self.budget.can_spend(aid, allow_reserve=allow_reserve):
+                return aid
+        return None
+
+    def expander_ids(self) -> list[str]:
+        """Researchers eligible to author MCTS branches (everyone except referees)."""
+        ids = [aid for aid, ag in self.agents.items() if ag.profile.role != "referee"]
+        return ids or list(self.agents.keys())
+
+    def _can_run_more_mcts_rollouts(self) -> bool:
+        if self.converged or self.mcts_rollouts_completed >= self.mcts_rollouts:
+            return False
+        return any(self.budget.can_spend(aid, allow_reserve=False) for aid in self.expander_ids())
+
+    async def run_extra_mcts_rollouts(self, count: int = 1) -> list[MCTSNodeCheckpoint]:
+        """Execute `count` UCT MCTS rollouts on demand (respecting global per-agent quota B)."""
+        created_nodes: list[MCTSNodeCheckpoint] = []
+        with bind_session_id(self.session_id):
+            async with self._lock:
+                try:
+                    self.mcts.ensure_root(self.problem, self._blackboard_dict())
+                    for _ in range(count):
+                        node = await self._execute_single_mcts_rollout()
+                        if node is None:
+                            break
+                        created_nodes.append(node)
+                finally:
+                    await self._flush_persistence()
+        return created_nodes
+
+    def _checkpoint_fallback_template(
+        self, node: MCTSNodeCheckpoint | None, default_title: str
+    ) -> dict[str, Any]:
+        return checkpoint_fallback_template(self, node, default_title)
+
+    async def _run_automated_mcts_search_batch(self) -> None:
+        await run_automated_mcts_search_batch(self)
+
+    async def _execute_single_mcts_rollout(self) -> MCTSNodeCheckpoint | None:
+        return await execute_single_mcts_rollout(self)
+
+    async def fork_from_checkpoint(
+        self,
+        parent_node_id: str,
+        branch_directive: str = "",
+        author_id: str | None = None,
+    ) -> MCTSNodeCheckpoint:
+        """Manually fork a new derivation branch from any persisted checkpoint (sharing quota B)."""
+        return await fork_from_checkpoint(
+            self, parent_node_id, branch_directive=branch_directive, author_id=author_id
+        )
+
+    async def _run_phase1_grounding_and_brainstorm(self) -> None:
+        await run_phase1_grounding_and_brainstorm(self)
+
+    async def _run_phase2_formalize_and_verify(self) -> None:
+        await run_phase2_formalize_and_verify(self)
+
+    def _plan_debate_pairs(
+        self, round_number: int
+    ) -> list[tuple[str, Proposal, dict[str, Any]]]:
+        return plan_debate_pairs(self, round_number)
+
+    async def _run_phase3_adversarial_debate(self) -> None:
+        await run_phase3_adversarial_debate(self)
+
+    async def _run_phase4_referee_gate_and_vote(self) -> None:
+        await run_phase4_referee_gate_and_vote(self)
+
+    def _should_continue_to_next_generation(self) -> bool:
+        if self.converged or self.generation >= self.max_generations:
+            return False
+        theorist_id = self.role_agent("formal_theorist")
+        if theorist_id is None:
+            return False
+        needed_agents = {
+            aid
+            for aid in (theorist_id, self.role_agent("scholar"), self.role_agent("referee"))
+            if aid is not None
+        }
+        return all(self.budget.remaining(aid) >= 3 for aid in needed_agents)
+
+    async def _run_next_generation_evolution(self) -> None:
+        await run_next_generation_evolution(self)
+
+    def _build_custom_ste100_fallback(
+        self, winner: Proposal, final_verif: VerificationArtifact
+    ) -> str:
+        return build_custom_ste100_fallback(self, winner, final_verif)
+
+    def _build_custom_paper_fallback(
+        self, winner: Proposal, final_verif: VerificationArtifact
+    ) -> str:
+        return build_custom_paper_fallback(self, winner, final_verif)
+
+    async def _run_phase5_synthesize_and_publish(self) -> None:
+        await run_phase5_synthesize_and_publish(self)
+
+    # -------------------------------------------------------------------------
+    # Helpers & Persistence Hooks
+    # -------------------------------------------------------------------------
+
+    def _build_proposal_from_data(
+        self,
+        *,
+        proposal_id: str,
+        author_id: str,
+        author_name: str,
+        is_scholar: bool,
+        data: dict[str, Any],
+        tpl: dict[str, Any],
+    ) -> Proposal:
+        fields = coerce_payload(data, ProposalPayload, tpl, context=f"proposal:{proposal_id}")
+        steps = [
+            DerivationStep(
+                step_number=int(s.get("step_number", idx + 1)),
+                statement=str(s.get("statement", "")),
+                latex=str(s.get("latex", "")),
+            )
+            for idx, s in enumerate(coerce_steps(data.get("steps"), tpl["steps"]))
+        ]
+        return Proposal(
+            proposal_id=proposal_id,
+            title=fields["title"],
+            author_id=author_id,
+            author_name=author_name,
+            is_wildcard_scholar=is_scholar,
+            generation=self.generation,
+            physical_regime=fields["physical_regime"],
+            assumptions=fields["assumptions"],
+            core_ansatz_latex=fields["core_ansatz_latex"],
+            steps=steps,
+            limiting_cases=fields["limiting_cases"],
+            falsifiable_prediction=fields["falsifiable_prediction"],
+            verification=VerificationArtifact(
+                code=fields["sympy_code"],
+                cadabra_code=fields.get("cadabra_code", ""),
+                lean4_code=fields.get("lean4_code", ""),
+            ),
+        )
+
+    def _select_winner(self) -> Proposal:
+        """Pick the proposal to publish: declared winner if valid, else best valid, else fallback."""
+        if not self.proposals:
+            raise RuntimeError("Cannot publish a report: the session produced no proposals.")
+
+        def valid(p: Proposal) -> bool:
+            return not p.pruned and p.verification.status != "FAILED"
+
+        declared = next(
+            (p for p in self.proposals if p.proposal_id == self.winning_proposal_id), None
+        )
+        if declared is not None and valid(declared):
+            return declared
+        pool = [p for p in self.proposals if valid(p)] or self.proposals
+        return max(pool, key=lambda p: (p.average_score, p.generation))
+
+    def _default_rubric_scores(self, prop: Proposal) -> dict[str, Any]:
+        if prop.verification.status == "FAILED":
+            return {
+                "target_proposal_id": prop.proposal_id,
+                "mathematical_consistency": 3.0,
+                "limiting_case_recovery": 3.5,
+                "empirical_compatibility": 5.0,
+                "falsifiability": 5.5,
+                "rationale": "Fails automated multi-prover verification check.",
+            }
+        if prop.verification.status == "UNAVAILABLE":
+            return {
+                "target_proposal_id": prop.proposal_id,
+                "mathematical_consistency": 6.0,
+                "limiting_case_recovery": 6.0,
+                "empirical_compatibility": 6.0,
+                "falsifiability": 6.0,
+                "rationale": "Verification sandbox unavailable; evaluation based on analytical structure.",
+            }
+        if prop.generation >= 2 or prop.proposal_id.startswith(("P-MCTS-", "P-FORK-")):
+            return {
+                "target_proposal_id": prop.proposal_id,
+                "mathematical_consistency": 9.6,
+                "limiting_case_recovery": 9.5,
+                "empirical_compatibility": 9.3,
+                "falsifiability": 9.2,
+                "rationale": "Unified synthesis passes SymPy, Cadabra2, and Lean 4 proofs.",
+            }
+        if prop.proposal_id == "P1":
+            return {
+                "target_proposal_id": prop.proposal_id,
+                "mathematical_consistency": 9.2,
+                "limiting_case_recovery": 9.0,
+                "empirical_compatibility": 8.7,
+                "falsifiability": 8.8,
+                "rationale": "Exact symmetries and limits verified; needs scale-dependent crossover R.",
+            }
+        if prop.is_wildcard_scholar:
+            return {
+                "target_proposal_id": prop.proposal_id,
+                "mathematical_consistency": 9.0,
+                "limiting_case_recovery": 8.7,
+                "empirical_compatibility": 8.6,
+                "falsifiability": 8.9,
+                "rationale": "Strong cross-disciplinary wildcard verified across provers.",
+            }
+        return {
+            "target_proposal_id": prop.proposal_id,
+            "mathematical_consistency": 8.3,
+            "limiting_case_recovery": 8.2,
+            "empirical_compatibility": 8.1,
+            "falsifiability": 8.4,
+            "rationale": "Verified after PhD Scholar rescue patch in Compute Lab.",
+        }
+
+    @staticmethod
+    def _clamp_score(val: Any) -> float:
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            num = 7.5
+        return round(min(10.0, max(1.0, num)), 2)
+
+    async def _run_verification(
+        self,
+        sympy_code: str,
+        cadabra_code: str = "",
+        lean4_code: str = "",
+        timeout_seconds: float = 5.0,
+        repair_attempts: int = 0,
+        patched_by: str | None = None,
+    ) -> VerificationArtifact:
+        """Dispatch multi-prover verification through semaphore, preserving test monkeypatching."""
+        import backend.orchestrator as orch_pkg
+
+        artifact = await run_verification_suite_async(
+            sympy_code,
+            cadabra_code,
+            lean4_code,
+            timeout_seconds,
+            repair_attempts,
+            patched_by,
+            runner=orch_pkg.run_verification_suite,
+        )
+        if artifact.status == "UNAVAILABLE":
+            self._consecutive_sandbox_unavailable_count += 1
+            threshold = int(os.environ.get("VPI_SANDBOX_BREAKER_THRESHOLD", "3"))
+            if self._consecutive_sandbox_unavailable_count >= threshold:
+                self._emit(
+                    "verification_unavailable",
+                    {"reason": "Circuit breaker tripped after sustained sandbox outages."},
+                )
+                raise SandboxUnavailableError(
+                    f"Verification sandbox unavailable ({self._consecutive_sandbox_unavailable_count} consecutive outages)."
+                )
+        else:
+            self._consecutive_sandbox_unavailable_count = 0
+        return artifact
+
+    def _build_session_row(self) -> Row:
+        redacted_cfg = {
+            "default_llm": self.llm_config.redacted_summary(),
+            "agent_overrides": {
+                aid: cfg.redacted_summary()
+                for aid, cfg in self.llm.agent_configs.items()
+            },
+            "max_repair_retries": self.max_repair_retries,
+            "max_usd_budget": self.budget.max_usd_budget,
+            "requires_client_api_key": self._requires_client_api_key,
+        }
+        runtime_state = {
+            "converged": self.converged,
+            "mcts_rollouts_completed": self.mcts_rollouts_completed,
+            "active_node_id": self.active_node_id,
+            "directives": self.directives,
+            "papers": [p.model_dump() for p in self.papers],
+            "proposals": [p.model_dump() for p in self.proposals],
+            "critiques": [c.model_dump() for c in self.critiques],
+            "audit_flags": self.audit_flags,
+            "votes": [v.model_dump() for v in self.votes],
+            "winning_proposal_id": self.winning_proposal_id,
+            "failure_reason": self.failure_reason,
+            "backpropagated_proposals": sorted(self._backpropagated_proposals),
+            "agents": [a.model_dump() for a in self.agents.values()],
+            "report": self.report.model_dump() if self.report else None,
+        }
+        return PersistenceStore.session_row(
+            session_id=self.session_id,
+            problem=self.problem,
+            scenario_key=self.scenario_key,
+            phase=self.phase.value,
+            generation=self.generation,
+            max_generations=self.max_generations,
+            budget_per_agent=self.budget.max_calls_per_agent,
+            search_mode=self.search_mode,
+            mcts_rollouts=self.mcts_rollouts,
+            exploration_c=self.exploration_c,
+            decorrelation_preset=self.decorrelation_preset,
+            redacted_config=redacted_cfg,
+            runtime_state=runtime_state,
+            created_at=self._created_at,
+            owner_id=self.owner_id,
+            project_id=self.project_id,
+        )
+
+    def missing_live_credentials(self) -> list[str]:
+        """Return missing server-side provider API key env vars needed to resume live agents."""
+        env_map = {
+            "gemini": "GEMINI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+        }
+        missing: set[str] = set()
+        for cfg in self.llm.agent_configs.values():
+            env_var = env_map.get(cfg.provider)
+            if env_var and not cfg.api_key and not (
+                os.environ.get(env_var) and server_key_allowed_for(cfg.base_url)
+            ):
+                missing.add(env_var)
+        return sorted(missing)
+
+    def _take_persistence_batch(self) -> tuple[Row, list[Row], list[Row], list[Row]]:
+        """Snapshot pending DB rows and current session row in memory (safe on event-loop thread)."""
+        session_row = self._build_session_row()
+        event_rows = self._pending_event_rows
+        self._pending_event_rows = []
+        ledger_rows = self._pending_ledger_rows
+        self._pending_ledger_rows = []
+        node_rows = self._pending_node_rows + [
+            PersistenceStore.node_row(node) for node in self.mcts.drain_dirty()
+        ]
+        self._pending_node_rows = []
+        return session_row, event_rows, ledger_rows, node_rows
+
+    def _requeue_persistence_batch(
+        self,
+        event_rows: list[Row],
+        ledger_rows: list[Row],
+        node_rows: list[Row],
+    ) -> None:
+        if event_rows:
+            self._pending_event_rows = event_rows + self._pending_event_rows
+        if ledger_rows:
+            self._pending_ledger_rows = ledger_rows + self._pending_ledger_rows
+        if node_rows:
+            self._pending_node_rows = node_rows + self._pending_node_rows
+
+    def _flush_persistence_sync(self) -> None:
+        if self.store is None or self._suppress_persistence:
+            return
+        session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
+        try:
+            self.store.write_rows(
+                session_row=session_row,
+                event_rows=event_rows,
+                ledger_rows=ledger_rows,
+                node_rows=node_rows,
+            )
+        except Exception:
+            self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
+            raise
+
+    async def _flush_persistence(self) -> None:
+        if self.store is None or self._suppress_persistence:
+            return
+        async with self._persist_lock:
+            if self.store is None or self._suppress_persistence:
+                return
+            session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
+            try:
+                await asyncio.to_thread(
+                    self.store.write_rows,
+                    session_row=session_row,
+                    event_rows=event_rows,
+                    ledger_rows=ledger_rows,
+                    node_rows=node_rows,
+                )
+            except Exception:
+                self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
+                raise
+
+    def _on_llm_fallback(self, info: dict[str, Any]) -> None:
+        """A live LLM call failed and canned data was used: make the degradation visible."""
+        agent = self.agents.get(info["agent_id"])
+        self._emit(
+            "llm_fallback",
+            {**info, "agent_name": agent.profile.name if agent else info["agent_id"]},
+        )
+
+    def _on_budget_usage_updated(self, record: BudgetRecord) -> None:
+        """Persist measured token/USD usage onto the matching budget ledger entry."""
+        if self.store is None or self._suppress_persistence:
+            return
+        ledger = self.budget.ledger
+        ledger_seq = None
+        for idx in range(len(ledger) - 1, -1, -1):
+            cur = ledger[idx]
+            if cur.agent_id == record.agent_id and cur.call_number == record.call_number:
+                ledger_seq = idx + 1
+                break
+        if ledger_seq is None:
+            return
+        new_row = PersistenceStore.ledger_row(self.session_id, ledger_seq, record)
+        for i, existing in enumerate(self._pending_ledger_rows):
+            if existing[0] == self.session_id and existing[1] == ledger_seq:
+                self._pending_ledger_rows[i] = new_row
+                return
+        self._pending_ledger_rows.append(new_row)
+
+    def _on_budget_consumed(self, record: BudgetRecord) -> None:
+        agent = self.agents[record.agent_id]
+        agent.calls_used = record.call_number
+        if self.store is not None and not self._suppress_persistence:
+            self._pending_ledger_rows.append(
+                PersistenceStore.ledger_row(self.session_id, len(self.budget.ledger), record)
+            )
+        self._emit(
+            "budget_updated",
+            {
+                "agent_id": record.agent_id,
+                "agent_name": agent.profile.name,
+                "calls_used": record.call_number,
+                "max_calls": record.max_calls,
+                "remaining_calls": record.remaining_calls,
+                "purpose": record.purpose,
+                "provider": record.provider,
+                "model": record.model,
+                "total_calls_used": self.budget.total_calls_used,
+                "total_session_capacity": self.budget.total_session_capacity,
+            },
+        )
+
+    def _set_phase(self, new_phase: PhaseId) -> None:
+        self.phase = new_phase
+        self._emit(
+            "phase_changed",
+            {"phase": new_phase.value, "generation": self.generation},
+        )
+
+    def _move_agent(
+        self,
+        agent_id: str,
+        zone: ZoneId,
+        status_text: str,
+        speech: str = "",
+    ) -> None:
+        agent = self.agents[agent_id]
+        agent.current_zone = zone
+        agent.status_text = status_text
+        if speech:
+            agent.last_speech = speech
+        self._emit(
+            "agent_moved",
+            {
+                "agent_id": agent_id,
+                "agent_name": agent.profile.name,
+                "is_scholar": agent.profile.is_scholar,
+                "zone": zone.value,
+                "status_text": status_text,
+                "speech": speech,
+            },
+        )
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        ev = WorldEvent(
+            seq=len(self.events) + 1,
+            event_type=event_type,
+            phase=self.phase,
+            generation=self.generation,
+            payload=payload,
+        )
+        self.events.append(ev)
+        if self.store is not None and not self._suppress_persistence:
+            self._pending_event_rows.append(PersistenceStore.event_row(self.session_id, ev))
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(ev)
+            except asyncio.QueueFull:
+                self.unsubscribe(q)
+                logger.warning(
+                    "Dropped slow SSE subscriber after queue overflow",
+                    extra={"session_id": self.session_id, "event_seq": ev.seq},
+                )
+        if self._event_publisher is not None:
+            try:
+                self._event_publisher(self.session_id, ev)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "External event publisher failed",
+                    extra={"session_id": self.session_id, "event_seq": ev.seq},
+                    exc_info=True,
+                )
+
+    async def _pause(self) -> None:
+        if self.pace_seconds > 0:
+            await asyncio.sleep(self.pace_seconds)
