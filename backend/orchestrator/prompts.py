@@ -142,3 +142,53 @@ def build_mcts_fork_prompt(
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}"
     )
+
+
+def build_beam_expansion_prompt(
+    parent_proposal_id: str,
+    parent_title: str,
+    depth: int,
+    beam_width: int,
+    checkpoint_bb_json: str,
+    sibling_summaries: list[str],
+) -> str:
+    """Build user prompt for expanding a surviving branch in verifier-guided Beam Search."""
+    siblings_note = (
+        f"Competing Beam Branches (differentiate your refinement from these): {sibling_summaries}\n"
+        if sibling_summaries
+        else ""
+    )
+    return (
+        f"Checkpointed Blackboard: {checkpoint_bb_json}\n"
+        f"Beam Depth {depth} (width={beam_width}) — Expanding {parent_proposal_id}: {parent_title}\n"
+        f"{siblings_note}"
+        "Refine this derivation, resolve open critiques, and strengthen its symbolic/formal proof. "
+        "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
+        "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
+        f"{NO_FORMAT_INSTRUCTION}"
+    )
+
+
+def build_halving_refinement_prompt(
+    proposal_id: str,
+    title: str,
+    round_number: int,
+    survivors_target: int,
+    checkpoint_bb_json: str,
+) -> str:
+    """Build user prompt for an escalating-fidelity Sequential Halving refinement round."""
+    fidelity = (
+        "SymPy dimensional & asymptotic stress-test"
+        if round_number == 1
+        else "deep multi-prover (SymPy + Cadabra2 + Lean 4) formalization & critique resolution"
+    )
+    return (
+        f"Checkpointed Blackboard: {checkpoint_bb_json}\n"
+        f"Sequential Halving Round {round_number} (advancing top {survivors_target}) — "
+        f"Target {proposal_id}: {title}\n"
+        f"Focus ({fidelity}): tighten derivations, address open objections, and eliminate any "
+        "sign, dimensional, or limiting-case flaws so this branch survives elimination. "
+        "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
+        "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
+        f"{NO_FORMAT_INSTRUCTION}"
+    )

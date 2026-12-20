@@ -51,6 +51,7 @@ from .orchestrator import (
     TooManySubscribersError,
 )
 from .orchestrator.roles import missing_required_roles
+from .paper_resolver import PaperResolutionError, resolve_paper_from_url
 from .persistence import PersistenceStore
 from .pubsub import EventPubSub, build_pubsub_from_env, get_redis_url
 from .run_limits import (
@@ -62,6 +63,7 @@ from .scenarios import PRESET_SCENARIOS
 from .schemas import (
     DEFAULT_ROSTER,
     PROJECT_ID_PATTERN,
+    AddReferenceRequest,
     AgentProfile,
     ChairDirectiveRequest,
     CreateProjectRequest,
@@ -70,6 +72,7 @@ from .schemas import (
     ForkBranchRequest,
     MCTSRolloutRequest,
     PhaseId,
+    UpdateProjectRequest,
 )
 from .security import (
     SESSION_COOKIE_NAME,
@@ -710,8 +713,131 @@ async def create_project(
         boundary_conditions=req.boundary_conditions,
         symmetries=req.symmetries,
         known_constraints=req.known_constraints,
+        search_mode=req.search_mode,
     )
     return {"ok": True, "project": created.model_dump()}
+
+
+@api.patch("/api/projects/{project_id}")
+async def update_project(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    req: UpdateProjectRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    updated = await asyncio.to_thread(
+        STORE.update_project_search_mode,
+        project_id,
+        req.search_mode,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"ok": True, "project": updated.model_dump()}
+
+
+@api.get("/api/projects/{project_id}/references")
+async def list_project_references(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    project = await asyncio.to_thread(STORE.get_project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
+    return {"references": [p.model_dump() for p in refs]}
+
+
+@api.post("/api/projects/{project_id}/references")
+async def add_project_reference(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    req: AddReferenceRequest,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    project = await asyncio.to_thread(STORE.get_project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        paper = await resolve_paper_from_url(req.url)
+    except PaperResolutionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if req.key_constraint:
+        paper = paper.model_copy(update={"key_constraint": req.key_constraint})
+    saved = await asyncio.to_thread(STORE.upsert_project_reference, project_id, paper)
+    if req.session_id:
+        try:
+            session = await _get_or_restore_session_async(req.session_id, principal=principal)
+            if not session.project_id or session.project_id == project_id:
+                await asyncio.to_thread(session.add_reference_paper, saved)
+        except HTTPException:
+            pass
+    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
+    return {"ok": True, "paper": saved.model_dump(), "references": [p.model_dump() for p in refs]}
+
+
+@api.delete("/api/projects/{project_id}/references/{reference_id}")
+async def delete_project_reference(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    reference_id: Annotated[str, FastAPIPath(pattern=r"^[a-f0-9]{10,32}$")],
+    principal: CurrentPrincipal,
+    session_id: Annotated[str | None, Query(pattern=_SESSION_ID_RE)] = None,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    existing_refs = await asyncio.to_thread(STORE.list_project_references, project_id)
+    target = next((r for r in existing_refs if r.reference_id == reference_id), None)
+    deleted = await asyncio.to_thread(STORE.delete_project_reference, project_id, reference_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Reference not found")
+    if session_id:
+        try:
+            session = await _get_or_restore_session_async(session_id, principal=principal)
+            await asyncio.to_thread(
+                session.remove_paper,
+                reference_id=reference_id,
+                arxiv_id=target.arxiv_id if target else "",
+                url=target.url if target else "",
+            )
+        except HTTPException:
+            pass
+    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
+    return {
+        "ok": True,
+        "reference_id": reference_id,
+        "deleted": True,
+        "references": [p.model_dump() for p in refs],
+    }
+
+
+@api.delete("/api/sessions/{session_id}/papers")
+async def delete_session_paper(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+    arxiv_id: Annotated[str, Query(max_length=128)] = "",
+    url: Annotated[str, Query(max_length=2048)] = "",
+) -> dict[str, Any]:
+    if not arxiv_id.strip() and not url.strip():
+        raise HTTPException(status_code=422, detail="Provide arxiv_id or url to remove a paper")
+    session = await _get_or_restore_session_async(session_id, principal=principal)
+    removed = await asyncio.to_thread(
+        session.remove_paper,
+        arxiv_id=arxiv_id.strip(),
+        url=url.strip(),
+    )
+    if not removed:
+        raise HTTPException(status_code=404, detail="Paper not found in session")
+    return {
+        "ok": True,
+        "deleted": True,
+        "papers": [p.model_dump() for p in session.papers],
+    }
 
 
 @api.get("/api/presets")
@@ -751,6 +877,7 @@ async def get_presets() -> dict[str, Any]:
             "anthropic_env_set": bool(os.environ.get("ANTHROPIC_API_KEY")),
             "openai_env_set": bool(os.environ.get("OPENAI_API_KEY")),
             "deepseek_env_set": bool(os.environ.get("DEEPSEEK_API_KEY")),
+            "openai_compatible_env_set": bool(os.environ.get("OPENAI_COMPATIBLE_BASE_URL")),
         },
         "decorrelation_presets": {
             key: {
@@ -825,6 +952,7 @@ async def create_session(
         max_generations=req.max_generations,
         search_mode=req.search_mode,
         mcts_rollouts=req.mcts_rollouts,
+        beam_width=req.beam_width,
         exploration_c=req.exploration_c,
         llm_config=req.llm_config,
         decorrelation_preset=req.decorrelation_preset,
@@ -847,6 +975,7 @@ async def create_session(
                         "anthropic": "ANTHROPIC_API_KEY",
                         "openai": "OPENAI_API_KEY",
                         "deepseek": "DEEPSEEK_API_KEY",
+                        "openai_compatible": "OPENAI_COMPATIBLE_API_KEY",
                     }
                     missing = sorted(
                         {

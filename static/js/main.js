@@ -251,21 +251,31 @@ function bindControls() {
   const budgetInput = document.getElementById("budget-input");
   const searchModeSelect = document.getElementById("search-mode-select");
   const mctsRolloutsInput = document.getElementById("mcts-rollouts-input");
+  const beamWidthInput = document.getElementById("beam-width-input");
 
   if (problemInput) {
     problemInput.addEventListener("input", renderLaunchPreview);
   }
 
   if (providerSelect) {
-    providerSelect.addEventListener("change", () => {
+    const syncProviderFields = () => {
+      const val = providerSelect.value;
       if (providerExtra) {
-        providerExtra.classList.toggle("hidden", providerSelect.value === "benchmark");
+        providerExtra.classList.toggle("hidden", val === "benchmark");
       }
+      const baseWrap = document.getElementById("baseurl-wrap");
+      if (baseWrap) {
+        baseWrap.classList.toggle("hidden", val !== "openai_compatible" && val !== "ollama");
+      }
+    };
+    providerSelect.addEventListener("change", () => {
+      syncProviderFields();
       if (decorrSelect && decorrSelect.value === "uniform") {
         applyDecorrelationPresetToMatrix("uniform");
       }
       renderLaunchPreview();
     });
+    syncProviderFields();
   }
 
   if (decorrSelect) {
@@ -291,8 +301,59 @@ function bindControls() {
     });
   }
 
-  if (searchModeSelect) searchModeSelect.addEventListener("change", renderLaunchPreview);
+  if (searchModeSelect) {
+    searchModeSelect.addEventListener("change", () => {
+      syncSearchModeParamControls();
+      renderLaunchPreview();
+    });
+  }
   if (mctsRolloutsInput) mctsRolloutsInput.addEventListener("input", renderLaunchPreview);
+  if (beamWidthInput) beamWidthInput.addEventListener("input", renderLaunchPreview);
+  syncSearchModeParamControls();
+
+  const projectsListEl = document.getElementById("projects-list");
+  if (projectsListEl) {
+    projectsListEl.addEventListener("change", async (e) => {
+      const sel = e.target.closest("[data-project-search-mode]");
+      if (!sel) return;
+      const pid = sel.dataset.projectSearchMode;
+      const nextMode = sel.value;
+      const prevProj = state.projects.find((p) => p.project_id === pid);
+      const prevMode = (prevProj && prevProj.search_mode) || "mcts";
+      try {
+        const resp = await fetch(`/api/projects/${encodeURIComponent(pid)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ search_mode: nextMode }),
+        });
+        if (!resp.ok) {
+          sel.value = prevMode;
+          let detail = `HTTP ${resp.status}`;
+          try {
+            const err = await resp.json();
+            if (typeof err.detail === "string") detail = err.detail;
+          } catch (_) {}
+          appendFeedItem("Failed to update project search strategy", detail, false);
+          return;
+        }
+        const data = await resp.json();
+        if (data.project) {
+          state.projects = state.projects.map((p) => (p.project_id === pid ? data.project : p));
+          if (pid === state.activeProjectId) {
+            const launchMode = document.getElementById("search-mode-select");
+            if (launchMode) {
+              launchMode.value = data.project.search_mode || "mcts";
+              syncSearchModeParamControls();
+              renderLaunchPreview();
+            }
+          }
+        }
+      } catch (_) {
+        sel.value = prevMode;
+        appendFeedItem("Failed to update project search strategy", "Network error", false);
+      }
+    });
+  }
 
   const bindClick = (id, fn) => {
     const el = document.getElementById(id);
@@ -310,6 +371,25 @@ function bindControls() {
   });
   bindClick("btn-cancel-new-project", closeNewProjectForm);
   bindClick("btn-save-project", createProject);
+  bindClick("btn-add-paper-url", addReferencePaperByUrl);
+
+  const addPaperInput = document.getElementById("add-paper-url-input");
+  if (addPaperInput) {
+    addPaperInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addReferencePaperByUrl();
+      }
+    });
+  }
+
+  const arxivListEl = document.getElementById("arxiv-list");
+  if (arxivListEl) {
+    arxivListEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-paper]");
+      if (btn) removeLibraryPaper(btn.dataset);
+    });
+  }
 
   const addDrawer = document.getElementById("add-researcher-drawer");
   const toggleAddBtn = document.getElementById("btn-toggle-add-researcher");
@@ -484,9 +564,11 @@ async function startNewSession() {
   const maxGenerations = parseInt(document.getElementById("max-gen-input").value || "2", 10);
   const searchMode = document.getElementById("search-mode-select").value || "mcts";
   const mctsRollouts = Math.max(1, Math.min(30, parseInt(document.getElementById("mcts-rollouts-input").value || "3", 10)));
+  const beamWidth = Math.max(1, Math.min(6, parseInt(document.getElementById("beam-width-input")?.value || "2", 10)));
   const autoRun = document.getElementById("autorun-toggle").checked;
   const provider = document.getElementById("provider-select").value;
   const model = document.getElementById("model-input").value.trim();
+  const baseUrl = document.getElementById("baseurl-input")?.value.trim() || "";
   const apiKey = document.getElementById("apikey-input").value.trim();
   const decorrelationPreset = document.getElementById("decorrelation-select").value;
   const agentOverrides = collectAgentOverridesFromMatrix(decorrelationPreset);
@@ -504,8 +586,9 @@ async function startNewSession() {
       max_generations: maxGenerations,
       search_mode: searchMode,
       mcts_rollouts: mctsRollouts,
+      beam_width: beamWidth,
       auto_run: autoRun,
-      llm_config: { provider, model, api_key: apiKey },
+      llm_config: { provider, model, base_url: baseUrl, api_key: apiKey },
       decorrelation_preset: decorrelationPreset,
       agent_llm_overrides: agentOverrides,
     }),
@@ -546,6 +629,7 @@ function resetSessionUI(budgetPerAgent) {
   state.report = null;
   state.totalCallsUsed = 0;
   state.totalCapacity = budgetPerAgent * agentCount;
+  updatePhaseStepper("idle", { running: false, failedPhase: null });
 
   document.getElementById("event-feed").innerHTML = "";
   document.getElementById("event-counter").textContent = "0 events";
@@ -575,6 +659,7 @@ async function cancelActiveSession() {
   }
   const data = await resp.json();
   setCancelButtonState(false);
+  updatePhaseStepper(data.session ? data.session.phase : state.phase, { running: false });
   const stepBtn = document.getElementById("step-btn");
   if (stepBtn && data.session && data.session.phase !== "completed") {
     stepBtn.disabled = false;
@@ -587,6 +672,9 @@ async function stepNextPhase() {
   const btn = document.getElementById("step-btn");
   btn.disabled = true;
   setLaunchError(null);
+  if (state.phase !== "idle") {
+    updatePhaseStepper(state.phase, { running: true, failedPhase: null });
+  }
   const resp = await fetch(`/api/sessions/${state.sessionId}/advance`, { method: "POST" });
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
@@ -597,11 +685,13 @@ async function stepNextPhase() {
     appendFeedItem("Cannot advance phase manually", detail, false);
     setLaunchError(`Phase advance failed: ${detail}`);
     updateLiveTicker(`Phase advance failed: ${detail}`);
+    updatePhaseStepper(state.phase, { running: false });
     markTileUnread("seminar");
     if (resp.status !== 409) btn.disabled = false;
     return;
   }
   const snap = await resp.json();
+  updatePhaseStepper(snap.phase, { running: false, failedPhase: null });
   if (snap.phase !== "completed") {
     btn.disabled = false;
   }
@@ -640,7 +730,15 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   document.getElementById("metric-gen").textContent = `Gen ${snap.generation}`;
   document.getElementById("metric-quota").textContent = `${snap.budget_per_agent} / agent`;
   document.getElementById("metric-total-calls").textContent = `${snap.total_calls_used} / ${snap.total_session_capacity}`;
-  updatePhaseStepper(snap.phase);
+  const modeSel = document.getElementById("search-mode-select");
+  if (modeSel && snap.search_mode) modeSel.value = snap.search_mode;
+  const beamIn = document.getElementById("beam-width-input");
+  if (beamIn && snap.beam_width) beamIn.value = String(snap.beam_width);
+  syncSearchModeParamControls();
+  updatePhaseStepper(snap.phase, {
+    running: Boolean(autoRun && snap.phase !== "completed" && snap.phase !== "idle" && !snap.failure_reason),
+    failedPhase: snap.failure_reason ? snap.phase : null,
+  });
   updateDecorrelationMetricBadge(snap.decorrelation);
 
   state.agents = {};
@@ -771,11 +869,21 @@ async function loadProjects() {
 
   if (activeId) {
     selectProject(activeId);
+    await loadProjectReferences(activeId, switchSeq);
   } else {
     state.activeProjectId = null;
+    state.projectReferences = [];
     renderHeaderProject();
     renderProjectsList();
   }
+}
+
+function syncSearchModeParamControls() {
+  const mode = document.getElementById("search-mode-select")?.value || "mcts";
+  const mctsWrap = document.getElementById("mcts-rollouts-wrap");
+  const beamWrap = document.getElementById("beam-width-wrap");
+  if (mctsWrap) mctsWrap.classList.toggle("hidden", mode !== "mcts");
+  if (beamWrap) beamWrap.classList.toggle("hidden", mode !== "beam_search");
 }
 
 function selectProject(id) {
@@ -785,8 +893,14 @@ function selectProject(id) {
   } catch (_) {}
   renderHeaderProject();
   renderProjectsList();
+  const project = getActiveProject();
   const problemInput = document.getElementById("problem-input");
-  if (problemInput) problemInput.value = composeProblemStatement(getActiveProject());
+  if (problemInput) problemInput.value = composeProblemStatement(project);
+  const modeSelect = document.getElementById("search-mode-select");
+  if (modeSelect && project?.search_mode) {
+    modeSelect.value = project.search_mode;
+    syncSearchModeParamControls();
+  }
   renderLaunchPreview();
 }
 
@@ -800,7 +914,7 @@ async function switchProject(id) {
   selectProject(id);
   clearSessionContext();
   if (state.activeModal === "projects") closeModal();
-  await refreshSavedSessionsList();
+  await Promise.all([refreshSavedSessionsList(), loadProjectReferences(id, seq)]);
   if (seq !== switchSeq) return;
   await loadLatestSessionForActiveProject(seq);
 }
@@ -819,7 +933,7 @@ function clearSessionContext() {
 
   const genEl = document.getElementById("metric-gen");
   if (genEl) genEl.textContent = "—";
-  updatePhaseStepper("idle");
+  updatePhaseStepper("idle", { running: false, failedPhase: null });
   const stepBtn = document.getElementById("step-btn");
   if (stepBtn) stepBtn.disabled = true;
   ["directive-input", "fork-directive-input"].forEach((id) => {
@@ -866,12 +980,155 @@ function closeNewProjectForm() {
     const el = document.getElementById(`new-project-${suffix}`);
     if (el) el.value = "";
   });
+  const modeEl = document.getElementById("new-project-search-mode");
+  if (modeEl) modeEl.value = "mcts";
   const errEl = document.getElementById("new-project-error");
   if (errEl) {
     errEl.textContent = "";
     errEl.classList.add("hidden");
   }
   document.getElementById("new-project-drawer")?.classList.add("hidden");
+}
+
+async function loadProjectReferences(projectId, seq) {
+  if (!projectId) {
+    state.projectReferences = [];
+    renderArxivList();
+    renderLibraryPreview();
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/projects/${encodeURIComponent(projectId)}/references`);
+    if (!resp.ok || (seq !== undefined && seq !== switchSeq)) return;
+    const data = await resp.json();
+    if (seq !== undefined && seq !== switchSeq) return;
+    state.projectReferences = data.references || [];
+    renderArxivList();
+    renderLibraryPreview();
+  } catch (_) {}
+}
+
+function setAddPaperStatus(message, isError = false) {
+  const el = document.getElementById("add-paper-status");
+  if (!el) return;
+  if (!message) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.textContent = message;
+  el.style.color = isError ? "var(--failed)" : "var(--text-muted)";
+  el.classList.remove("hidden");
+}
+
+async function addReferencePaperByUrl() {
+  const projectId = state.activeProjectId;
+  const input = document.getElementById("add-paper-url-input");
+  const btn = document.getElementById("btn-add-paper-url");
+  const url = input ? input.value.trim() : "";
+  if (!projectId) {
+    setAddPaperStatus("Select or create a project first.", true);
+    return;
+  }
+  if (!url) {
+    setAddPaperStatus("Paste a paper URL (arXiv, DOI, or publisher page).", true);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  setAddPaperStatus("Resolving paper metadata from URL…", false);
+  try {
+    const resp = await fetch(`/api/projects/${encodeURIComponent(projectId)}/references`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, session_id: state.sessionId || null }),
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      setAddPaperStatus(`Could not add paper: ${detail}`, true);
+      return;
+    }
+    const data = await resp.json();
+    state.projectReferences = data.references || [];
+    if (input) input.value = "";
+    setAddPaperStatus(data.paper ? `Pinned: ${data.paper.title}` : "Paper pinned.", false);
+    renderArxivList();
+    renderLibraryPreview();
+  } catch (_) {
+    setAddPaperStatus("Could not add paper: network error.", true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function removeLibraryPaper({ referenceId, arxivId, paperUrl, paperTitle }) {
+  const label = paperTitle || arxivId || paperUrl || "this paper";
+  if (
+    !window.confirm(
+      `Remove "${label}" from the library? This will permanently remove the citation from the system.`
+    )
+  ) {
+    return;
+  }
+
+  const projectId = state.activeProjectId;
+  try {
+    if (referenceId && projectId) {
+      const qs = state.sessionId ? `?session_id=${encodeURIComponent(state.sessionId)}` : "";
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(referenceId)}${qs}`,
+        { method: "DELETE" }
+      );
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const err = await resp.json();
+          if (typeof err.detail === "string") detail = err.detail;
+        } catch (_) {}
+        setAddPaperStatus(`Could not remove paper: ${detail}`, true);
+        return;
+      }
+      const data = await resp.json();
+      state.projectReferences = data.references || [];
+      state.papers = (state.papers || []).filter(
+        (p) =>
+          p.reference_id !== referenceId &&
+          (!paperUrl || p.url !== paperUrl) &&
+          (!arxivId || p.arxiv_id !== arxivId)
+      );
+    } else if (state.sessionId) {
+      const params = new URLSearchParams();
+      if (arxivId) params.set("arxiv_id", arxivId);
+      if (paperUrl) params.set("url", paperUrl);
+      const resp = await fetch(
+        `/api/sessions/${encodeURIComponent(state.sessionId)}/papers?${params.toString()}`,
+        { method: "DELETE" }
+      );
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const err = await resp.json();
+          if (typeof err.detail === "string") detail = err.detail;
+        } catch (_) {}
+        setAddPaperStatus(`Could not remove paper: ${detail}`, true);
+        return;
+      }
+      const data = await resp.json();
+      state.papers = data.papers || [];
+    } else {
+      return;
+    }
+
+    renderArxivList();
+    renderLibraryPreview();
+    if (state.sessionId) refreshCompressedBlackboard();
+    setAddPaperStatus(`Removed: ${label}`, false);
+  } catch (_) {
+    setAddPaperStatus("Could not remove paper: network error.", true);
+  }
 }
 
 async function createProject() {
@@ -886,6 +1143,7 @@ async function createProject() {
 
   const title = val("title");
   const coreQuestion = val("question");
+  const searchMode = document.getElementById("new-project-search-mode")?.value || "mcts";
   if (!title || !coreQuestion) {
     showError("Title and core question are required.");
     return;
@@ -902,6 +1160,7 @@ async function createProject() {
         boundary_conditions: val("boundary"),
         symmetries: val("symmetries"),
         known_constraints: val("constraints"),
+        search_mode: searchMode,
       }),
     });
     if (!resp.ok) {

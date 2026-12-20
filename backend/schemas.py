@@ -31,14 +31,22 @@ class PhaseId(str, Enum):
 
 VerificationStatus = Literal["PENDING", "VERIFIED", "WARNING", "FAILED", "UNAVAILABLE"]
 ProverKind = Literal["sympy", "cadabra2", "lean4"]
-LLMProviderName = Literal["benchmark", "gemini", "anthropic", "openai", "deepseek", "ollama"]
+LLMProviderName = Literal[
+    "benchmark",
+    "gemini",
+    "anthropic",
+    "openai",
+    "deepseek",
+    "ollama",
+    "openai_compatible",
+]
 DecorrelationPresetName = Literal[
     "uniform",
     "frontier_decorrelated",
     "local_ollama_ensemble",
     "custom_per_agent",
 ]
-SearchMode = Literal["mcts", "standard"]
+SearchMode = Literal["mcts", "beam_search", "sequential_halving", "standard"]
 ResearcherRole = Literal[
     "proposer",
     "formal_theorist",
@@ -88,6 +96,7 @@ class Project(BaseModel):
     boundary_conditions: str = ""
     symmetries: str = ""
     known_constraints: str = ""
+    search_mode: SearchMode = "mcts"
     is_default: bool = False
     created_at: str = ""
     updated_at: str = ""
@@ -103,6 +112,13 @@ class CreateProjectRequest(BaseModel):
     boundary_conditions: str = Field(default="", max_length=750)
     symmetries: str = Field(default="", max_length=750)
     known_constraints: str = Field(default="", max_length=750)
+    search_mode: SearchMode = "mcts"
+
+
+class UpdateProjectRequest(BaseModel):
+    """Update mutable project configuration (currently default search strategy)."""
+
+    search_mode: SearchMode
 
 
 DEFAULT_ROSTER: list[AgentProfile] = [
@@ -209,11 +225,23 @@ class ArxivPaper(BaseModel):
     # Curated entries carry a hand-written constraint; live arXiv results leave this empty.
     key_constraint: str = ""
     url: str
+    reference_id: str = ""
+    user_added: bool = False
 
     @property
     def constraint_text(self) -> str:
         """Text to pin on the blackboard: the curated constraint, else a truncated abstract."""
         return self.key_constraint or self.summary[:180]
+
+
+class AddReferenceRequest(BaseModel):
+    """Pin a research paper to a project (and optionally an active session) by URL."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    url: str = Field(min_length=8, max_length=2048)
+    key_constraint: str = Field(default="", max_length=500)
+    session_id: str | None = Field(default=None, max_length=32)
 
 
 class DerivationStep(BaseModel):
@@ -312,6 +340,7 @@ DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "openai": "gpt-4o",
     "deepseek": "deepseek-reasoner",
     "ollama": "llama3.1",
+    "openai_compatible": "default",
 }
 
 
@@ -331,6 +360,12 @@ def infer_model_family(provider: str, model: str) -> str:
         return "openai-o-series"
     if "gpt" in m or p == "openai":
         return "openai-gpt"
+    if "grok" in m:
+        return "xai-grok"
+    if "command" in m:
+        return "cohere-command"
+    if "sonar" in m:
+        return "perplexity-sonar"
     if "qwen" in m or "qwq" in m:
         return "alibaba-qwen"
     if "mistral" in m or "mixtral" in m:
@@ -378,6 +413,7 @@ class LLMConfig(BaseModel):
             "model": self.effective_model(),
             "model_family": self.model_family(),
             "reasoning_effort": self.reasoning_effort,
+            "base_url": self.base_url,
         }
 
 
@@ -498,6 +534,7 @@ class CreateSessionRequest(BaseModel):
     max_generations: int = Field(default=3, ge=1, le=10)
     search_mode: SearchMode = "mcts"
     mcts_rollouts: int = Field(default=4, ge=1, le=30)
+    beam_width: int = Field(default=2, ge=1, le=6)
     exploration_c: float = Field(default=1.14, ge=0.1, le=5.0)
     auto_run: bool = True
     max_usd_budget: float | None = Field(default=None, gt=0.0, le=1000.0)
@@ -593,7 +630,7 @@ def compress_blackboard(
                 "title": _clip(p.title),
                 "constraint": _clip(p.constraint_text),
             }
-            for p in papers[:4]
+            for p in sorted(papers, key=lambda item: not item.user_added)[:6]
         ],
         "active_proposals": [
             {

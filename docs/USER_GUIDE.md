@@ -1,6 +1,6 @@
 # Virtual Physics Institute — End-User Guide & Research Playbook
 
-This guide explains how to use the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent research platform designed to investigate complex problems in theoretical, computational, and observational physics (such as Quantum Chromodynamics, General Relativity, Quantum Gravity, and Particle Phenomenology).
+This guide explains how to use the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent research platform designed to investigate complex problems in theoretical, computational, and observational physics (such as Quantum Chromodynamics, General Relativity, Quantum Gravity, Cosmology / QCD Vacuum Dark Energy, and Particle Phenomenology).
 
 ---
 
@@ -18,7 +18,7 @@ The Virtual Physics Institute solves these challenges by combining:
 * **A Tri-Prover Verification Suite (`SymPy` + `Cadabra2` + `Lean 4`):** Deterministically verifies equations in isolated sandboxes and triggers automated algebraic self-repair loops.
 * **Heterogeneous Model Decorrelation:** Eliminates shared pretraining blind spots by assigning independent model families across research roles and red-teaming referees.
 * **Deterministic Referee Gating & Rubric Scoring:** Prunes mathematically disproven theories before anti-self rubric scoring.
-* **UCT Monte Carlo Tree Search (MCTS) & Checkpoint Forking:** Enables systematic exploration of mathematical solution spaces and interactive branch branching.
+* **Pluggable Search Strategies (UCT MCTS, Verifier-Guided Beam Search, Sequential Halving, Linear Multi-Gen) & Checkpoint Forking:** Enables systematic exploration of mathematical solution spaces—whether via UCT tree rollouts, fixed-width beam refinement, escalating-fidelity successive elimination, or linear generation evolution—plus interactive branch forking.
 * **Dual-Format Final Publication:** Delivers an ASD-STE100 plain-English summary for broad dissemination alongside a rigorous LaTeX manuscript with executable verification scripts.
 
 ---
@@ -50,6 +50,8 @@ The institute is modeled around five specialized rooms and six canonical researc
 ```
 
 ### Specialist Profiles
+The six profiles provided out of the box are **default starter profiles**—they are not a fixed roster. You can add custom specialist profiles or remove (soft-deactivate) existing ones in **Research Team & Models** to tailor the institute to any domain or workflow (as long as at least 2 active researchers remain, including at least 1 non-referee author), and restore the starter team at any time with one click.
+
 1. **Dr. Emmy Noether (Formal Theorist)**
    - **Location:** Chalkboard Hall.
    - **Role:** Formal theorist. Builds rigorous mathematical frameworks, verifies continuous and discrete symmetries, enforces Noether currents, Ward identities, and asymptotic limits.
@@ -69,6 +71,18 @@ The institute is modeled around five specialized rooms and six canonical researc
    - **Location:** Scholars' Commons.
    - **Role:** Cross-stage repair scholar. Formulates effective toy models, authors symbolic repair patches for broken derivations, and bridges deadlocked debates.
 
+#### How a Profile Shapes Research Activity
+Every profile's metadata directly controls both **what the agent thinks about** and **which responsibilities it takes on** during deliberation:
+- **Role Title & Specialty Description:** The agent's `Role Title` and `Specialty` are injected into its role prompt (`You are <Name>, <Role Title>. <Specialty>`), steering the physical regime, mathematical formalism, and ansätze it proposes in Phase 1 as well as the perspective it brings to critiques, repairs, search expansions, rubric ballots, and synthesis.
+- **Team Role (`role`):** Determines phase-specific duties (with automatic role fallbacks if a specialist role is omitted):
+  - Non-referee roles (`formal_theorist`, `computational`, `phenomenologist`, `proposer`, `scholar`, `repair_scholar`) author independent Phase 1 proposals and expand search branches (UCT MCTS, Beam Search, Sequential Halving).
+  - `phenomenologist` leads Phase 1 `arXiv` literature grounding and drafts Part I (ASD-STE100 plain-English report) in Phase 5.
+  - `computational` and `repair_scholar` drive Phase 2 symbolic verification and inner self-repair patches.
+  - `referee` stays independent of proposal authorship—auditing prover logs in Phase 2, leading adversarial critiques in Phase 3, scoring search branches, and signing off in Phase 5.
+  - `formal_theorist` leads multi-generation synthesis and drafts Part II (the technical LaTeX paper) in Phase 5.
+- **PhD Roaming Scholar (`is_scholar`):** Flags an agent for cross-stage wildcard interjections—lateral ansätze, algebraic rescue patches, `SYNTHESIS_IDEA` debate interventions, and cross-derivation bridges.
+- **Equal Budget & Voting:** Every active profile—starter or custom—receives the exact same hard LLM call quota `B` and casts independent, non-self Phase 4 rubric ballots.
+
 ---
 
 ## 3. Team Management, Model Routing & Decorrelation
@@ -84,7 +98,7 @@ To enforce genuine adversarial rigor:
    - **Uniform Single-Backend:** All agents share one backend (standard baseline).
    - **Frontier Decorrelated:** Distributes Google Gemini, Anthropic Claude, OpenAI o-series, and DeepSeek across roles.
    - **Local Ollama Multi-Family:** Distributes Qwen, DeepSeek-R1, Llama, and Mistral locally without external API dependencies.
-   - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider, model name, and reasoning effort.
+   - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider (including `openai_compatible` for OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM proxies), base URL, model name, and reasoning effort. (For private/local proxy hosts, list the hostname in `VPI_ALLOWED_LLM_HOSTS`.)
 3. **Best Practice for Red-Teaming:** Ensure **Dr. Wolfgang Pauli** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `Referee: Decorrelated` when configured properly.
 
 ### Adding Custom Researchers
@@ -125,16 +139,20 @@ Vague natural-language queries produce vague responses. For deep theoretical phy
 3. **Desired Boundary Conditions:** State asymptotic domains, boundary behaviors (e.g., $R \to \infty$, $T \to 0$, $N_c \to \infty$), or horizon conditions.
 4. **Symmetries:** Enumerate exact and broken symmetries (e.g., $\mathrm{SU}(N_c)$ gauge invariance, $\mathbb{Z}_{N_c}$ center symmetry, charge conjugation $k \leftrightarrow N_c - k$, Lorentz invariance).
 5. **Known Constraints & No-Go Theorems:** Specify known limits, positive-energy theorems, unitarity bounds, or lattice/experimental data points that the derivation must reproduce.
+6. **Default Search Strategy:** Choose the default search mode for the project (`UCT MCTS Tree`, `Beam Search`, `Sequential Halving`, or `Linear Multi-Gen`).
 
 ### Switching and Creating Projects
-- **Switch Projects:** Click **📁 Projects** in the top navigation bar and click **Open →** on any project. The UI immediately loads the newest session of that project. The selection persists in `localStorage` across page reloads.
-- **Create a New Project:** Click **📁 Projects** $\to$ **➕ New Project**, fill in the required fields, and click **Create Project**. The new project becomes active automatically.
+- **Default Projects:** Three benchmark problems are seeded out of the box (`qcd_k_string`, `black_hole_page_curve`, and `qcd_vacuum_dark_energy`).
+- **Switch Projects:** Click **📁 Projects** in the top navigation bar and click **Open →** on any project. The UI immediately loads the newest session of that project and syncs the Launch Console's Search Mode to the project's default strategy (you can still override it per run). The selection persists in `localStorage` across page reloads.
+- **Create a New Project:** Click **📁 Projects** $\to$ **➕ New Project**, fill in the required fields, select a **Default Search Strategy**, and click **Create Project**. The new project becomes active automatically.
+- **Update a Project's Default Strategy:** Admins can change any existing project's default search strategy directly from its card dropdown in the **📁 Projects** modal (`PATCH /api/projects/{project_id}`).
+- **Pin Reference Papers by URL:** Open **📚 arXiv Library** and paste any arXiv, DOI, or publisher URL into the **Add Reference Paper by URL** bar. The server resolves the title, authors, date, and abstract automatically and pins the paper to the project (and active session) so Phase 1 grounding and the blackboard include it.
 
 ---
 
 ## 5. Deliberation Engine & The Five Phases
 
-Each session runs through five sequential phases governed by an evolutionary state machine:
+Each session runs through five sequential phases governed by an evolutionary state machine. The compact horizontal workflow stepper beneath the top bar tracks progress across all five phases (numbered pending nodes, an active/pulsing node while a phase is running, `✓` on completed steps, and `!` if a phase fails):
 
 ```
 [Phase 1: Isolated Brainstorm]
@@ -148,7 +166,7 @@ Each session runs through five sequential phases governed by an evolutionary sta
            v
 [Phase 4: Referee Gate & Rubric Vote]
            |
-           +---> [Generation g+1 Evolution / UCT Branching]
+           +---> [UCT MCTS / Beam Search / Sequential Halving / Gen g+1 Evolution]
            |
            v (On convergence or final generation)
 [Phase 5: Synthesis & Dual Publication]
@@ -171,11 +189,11 @@ Each session runs through five sequential phases governed by an evolutionary sta
 
 ### Phase 4: Referee Gate & Rubric Vote
 - **Referee Gate:** Automatically disqualifies or severely penalizes any proposal with `Verification: FAILED`. Mathematical errors cannot be overridden by popular vote.
-- **4-Axis Rubric:** Surviving proposals are scored across four criteria:
-  1. *Mathematical Correctness* (weight 0.35)
-  2. *Explanatory Depth & Generalizability* (weight 0.25)
-  3. *Observational & Experimental Testability* (weight 0.20)
-  4. *Methodological Rigor* (weight 0.20)
+- **4-Axis Rubric:** Surviving proposals are scored from `1` to `10` across four equal-weighted criteria (weight `0.25` each):
+  1. *Mathematical Consistency*
+  2. *Limiting Case Recovery*
+  3. *Empirical Compatibility*
+  4. *Falsifiability*
 - **Anti-Self Voting:** Researchers are strictly barred from voting for their own proposals.
 - **Multi-Generation Evolution:** If `Max Gens > 1`, surviving frameworks mutate and merge open critiques into Generation $g+1$.
 
@@ -217,17 +235,23 @@ Open the **Compute Lab** tile to inspect prover toolchain status, raw execution 
 
 ---
 
-## 7. Search Strategies: MCTS UCT vs. Linear Multi-Generation
+## 7. Search Strategies: UCT MCTS, Beam Search, Sequential Halving & Linear Multi-Generation
 
-The Launch Console provides two search architectures for exploring mathematical hypotheses:
+The Launch Console provides four search architectures for exploring mathematical hypotheses (defaulted from the active project's setting, or overridden per run). All four share `BudgetGuard` quotas, tri-prover verification, `MCTSDerivationTree` checkpoints, and crash/restart resumption:
 
 ### Search Modes
-* **UCT Monte Carlo Tree Search (Recommended for Hard Problems):**
+* **UCT Monte Carlo Tree Search (`mcts` — Default for Open-Ended Exploration):**
   - Maintains a persistent derivation tree where each node holds a complete blackboard checkpoint (`BlackboardSnapshot`).
   - Balances exploitation of high-scoring derivations with exploration of under-explored branches using the Upper Confidence Bound formula:
     $$\mathrm{UCT}(v) = Q(v) + c \cdot P(v) \sqrt{\frac{\ln(N_{\text{parent}} + 1)}{N_v + 1}}$$
-  - Automatically prunes branches that fail symbolic verification.
-* **Linear Multi-Generation:**
+  - Configurable **Rollouts** (`1..30`). Automatically prunes branches that fail symbolic verification.
+* **Beam Search (`beam_search` — Verifier-Guided Top-$k$ Refinement):**
+  - Keeps only the top-$k$ verified contenders (configured via **Beam Width** `1..6`, default `2`) at each depth, expands sibling refinements in parallel across depths, runs full tri-prover verification + referee scoring, and prunes lower-ranked branches (`beam_search_step`, `beam_pruned`).
+  - Ideal for tight-to-medium budgets (`B = 5–50`) where deterministic refinement of the strongest verified derivations beats sparse UCT sampling.
+* **Sequential Halving (`sequential_halving` — Escalating-Fidelity Elimination):**
+  - Treats initial Phase 1–4 survivors as a tournament bracket and runs escalating-fidelity refinement rounds (starting with SymPy dimensional & asymptotic stress-testing, then deep multi-prover formalization), halving the surviving pool (`len(slots) // 2`) each round until one finalist remains (`halving_round_completed`).
+  - Ideal when you want broad initial hypothesis diversity while concentrating verification and debate budget on surviving contenders.
+* **Linear Multi-Generation (`standard`):**
   - Progresses sequentially through generations ($g = 1 \dots G$).
   - Generation $g+1$ refines and mutates the highest-scoring proposals from Generation $g$.
 
@@ -319,12 +343,13 @@ Follow this step-by-step checklist when running a complex physics investigation:
        - State target observables and dimensionless parameters in the Core Question.
        - Enumerate exact gauge and spacetime symmetries in Symmetries.
        - Detail boundary conditions and known limits (e.g. large-N, zero-temperature).
+       - Choose a Default Search Strategy (or adjust it anytime from the project card).
 
 3. [ ] Configure Search & Budget:
        - Open "Launch Console".
-       - Select your new Project.
-       - Set Quota B = 50 or 100 for deep derivations.
-       - Choose "UCT MCTS Tree" search mode with 2 or 3 Max Generations.
+       - Select your new Project (Search Mode syncs to the project default automatically).
+       - Set Quota B = 25, 50, or 100 depending on depth.
+       - Choose "UCT MCTS Tree" (set Rollouts), "Beam Search" (set Beam Width), "Sequential Halving", or "Linear Multi-Gen" with 2 or 3 Max Generations.
 
 4. [ ] Supervise Deliberation:
        - Monitor live movements in the Spatial Map.

@@ -69,7 +69,10 @@ export async function handleWorldEvent(ev) {
   switch (ev.event_type) {
     case "phase_changed":
       state.phase = p.phase;
-      updatePhaseStepper(p.phase);
+      updatePhaseStepper(p.phase, {
+        running: p.phase !== "completed" && p.phase !== "idle",
+        failedPhase: null,
+      });
       appendFeedItem(`Phase → ${formatPhaseName(p.phase)} (Gen ${p.generation})`, "State transition", false);
       updateLiveTicker(`Phase ${formatPhaseName(p.phase)} · Generation ${p.generation}`);
       refreshCompressedBlackboard();
@@ -167,6 +170,10 @@ export async function handleWorldEvent(ev) {
 
     case "session_failed":
       setCancelButtonState(false);
+      {
+        const failedPhase = p.failed_in_phase || state.phase;
+        updatePhaseStepper(failedPhase, { running: false, failedPhase });
+      }
       setLaunchError(p.reason || "Session stopped by an internal error");
       appendFeedItem(
         "⚠ Session stopped by an internal error",
@@ -179,6 +186,7 @@ export async function handleWorldEvent(ev) {
 
     case "session_cancelled":
       setCancelButtonState(false);
+      updatePhaseStepper(state.phase, { running: false });
       {
         const sBtn = document.getElementById("step-btn");
         if (sBtn && state.phase !== "completed") sBtn.disabled = false;
@@ -271,6 +279,45 @@ export async function handleWorldEvent(ev) {
       }
       break;
 
+    case "beam_search_step":
+      appendFeedItem(
+        `Beam Search Depth ${p.depth} (width=${p.beam_width})`,
+        `Expanding surviving branches: ${(p.beam_proposal_ids || []).join(", ")}`,
+        false
+      );
+      updateLiveTicker(`Beam Search depth ${p.depth} (width ${p.beam_width})`);
+      markTileUnread("mcts");
+      break;
+
+    case "beam_pruned":
+      appendFeedItem(
+        `Beam Search Depth ${p.depth} Pruned`,
+        `Kept: ${(p.kept_ids || []).join(", ") || "none"} · Pruned: ${(p.pruned_ids || []).join(", ") || "none"}`,
+        false
+      );
+      (p.pruned_ids || []).forEach((pid) => {
+        if (state.proposals[pid]) state.proposals[pid].pruned = true;
+      });
+      renderProposals(state.winningProposalId);
+      renderMctsTree();
+      markTileUnread("chalkboard");
+      break;
+
+    case "halving_round_completed":
+      appendFeedItem(
+        `Sequential Halving Round ${p.round} (${p.fidelity})`,
+        `Survivors: ${(p.survivor_ids || []).join(", ") || "none"} · Eliminated: ${(p.eliminated_ids || []).join(", ") || "none"}`,
+        false
+      );
+      (p.eliminated_ids || []).forEach((pid) => {
+        if (state.proposals[pid]) state.proposals[pid].pruned = true;
+      });
+      renderProposals(state.winningProposalId);
+      renderMctsTree();
+      updateLiveTicker(`Sequential Halving round ${p.round}: ${(p.survivor_ids || []).length} survivor(s)`);
+      markTileUnread("mcts");
+      break;
+
     case "mcts_branch_forked":
       state.mctsTree = p.tree || state.mctsTree;
       renderMctsTree();
@@ -302,6 +349,7 @@ export async function handleWorldEvent(ev) {
 
     case "session_completed":
       state.phase = "completed";
+      updatePhaseStepper("completed", { running: false, failedPhase: null });
       document.getElementById("metric-phase").textContent = "Completed ✓";
       setCancelButtonState(false);
       {

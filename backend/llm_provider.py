@@ -27,7 +27,7 @@ from .schemas import (
     DecorrelationSummary,
     LLMConfig,
 )
-from .security import assert_endpoint_resolves_safely, server_key_allowed_for
+from .security import assert_endpoint_resolves_safely, server_key_allowed_for, validate_llm_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +350,7 @@ def extract_token_usage(provider: str, payload: dict[str, Any]) -> tuple[int, in
                 _parse_int_nonneg(usage.get("output_tokens")),
             )
         return (0, 0)
-    if provider in {"openai", "deepseek"}:
+    if provider in {"openai", "deepseek", "openai_compatible"}:
         usage = payload.get("usage")
         if isinstance(usage, dict):
             return (
@@ -598,6 +598,8 @@ class BudgetedLLMClient:
             return await self._call_deepseek(cfg, system_prompt, user_prompt)
         if cfg.provider == "ollama":
             return await self._call_ollama(cfg, system_prompt, user_prompt)
+        if cfg.provider == "openai_compatible":
+            return await self._call_openai_compatible(cfg, system_prompt, user_prompt)
         raise ValueError(f"Unsupported live provider: {cfg.provider}")
 
     async def _call_gemini(
@@ -782,3 +784,64 @@ class BudgetedLLMClient:
         data = resp.json()
         _record_call_usage(extract_token_usage("ollama", data))
         return data["message"]["content"]
+
+    async def _call_openai_compatible(
+        self,
+        cfg: LLMConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        raw_base = cfg.base_url or os.environ.get("OPENAI_COMPATIBLE_BASE_URL", "").strip()
+        if not raw_base:
+            raise RuntimeError(
+                "Missing base_url for openai_compatible (set Base URL or OPENAI_COMPATIBLE_BASE_URL)"
+            )
+        base = validate_llm_base_url(cfg.provider, raw_base).rstrip("/")
+        await assert_endpoint_resolves_safely(cfg.provider, base)
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if cfg.api_key:
+            headers["Authorization"] = f"Bearer {cfg.api_key}"
+        elif os.environ.get("OPENAI_COMPATIBLE_API_KEY"):
+            if cfg.base_url and not server_key_allowed_for(cfg.base_url):
+                raise RuntimeError(
+                    "Missing client api_key (the server OPENAI_COMPATIBLE_API_KEY is never sent to a custom base_url)"
+                )
+            headers["Authorization"] = f"Bearer {os.environ['OPENAI_COMPATIBLE_API_KEY']}"
+
+        model = cfg.model or os.environ.get("OPENAI_COMPATIBLE_MODEL", "").strip() or cfg.effective_model()
+        body: dict[str, Any] = {
+            "model": model,
+            "response_format": {"type": "json_object"},
+            "temperature": 0.4,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if cfg.reasoning_effort:
+            body["reasoning_effort"] = cfg.reasoning_effort
+
+        endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        client = self._client()
+        resp = await client.post(
+            endpoint, headers=headers, json=body, timeout=get_llm_timeout_seconds()
+        )
+        # Some OpenAI-compatible gateways/models reject response_format=json_object with 400/422.
+        if resp.status_code in {400, 422} and "response_format" in body:
+            retry_body = {k: v for k, v in body.items() if k != "response_format"}
+            resp = await client.post(
+                endpoint, headers=headers, json=retry_body, timeout=get_llm_timeout_seconds()
+            )
+        resp.raise_for_status()
+        data = resp.json()
+        _record_call_usage(extract_token_usage("openai_compatible", data))
+        content = data["choices"][0]["message"]["content"]
+        if isinstance(content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") in {"text", "output_text"}
+            ]
+            return "\n".join(parts)
+        return str(content)

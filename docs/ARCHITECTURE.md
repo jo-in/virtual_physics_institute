@@ -1,6 +1,6 @@
 # Architecture & Design Choices — Virtual Physics Institute
 
-This document outlines the system architecture, key design decisions, and trade-offs behind the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent virtual world built for deliberating advanced theoretical and observational physics problems (Quantum Chromodynamics, General Relativity, Quantum Gravity, and Particle Phenomenology).
+This document outlines the system architecture, key design decisions, and trade-offs behind the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent virtual world built for deliberating advanced theoretical and observational physics problems (Quantum Chromodynamics, General Relativity, Quantum Gravity, Cosmology / QCD Vacuum Dark Energy, and Particle Phenomenology).
 
 ---
 
@@ -34,7 +34,7 @@ flowchart TB
 
     subgraph Server["FastAPI Backend (backend/)"]
         API["REST + SSE Endpoints (app.py)"]
-        Orch["Multi-Generation & UCT MCTS Orchestrator (orchestrator/ + mcts.py)"]
+        Orch["Multi-Generation & Pluggable Search Orchestrator: MCTS / Beam Search / Sequential Halving (orchestrator/ + mcts.py)"]
         Store["Persistent Event & Checkpoint Store: SQLite WAL / PostgreSQL Pool (persistence.py)"]
         Compressor["Bounded Blackboard Compressor (schemas.py)"]
         Budget["Hard Equal Quota & Cost Enforcer (budget.py :: BudgetGuard)"]
@@ -48,7 +48,7 @@ flowchart TB
     subgraph External["External / Isolated Execution"]
         Providers["Heterogeneous LLMs: Gemini / Claude / OpenAI & o-series / DeepSeek-R1 / Ollama / Benchmark"]
         Redis["Optional Redis (jobs, locks, pub/sub, shared rate limits) + external worker processes"]
-        Subproc["Isolated Subprocesses or Rootless Container (Dockerfile.verifier): SymPy / Cadabra2 / Lean 4"]
+        Subproc["vpi-sandbox Service (sandbox_service/ + Dockerfile.sandbox) or Local Isolated Subprocess: SymPy / Cadabra2 / Lean 4"]
         ArxivAPI["export.arxiv.org"]
     end
 
@@ -181,11 +181,15 @@ stateDiagram-v2
 
 ---
 
-### ADR-11: Persistent Event Store (SQLite WAL / PostgreSQL Pool) & UCT Monte Carlo Tree Search
-* **Choice:** Persist every session record, `WorldEvent` stream (`vpi_world_events`), `BudgetRecord` ledger (`vpi_budget_ledger`), `MCTSNodeCheckpoint` tree (`vpi_mcts_checkpoints`), dynamic researcher roster (`vpi_researchers`), projects (`vpi_projects`), and login sessions (`vpi_auth_sessions`, `vpi_oidc_login_state`) via a dual-driver `PersistenceStore` (`backend/persistence.py`) with versioned SQL migrations (`migrations/001`–`008`, recorded in `vpi_schema_migrations`), off-hot-path batched async flushing (`asyncio.to_thread`), SQLite connection reuse / `psycopg_pool.ConnectionPool`, and optional retention pruning (`VPI_SESSION_RETENTION_DAYS`), paired with an automated + interactive **UCT Monte Carlo Tree Search** engine (`backend/mcts.py`).
+### ADR-11: Persistent Event Store (SQLite WAL / PostgreSQL Pool) & Pluggable Search Strategies (UCT MCTS, Beam Search, Sequential Halving)
+* **Choice:** Persist every session record, `WorldEvent` stream (`vpi_world_events`), `BudgetRecord` ledger (`vpi_budget_ledger`), `MCTSNodeCheckpoint` tree (`vpi_mcts_checkpoints`), dynamic researcher roster (`vpi_researchers`), projects (`vpi_projects`), and login sessions (`vpi_auth_sessions`, `vpi_oidc_login_state`) via a dual-driver `PersistenceStore` (`backend/persistence.py`) with versioned SQL migrations (`migrations/001`–`010`, recorded in `vpi_schema_migrations`), off-hot-path batched async flushing (`asyncio.to_thread`), SQLite connection reuse / `psycopg_pool.ConnectionPool`, and optional retention pruning (`VPI_SESSION_RETENTION_DAYS`), paired with pluggable search strategies over the shared checkpoint tree (`backend/mcts.py`, `backend/orchestrator/mcts_runner.py`, `backend/orchestrator/search_runners.py`):
+  * **`mcts` (UCT Monte Carlo Tree Search, default):** Automated UCT rollouts and manual branch forking.
+  * **`beam_search` (Verifier-Guided Beam Search):** Maintains the top-`beam_width` (`1..6`, default `2`) verified contenders per depth, expands sibling refinements, prunes lower-ranked branches (`beam_search_step`, `beam_pruned`), and updates checkpoints.
+  * **`sequential_halving` (Successive Elimination):** Runs escalating-fidelity refinement rounds (`sympy_dimensional_stress` $\to$ `deep_tri_prover_refinement`), halving surviving contenders (`len(slots) // 2`) each round and pruning eliminated branches (`halving_round_completed`).
+  * **`standard` (Linear Multi-Gen):** Sequential generation-by-generation refinement (`run_next_generation_evolution`).
 * **Rationale:**
-  * **Crash & Restart Resilience with Non-Blocking I/O:** Long `B = 100–250` sessions (`600–1,500` total LLM calls) flush event, ledger, and dirty MCTS node batches at phase/rollout boundaries on worker threads rather than rewriting full JSON blobs per event. `DeliberationSession.restore_from_store()` rehydrates the timeline, MCTS checkpoints, and exact `BudgetGuard` ledger across restarts without resetting quotas (and returns HTTP `409` on `/resume` if client-supplied live keys cannot be rehydrated).
-  * **Automated UCT Exploration + Interactive Checkpoint Forking:** Storing a `BlackboardSnapshot` on every `MCTSNodeCheckpoint` enables both **automated UCT rollouts** ($\mathrm{UCT}(v) = Q(v) + c P(v)\sqrt{\ln(N_{\text{parent}}+1)/(N_v+1)}$, masking pruned `FAILED` branches and backpropagating multi-prover rewards $r \in [0, 1]$) and **manual Seminar Chair branch forking** (`POST /api/sessions/{id}/fork`) from any historical node in the tree.
+  * **Crash & Restart Resilience with Non-Blocking I/O:** Long `B = 100–250` sessions (`600–1,500` total LLM calls) flush event, ledger, and dirty checkpoint node batches at phase/rollout boundaries on worker threads rather than rewriting full JSON blobs per event. `DeliberationSession.restore_from_store()` rehydrates the timeline, checkpoints, search settings (`beam_width`, `search_batch_completed`), and exact `BudgetGuard` ledger across restarts without resetting quotas (and returns HTTP `409` on `/resume` if client-supplied live keys cannot be rehydrated).
+  * **Unified Checkpointing & Budget Enforcement:** All four search strategies share `MCTSDerivationTree` checkpoints, tri-prover verification, and `BudgetGuard.consume()`, so switching strategies never bypasses per-agent quotas or USD ceilings, and any surviving checkpoint supports **manual Seminar Chair branch forking** (`POST /api/sessions/{id}/fork`).
 
 ---
 
@@ -200,9 +204,9 @@ stateDiagram-v2
 ---
 
 ### ADR-13: Projects as the Top-Level Context
-* **Choice:** Store projects in `vpi_projects` (migration `007_projects.sql`) and link each session through `vpi_sessions.project_id`. Expose `GET/POST /api/projects`, an optional `project_id` filter on `GET /api/sessions`, and an optional `project_id` on `POST /api/sessions` (unknown ids return `404`). The two benchmark scenarios are seeded as default projects whose ids equal the preset scenario keys. Existing sessions are back-filled to the matching seeded project, or to an `Unassigned Sessions` (`legacy`) project that exists only when needed.
+* **Choice:** Store projects in `vpi_projects` (migration `007_projects.sql`, with `search_mode` added in `010_project_search_mode.sql`) and link each session through `vpi_sessions.project_id`. Expose `GET/POST /api/projects` and admin-only `PATCH /api/projects/{project_id}` (to update a project's default `search_mode`), an optional `project_id` filter on `GET /api/sessions`, and an optional `project_id` on `POST /api/sessions` (unknown ids return `404`). Three benchmark scenarios are seeded as default projects (`qcd_k_string`, `black_hole_page_curve`, and `qcd_vacuum_dark_energy` via `009_qcd_vacuum_dark_energy.sql`) whose ids equal the preset scenario keys. Existing sessions are back-filled to the matching seeded project, or to an `Unassigned Sessions` (`legacy`) project that exists only when needed.
 * **Rationale:**
-  * **One Problem, Many Runs:** A project holds the problem definition (core question, boundary conditions, symmetries, known constraints). Sessions are runs of that project. The composed definition is sent in the existing `problem` field, so the orchestrator needs no change.
+  * **One Problem, Many Runs:** A project holds the problem definition (core question, boundary conditions, symmetries, known constraints) and a default search strategy (`mcts`, `beam_search`, `sequential_halving`, or `standard`). Sessions are runs of that project; switching projects in the UI syncs the Launch Console's default search mode while still allowing per-run overrides.
   * **Project-Scoped UI, Global Team:** All views except *Research Team & Models* reset on a project switch and then load the newest session of the target project read-only. The roster stays global. The active project is kept in `localStorage` (`vpi-active-project`), so the server stays stateless.
   * **Safe Custom Runs:** New projects use their own id as `scenario_key`, so they take the problem-agnostic path and never replay a canned preset blueprint.
 
@@ -231,23 +235,23 @@ stateDiagram-v2
 
 | Path | Responsibility |
 | :--- | :--- |
-| `backend/schemas.py` | Pydantic domain schemas, `MCTSNodeCheckpoint`, `LLMConfig` + `infer_model_family()`, `DecorrelationSummary`, `ProverCheckResult`, 6-agent `DEFAULT_ROSTER`, 5 `ZoneId` rooms, `DualFormatReport`, and bounded `compress_blackboard()`. |
+| `backend/schemas.py` | Pydantic domain schemas, `SearchMode` (`mcts`, `beam_search`, `sequential_halving`, `standard`), `Project` / `CreateProjectRequest` / `UpdateProjectRequest`, `MCTSNodeCheckpoint`, `LLMConfig` + `infer_model_family()`, `DecorrelationSummary`, `ProverCheckResult`, 6-agent `DEFAULT_ROSTER`, 5 `ZoneId` rooms, `DualFormatReport`, and bounded `compress_blackboard()`. |
 | `backend/payloads.py` | Pydantic validation (`coerce_payload`, `coerce_steps`, `coerce_ballots`) sanitizing untrusted LLM JSON payloads with per-field fallbacks. |
 | `backend/budget.py` | `BudgetGuard` state tracker, `restore_from_ledger()`, closing reserve logic, provider/model/token/USD-tagged `BudgetRecord` ledger, `estimate_cost_usd()`, and `QuotaExhaustedError` enforcement. |
 | `backend/persistence.py` | Unified **SQLite (WAL)** and **`psycopg_pool` PostgreSQL** repository, batched `write_rows()`, versioned migrations (`migrations/`), and retention cleanup. |
 | `backend/mcts.py` | `MCTSDerivationTree` implementing UCT selection, `BlackboardSnapshot` checkpoint expansion, multi-prover reward scoring, dirty-node batching, reward backpropagation, and best-branch selection. |
-| `backend/provers/` + `backend/verifier.py` | Modular verification engine (`sandbox.py`, `sympy_prover.py`, `cadabra_prover.py`, `lean4_prover.py`, `suite.py`) + compatibility facade `verifier.py` providing AST/subprocess/container isolation and bounded async concurrency. |
+| `backend/provers/` + `backend/verifier.py` | Modular verification engine (`sandbox.py`, `remote_client.py`, `sympy_prover.py`, `cadabra_prover.py`, `lean4_prover.py`, `suite.py`) + compatibility facade `verifier.py` providing AST/subprocess/remote `vpi-sandbox` isolation and bounded async concurrency. |
 | `backend/arxiv_client.py` | Pooled async `export.arxiv.org` Atom XML client (safe XML parsing, DNS pinning) with curated physics fallback cards. |
 | `backend/llm_provider.py` | `BudgetedLLMClient` pooled & jitter-retried router (`Gemini`, `Claude`, `OpenAI / o-series`, `DeepSeek-R1`, `Ollama`, `Benchmark`), `DECORRELATION_PRESET_SPECS`, token extraction, and SSRF-safe `base_url` validation. |
-| `backend/scenarios.py` | Multi-generation physics benchmarks (*Large-$N_c$ QCD $k$-Strings* & *Black Hole Page Curve Islands*) and neutral custom-problem scaffolds. |
-| `backend/orchestrator/` | Modular `DeliberationSession` package (`__init__.py`, `session.py`, `phases.py`, `mcts_runner.py`, `prompts.py`, `report_fallback.py`, `roles.py`) managing state transitions, batched persistence, MCTS rollouts/forks, role-based agent resolution, and bounded SSE fanout. |
+| `backend/scenarios.py` | Multi-generation physics benchmarks (*Large-$N_c$ QCD $k$-Strings*, *Black Hole Page Curve Islands*, & *Dynamical Dark Energy from Non-Perturbative QCD Vacuum Topology*) and neutral custom-problem scaffolds. |
+| `backend/orchestrator/` | Modular `DeliberationSession` package (`__init__.py`, `session.py`, `phases.py`, `mcts_runner.py`, `search_runners.py`, `prompts.py`, `report_fallback.py`, `roles.py`) managing state transitions, batched persistence, MCTS rollouts/forks, Beam Search (`run_beam_search_batch`), Sequential Halving (`run_sequential_halving_batch`), role-based agent resolution, and bounded SSE fanout. |
 | `backend/worker.py` | `DeliberationJob`, in-memory/Redis job queues, in-memory/Redis/PostgreSQL-advisory session locks, `DeliberationWorker` (heartbeat-renewed lock, cancellation check, `restore_from_store`), ARQ `WorkerSettings`, and the `python -m backend.worker` entrypoint. |
 | `backend/pubsub.py` | `EventPubSub` backends (in-memory, Redis, PostgreSQL `LISTEN/NOTIFY`) delivering `WorldEvent`s to SSE subscribers on any replica; `build_pubsub_from_env()` selects Redis when `VPI_REDIS_URL` is set. |
 | `backend/run_limits.py` | Env-driven cost-abuse limits: concurrent auto-runs per user/global and the default/maximum USD budget ceiling; invalid values fall back to safe defaults. |
 | `backend/security.py`, `backend/logging_config.py`, `backend/metrics.py` | Multi-user RBAC (`VPI_API_TOKENS`, `Principal`), session-cookie and Bearer principal resolution, sliding-window rate limiters with optional Redis backend and fail-closed mode, proxy-safe client IP resolution, SSRF-safe LLM `base_url` validation, CSP/HSTS headers, request/session-correlated JSON logging with key redaction, and Prometheus `/metrics`. |
 | `backend/oidc.py`, `backend/auth_sessions.py` | OIDC client (discovery, JWKS, PKCE, ID-token validation, claim-to-role mapping) and the hashed opaque login-session / single-use login-state store. |
-| `backend/app.py` | FastAPI application factory (`create_app`), `lifespan` (scale-backend wiring, OIDC validation, graceful shutdown), `/healthz` + `/readyz`, admin-only `/api/admin/readiness`, `/api/auth/*` (`status`, `login`, `logout`, `oidc/login`, `oidc/callback`), `/api/presets`, `/api/provers`, `/api/storage`, admin-gated `/api/researchers*` & `POST /api/projects`, `/api/sessions` (scoped by `owner_id`, per-user/global run caps, `SESSION_LOCK`-guarded mutations, inline task or external-worker enqueue), `/cancel`, `/resume`, `/mcts-rollout`, `/fork`, `/directive`, `Last-Event-ID` SSE stream, and `.md` export. |
-| `migrations/` | Versioned SQL DDL scripts (`001_initial_schema.sql` through `008_auth_sessions.sql`): schema, indexes, budget usage columns, session `owner_id`, researcher roster and roles, projects, and auth sessions. |
-| `Dockerfile`, `Dockerfile.verifier`, `docker-compose.yml`, `nginx.conf` | Production multi-stage non-root image, isolated rootless verifier image, NGINX reverse proxy with unbuffered SSE streaming, and Compose stack (`postgres`, `vpi-app`, `nginx`, optional `vpi-verifier`). Kubernetes/OpenShift reference manifests are in `docs/KUBERNETES.md`. |
-| `static/` & `static/js/` | Zero-build ES modules (`main.js`, `state.js`, `api.js`, `sse.js`, `map.js`, `chalkboard.js`, `mcts.js`, `report.js`), vendored KaTeX, 5-zone SVG spatial floorplan, MCTS checkpoint tree, and Dual-Format Publication viewer. |
+| `backend/app.py` | FastAPI application factory (`create_app`), `lifespan` (scale-backend wiring, OIDC validation, graceful shutdown), `/healthz` + `/readyz`, admin-only `/api/admin/readiness`, `/api/auth/*` (`status`, `login`, `logout`, `oidc/login`, `oidc/callback`), `/api/presets`, `/api/provers`, `/api/storage`, admin-gated `/api/researchers*` & `POST /api/projects` / `PATCH /api/projects/{project_id}`, `/api/sessions` (scoped by `owner_id`, per-user/global run caps, `SESSION_LOCK`-guarded mutations, inline task or external-worker enqueue), `/cancel`, `/resume`, `/mcts-rollout`, `/fork`, `/directive`, `Last-Event-ID` SSE stream, and `.md` export. |
+| `migrations/` | Versioned SQL DDL scripts (`001_initial_schema.sql` through `010_project_search_mode.sql`): schema, indexes, budget usage columns, session `owner_id`, researcher roster and roles, projects (including third default project and project `search_mode`), and auth sessions. |
+| `sandbox_service/`, `Dockerfile`, `Dockerfile.sandbox`, `docker-compose.yml`, `nginx.conf` | Standalone `vpi-sandbox` Starlette verifier service, production multi-stage non-root app image, hardened rootless UBI9 sandbox image, NGINX reverse proxy with unbuffered SSE streaming, and Compose stack (`postgres`, `vpi-app`, `nginx`, `vpi-sandbox`). Kubernetes/OpenShift reference manifests are in `docs/KUBERNETES.md`. |
+| `static/` & `static/js/` | Zero-build ES modules (`main.js`, `state.js`, `api.js`, `sse.js`, `map.js`, `chalkboard.js`, `mcts.js`, `report.js`), vendored KaTeX, compact horizontal 5-phase workflow stepper, Project Setup & Launch Console search-mode controls, 5-zone SVG spatial floorplan, MCTS checkpoint tree, and Dual-Format Publication viewer. |
 | `tests/unit/`, `tests/integration/` | Unit/static tests (`unit`, `static`) and integration/E2E tests (`integration`, `e2e`) covering quotas across restarts/forks, SQLite/PostgreSQL migrations & pooling, auth/RBAC, SSRF/sandbox containment, SSE replay/backpressure, observability, and STE-100 bounds. |

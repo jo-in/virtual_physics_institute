@@ -12,7 +12,7 @@ data/*.db-wal
 .env.*
 !.env.example
 
-# The monorepo root .gitignore ignores these names; this project needs them tracked (CI uses `uv sync --frozen`).
+# Keep lockfile and helper scripts tracked (CI uses `uv sync --frozen`).
 !uv.lock
 !scripts/
 

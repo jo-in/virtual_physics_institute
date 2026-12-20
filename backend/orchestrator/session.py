@@ -60,6 +60,7 @@ from .phases import (
 )
 from .report_fallback import build_custom_paper_fallback, build_custom_ste100_fallback
 from .roles import role_candidates
+from .search_runners import run_beam_search_batch, run_sequential_halving_batch
 
 logger = logging.getLogger("backend.orchestrator")
 
@@ -101,6 +102,7 @@ class DeliberationSession:
         max_generations: int = 2,
         search_mode: SearchMode = "mcts",
         mcts_rollouts: int = 4,
+        beam_width: int = 2,
         exploration_c: float = 1.14,
         llm_config: LLMConfig | None = None,
         decorrelation_preset: DecorrelationPresetName = "uniform",
@@ -126,6 +128,8 @@ class DeliberationSession:
         self.search_mode: SearchMode = search_mode
         self.mcts_rollouts = mcts_rollouts
         self.mcts_rollouts_completed = 0
+        self.beam_width = max(1, min(6, beam_width))
+        self._search_batch_completed: bool = False
         self.exploration_c = exploration_c
         self.pace_seconds = pace_seconds
         self.max_repair_retries = max(0, max_repair_retries)
@@ -270,6 +274,7 @@ class DeliberationSession:
             max_generations=rec["max_generations"],
             search_mode=rec["search_mode"],
             mcts_rollouts=rec["mcts_rollouts"],
+            beam_width=int(cfg_blob.get("beam_width", 2)),
             exploration_c=rec["exploration_c"],
             llm_config=default_llm,
             decorrelation_preset=rec["decorrelation_preset"],
@@ -292,6 +297,7 @@ class DeliberationSession:
         session.generation = rec["generation"]
         session.converged = bool(st.get("converged", False))
         session.mcts_rollouts_completed = int(st.get("mcts_rollouts_completed", 0))
+        session._search_batch_completed = bool(st.get("search_batch_completed", False))
         session.directives = list(st.get("directives", []))
         session.papers = [ArxivPaper(**p) for p in st.get("papers", [])]
         session.proposals = [Proposal(**p) for p in st.get("proposals", [])]
@@ -359,6 +365,48 @@ class DeliberationSession:
         if flush:
             self._flush_persistence_sync()
 
+    def add_reference_paper(self, paper: ArxivPaper, *, flush: bool = True) -> None:
+        """Pin or update a user-supplied reference paper on the active session."""
+        filtered = [
+            p
+            for p in self.papers
+            if p.url != paper.url and (not paper.arxiv_id or p.arxiv_id != paper.arxiv_id)
+        ]
+        self.papers = [paper, *filtered]
+        self._emit("arxiv_loaded", {"papers": [p.model_dump() for p in self.papers]})
+        if flush:
+            self._flush_persistence_sync()
+
+    def remove_paper(
+        self,
+        *,
+        reference_id: str = "",
+        arxiv_id: str = "",
+        url: str = "",
+        flush: bool = True,
+    ) -> bool:
+        """Remove a paper matching `reference_id`, `url`, or `arxiv_id` from the session."""
+        before = len(self.papers)
+        self.papers = [
+            p
+            for p in self.papers
+            if not (
+                (reference_id and p.reference_id == reference_id)
+                or (url and p.url == url)
+                or (arxiv_id and p.arxiv_id == arxiv_id)
+            )
+        ]
+        if len(self.papers) == before:
+            return False
+        self._emit("arxiv_loaded", {"papers": [p.model_dump() for p in self.papers]})
+        if flush:
+            self._flush_persistence_sync()
+        return True
+
+    def remove_reference_paper(self, reference_id: str, *, flush: bool = True) -> bool:
+        """Remove a user-pinned reference paper from the active session."""
+        return self.remove_paper(reference_id=reference_id, flush=flush)
+
     def _blackboard_dict(self) -> dict[str, Any]:
         return compress_blackboard(
             self.problem,
@@ -385,6 +433,7 @@ class DeliberationSession:
             "search_mode": self.search_mode,
             "mcts_rollouts": self.mcts_rollouts,
             "mcts_rollouts_completed": self.mcts_rollouts_completed,
+            "beam_width": self.beam_width,
             "active_node_id": self.active_node_id,
             "converged": self.converged,
             "budget_per_agent": self.budget.max_calls_per_agent,
@@ -455,6 +504,13 @@ class DeliberationSession:
                     elif self.phase == PhaseId.REFEREE_GATE_VOTE:
                         if self.search_mode == "mcts" and self._can_run_more_mcts_rollouts():
                             await self._run_automated_mcts_search_batch()
+                        elif self.search_mode == "beam_search" and self._can_run_beam_search():
+                            await run_beam_search_batch(self)
+                        elif (
+                            self.search_mode == "sequential_halving"
+                            and self._can_run_sequential_halving()
+                        ):
+                            await run_sequential_halving_batch(self)
                         elif self._should_continue_to_next_generation():
                             self.generation += 1
                             await self._run_next_generation_evolution()
@@ -504,6 +560,12 @@ class DeliberationSession:
         if self.converged or self.mcts_rollouts_completed >= self.mcts_rollouts:
             return False
         return any(self.budget.can_spend(aid, allow_reserve=False) for aid in self.expander_ids())
+
+    def _can_run_beam_search(self) -> bool:
+        return not self.converged and not self._search_batch_completed
+
+    def _can_run_sequential_halving(self) -> bool:
+        return not self.converged and not self._search_batch_completed
 
     async def run_extra_mcts_rollouts(self, count: int = 1) -> list[MCTSNodeCheckpoint]:
         """Execute `count` UCT MCTS rollouts on demand (respecting global per-agent quota B)."""
@@ -755,12 +817,14 @@ class DeliberationSession:
                 for aid, cfg in self.llm.agent_configs.items()
             },
             "max_repair_retries": self.max_repair_retries,
+            "beam_width": self.beam_width,
             "max_usd_budget": self.budget.max_usd_budget,
             "requires_client_api_key": self._requires_client_api_key,
         }
         runtime_state = {
             "converged": self.converged,
             "mcts_rollouts_completed": self.mcts_rollouts_completed,
+            "search_batch_completed": self._search_batch_completed,
             "active_node_id": self.active_node_id,
             "directives": self.directives,
             "papers": [p.model_dump() for p in self.papers],
@@ -800,6 +864,7 @@ class DeliberationSession:
             "anthropic": "ANTHROPIC_API_KEY",
             "openai": "OPENAI_API_KEY",
             "deepseek": "DEEPSEEK_API_KEY",
+            "openai_compatible": "OPENAI_COMPATIBLE_API_KEY",
         }
         missing: set[str] = set()
         for cfg in self.llm.agent_configs.values():

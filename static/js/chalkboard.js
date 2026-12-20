@@ -120,24 +120,44 @@ export function renderSeminarPreview() {
   `;
 }
 
+function getCombinedPapers() {
+  const pinned = state.projectReferences || [];
+  const sessionPapers = state.papers || [];
+  const seenUrls = new Set(pinned.map((p) => p.url));
+  const seenIds = new Set(pinned.map((p) => p.arxiv_id).filter(Boolean));
+  return [
+    ...pinned,
+    ...sessionPapers.filter((p) => !seenUrls.has(p.url) && (!p.arxiv_id || !seenIds.has(p.arxiv_id))),
+  ];
+}
+
 export function renderLibraryPreview() {
   const el = document.getElementById("preview-library");
   if (!el) return;
-  const nPapers = state.papers.length;
-  const cats = [...new Set(state.papers.map((p) => p.primary_category))].slice(0, 3);
+  const papers = getCombinedPapers();
+  const nPapers = papers.length;
+  const cats = [...new Set(papers.map((p) => p.primary_category))].slice(0, 3);
   el.innerHTML = `
     <div class="preview-row">
       <span class="badge">${nPapers} ${nPapers === 1 ? "paper" : "papers"} pinned</span>
       ${cats.map((c) => `<span class="badge">${escapeHtml(c)}</span>`).join("")}
     </div>
-    <div class="subtitle">${state.papers[0] ? escapeHtml((state.papers[0].title || "").slice(0, 54)) : "arXiv API fetches in Phase 1"}</div>
+    <div class="subtitle">${papers[0] ? escapeHtml((papers[0].title || "").slice(0, 54)) : "arXiv API fetches in Phase 1 or add by URL"}</div>
   `;
 }
 
 export function buildAgentOverrideMatrix() {
   const grid = document.getElementById("agent-model-grid");
   if (!grid) return;
-  const providers = ["benchmark", "gemini", "anthropic", "openai", "deepseek", "ollama"];
+  const providers = [
+    "benchmark",
+    "gemini",
+    "anthropic",
+    "openai",
+    "deepseek",
+    "ollama",
+    "openai_compatible",
+  ];
   grid.innerHTML = state.rosterList
     .map(
       (prof) => `
@@ -152,10 +172,21 @@ export function buildAgentOverrideMatrix() {
           </select>
           <input id="ovr-model-${prof.agent_id}" type="text" placeholder="model id" />
         </div>
+        <input id="ovr-base-${prof.agent_id}" type="url" class="ovr-base hidden" maxlength="512" placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" />
         <input id="ovr-key-${prof.agent_id}" type="password" placeholder="Optional per-agent API key" />
       </div>`
     )
     .join("");
+
+  grid.querySelectorAll(".ovr-prov").forEach((el) => {
+    el.addEventListener("change", () => {
+      const aid = el.dataset.agent;
+      const baseEl = document.getElementById(`ovr-base-${aid}`);
+      if (baseEl) {
+        baseEl.classList.toggle("hidden", el.value !== "openai_compatible" && el.value !== "ollama");
+      }
+    });
+  });
 
   grid.querySelectorAll(".ovr-prov, input").forEach((el) => {
     el.addEventListener("change", () => {
@@ -195,8 +226,10 @@ export function applyDecorrelationPresetToMatrix(presetKey) {
     const mod = assigned ? assigned.model : defaultModel || (prov === "benchmark" ? "benchmark-sim" : "");
     const pEl = document.getElementById(`ovr-prov-${aid}`);
     const mEl = document.getElementById(`ovr-model-${aid}`);
+    const bEl = document.getElementById(`ovr-base-${aid}`);
     if (pEl) pEl.value = prov;
     if (mEl) mEl.value = mod;
+    if (bEl) bEl.classList.toggle("hidden", prov !== "openai_compatible" && prov !== "ollama");
     if (state.agents[aid]) {
       state.agents[aid].assigned_provider = prov;
       state.agents[aid].assigned_model = mod || prov;
@@ -224,8 +257,9 @@ export function collectAgentOverridesFromMatrix(presetKey) {
     const aid = prof.agent_id;
     const provider = document.getElementById(`ovr-prov-${aid}`)?.value || "benchmark";
     const model = document.getElementById(`ovr-model-${aid}`)?.value.trim() || "";
+    const baseUrl = document.getElementById(`ovr-base-${aid}`)?.value.trim() || "";
     const apiKey = document.getElementById(`ovr-key-${aid}`)?.value.trim() || "";
-    out[aid] = { provider, model, api_key: apiKey };
+    out[aid] = { provider, model, base_url: baseUrl, api_key: apiKey };
   });
   return out;
 }
@@ -281,15 +315,44 @@ export function renderAgentRoster() {
 
 export function renderArxivList() {
   const el = document.getElementById("arxiv-list");
-  if (!el || !state.papers.length) return;
-  el.innerHTML = state.papers
-    .map(
-      (p) => `
+  if (!el) return;
+  const papers = getCombinedPapers();
+  if (!papers.length) {
+    el.innerHTML = `
+      <div class="empty-state" style="grid-column:1 / -1;">
+        <h3>arXiv Library Standing By</h3>
+        <p>Relevant theoretical &amp; observational preprints and symmetry constraints will populate during Phase 1, or add a paper by URL above.</p>
+      </div>`;
+    return;
+  }
+  el.innerHTML = papers
+    .map((p) => {
+      const authorsText = Array.isArray(p.authors) && p.authors.length ? p.authors.join(", ") : "";
+      const metaLine = [authorsText, p.published].filter(Boolean).join(" · ");
+      const canRemove = Boolean(p.reference_id || state.sessionId);
+      const removeBtn = canRemove
+        ? `<button type="button" class="btn btn-ghost btn-sm"
+            data-remove-paper="1"
+            data-reference-id="${escapeHtml(p.reference_id || "")}"
+            data-arxiv-id="${escapeHtml(p.arxiv_id || "")}"
+            data-paper-url="${escapeHtml(p.url || "")}"
+            data-paper-title="${escapeHtml(p.title || "")}"
+            title="Remove citation from library">✕ Remove</button>`
+        : "";
+      return `
       <div class="arxiv-item">
-        <div><a href="${escapeHtml(safeHttpUrl(p.url))}" target="_blank" rel="noopener noreferrer">[${escapeHtml(p.arxiv_id)}]</a> <strong>${escapeHtml(p.title)}</strong></div>
+        <div class="arxiv-item-head">
+          <div style="min-width:0;flex:1;">
+            <a href="${escapeHtml(safeHttpUrl(p.url))}" target="_blank" rel="noopener noreferrer">[${escapeHtml(p.arxiv_id)}]</a>
+            <strong>${escapeHtml(p.title)}</strong>
+            ${p.user_added ? '<span class="badge badge-scholar" style="margin-left:6px;">Pinned</span>' : ""}
+          </div>
+          ${removeBtn}
+        </div>
+        ${metaLine ? `<div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${escapeHtml(metaLine)}</div>` : ""}
         <div style="color:var(--text-muted);margin-top:4px;">Constraint: ${escapeHtml(p.key_constraint || p.summary)}</div>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 }
 

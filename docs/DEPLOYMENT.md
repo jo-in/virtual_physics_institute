@@ -132,9 +132,9 @@ When `VPI_REDIS_URL` is set, rate limits are shared across replicas through Redi
 
 ---
 
-## 6. Monorepo CI Note
+## 6. CI Workflow
 
-The workflow definition lives at `.github/workflows/ci.yml` inside `virtual_physics_institute/`. GitHub only reads workflows at the repository root, so a copy with `defaults.run.working-directory: virtual_physics_institute` and path filters lives at `<repo-root>/.github/workflows/vpi-ci.yml`; keep the two in sync.
+The CI workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) at the repository root.
 
 ---
 

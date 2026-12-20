@@ -59,7 +59,18 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
         "Querying arXiv preprints & empirical bounds",
         "Pulling arXiv constraints so every ansatz respects known symmetries and lattice/observational data.",
     )
-    session.papers = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+    pinned_refs = (
+        session.store.list_project_references(session.project_id)
+        if session.store and session.project_id
+        else []
+    )
+    fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+    seen_urls = {p.url for p in pinned_refs}
+    seen_ids = {p.arxiv_id for p in pinned_refs if p.arxiv_id}
+    merged = list(pinned_refs) + [
+        p for p in fetched if p.url not in seen_urls and p.arxiv_id not in seen_ids
+    ]
+    session.papers = merged
     session._emit("arxiv_loaded", {"papers": [p.model_dump() for p in session.papers]})
     session.mcts.ensure_root(session.problem, session._blackboard_dict())
     await session._pause()
