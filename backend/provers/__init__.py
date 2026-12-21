@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from .cadabra_prover import run_cadabra_verification, validate_cadabra_code
+from .coupling import (
+    VerificationStrength,
+    analyze_verification_strength,
+    apply_verification_strength,
+    extract_code_symbols,
+    extract_latex_symbols,
+)
 from .lean4_prover import run_lean4_verification, validate_lean4_code
 from .sandbox import (
     RemoteModeLocalExecutionError,
     SandboxOutputLimitError,
     UnsafeVerificationCodeError,
+    count_meaningful_assertions,
     get_sympy_python,
     get_verifier_image,
     get_verifier_mode,
@@ -31,7 +39,13 @@ __all__ = [
     "SandboxOutputLimitError",
     "VERIFICATION_QUEUE_WARN_SECONDS",
     "UnsafeVerificationCodeError",
+    "VerificationStrength",
+    "analyze_verification_strength",
+    "apply_verification_strength",
+    "count_meaningful_assertions",
     "detect_prover_toolchains",
+    "extract_code_symbols",
+    "extract_latex_symbols",
     "get_max_concurrent_verifications",
     "get_sympy_python",
     "get_verification_semaphore",

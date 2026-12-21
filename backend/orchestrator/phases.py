@@ -14,13 +14,16 @@ from ..payloads import (
     RebuttalPayload,
     RepairPatchPayload,
     SignoffPayload,
+    coerce_adversarial_checks,
     coerce_ballots,
     coerce_payload,
 )
+from ..provers.coupling import apply_verification_strength
 from ..schemas import (
     DualFormatReport,
     PhaseId,
     Proposal,
+    ProverCheckResult,
     RubricVote,
     StepCritique,
     ZoneId,
@@ -64,7 +67,10 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
         if session.store and session.project_id
         else []
     )
-    fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+    if session._arxiv_fetcher is not None:
+        fetched = await session._arxiv_fetcher(session.problem, 4)
+    else:
+        fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
     seen_urls = {p.url for p in pinned_refs}
     seen_ids = {p.arxiv_id for p in pinned_refs if p.arxiv_id}
     merged = list(pinned_refs) + [
@@ -104,7 +110,7 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
             ],
             "limiting_cases": ["Asymptotic weak-field limit"],
             "falsifiable_prediction": "Observable scaling behavior in asymptotic limit",
-            "sympy_code": "import sympy as sp\nx = sp.Symbol('x')\nassert sp.simplify(x - x) == 0\n",
+            "sympy_code": "import sympy as sp\nx = sp.Symbol('x', real=True)\nassert sp.simplify(sp.diff(x**2, x) - 2 * x) == 0\n",
             "cadabra_code": "",
             "lean4_code": "",
         }
@@ -236,7 +242,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             prop.verification.repair_attempts,
             prop.verification.patched_by,
         )
-        prop.verification = result
+        prop.verification = apply_verification_strength(result, prop.core_ansatz_latex)
         nid = f"N-{prop.proposal_id}"
         if nid in session.mcts.nodes:
             session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
@@ -327,7 +333,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         prop.verification.repair_attempts + 1,
                         repair_agent.profile.name,
                     )
-                    prop.verification = repaired
+                    prop.verification = apply_verification_strength(repaired, prop.core_ansatz_latex)
                     if nid in session.mcts.nodes:
                         session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
                     repair_agent.last_speech = (
@@ -417,7 +423,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         result.repair_attempts + 1,
                         scholar_profile.name,
                     )
-                    prop.verification = repaired
+                    prop.verification = apply_verification_strength(repaired, prop.core_ansatz_latex)
                     if nid in session.mcts.nodes:
                         session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
                     session._emit(
@@ -447,7 +453,11 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             {
                 "proposal_id": p.proposal_id,
                 "title": p.title[:120],
+                "core_ansatz_latex": p.core_ansatz_latex[:400],
+                "sympy_code": p.verification.code[:1200],
                 "status": p.verification.status,
+                "trust_level": p.verification.trust_level,
+                "verification_warnings": list(p.verification.verification_warnings),
                 "repair_attempts": p.verification.repair_attempts,
                 "checks": [
                     {
@@ -474,6 +484,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
         audit_fallback: dict[str, Any] = {
             "fatal_flags": default_flags,
             "summary": default_summary,
+            "suspicious_proposal_ids": [],
         }
         audit_data, _ = await session.llm.call_agent_json(
             agent_id=audit_referee_id,
@@ -493,6 +504,115 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             audit_fallback,
             context="phase2:referee_audit",
         )
+        active_by_id = {p.proposal_id: p for p in active}
+        adversarial_outcomes: list[dict[str, str]] = []
+
+        # Execute independent adversarial SymPy checks authored by the Referee.
+        for spec in coerce_adversarial_checks(audit_data.get("adversarial_checks")):
+            target_pid = spec["target_proposal_id"]
+            target_prop = active_by_id.get(target_pid)
+            if target_prop is None or target_prop.verification.status not in ("VERIFIED", "WARNING"):
+                continue
+
+            adv_artifact = await session._run_verification(
+                spec["sympy_code"],
+                "",
+                "",
+                5.0,
+                0,
+                audit_referee.profile.name,
+            )
+            adv_check = ProverCheckResult(
+                prover="sympy",
+                engine_used="referee-adversarial-sympy",
+                code=spec["sympy_code"],
+                status=adv_artifact.status,
+                stdout=adv_artifact.stdout,
+                stderr=adv_artifact.stderr,
+                duration_ms=adv_artifact.duration_ms,
+            )
+
+            if adv_artifact.status == "VERIFIED":
+                target_prop.verification.adversarial_check = adv_check
+                if target_prop.verification.status == "VERIFIED":
+                    target_prop.verification.trust_level = "ADVERSARIALLY_VERIFIED"
+                outcome = "CORROBORATED"
+            elif (
+                adv_artifact.status == "FAILED"
+                and "AssertionError" in adv_artifact.stderr
+                and "AST Sandbox Rejection" not in adv_artifact.stderr
+            ):
+                target_prop.verification.adversarial_check = adv_check
+                target_prop.verification.status = "FAILED"
+                target_prop.verification.trust_level = "UNVERIFIED"
+                falsif_note = (
+                    f"[REFEREE ADVERSARIAL FALSIFICATION] {spec['rationale'] or 'Independent check failed'}: "
+                    f"{adv_artifact.stderr[:240]}"
+                )
+                target_prop.verification.stderr = (
+                    f"{target_prop.verification.stderr}\n{falsif_note}".strip()
+                    if target_prop.verification.stderr
+                    else falsif_note
+                )
+                if falsif_note not in session.audit_flags:
+                    session.audit_flags.append(falsif_note)
+                outcome = "FALSIFIED"
+            else:
+                adv_check.status = (
+                    "UNAVAILABLE" if adv_artifact.status == "UNAVAILABLE" else "WARNING"
+                )
+                target_prop.verification.adversarial_check = adv_check
+                outcome = "SCRIPT_ERROR"
+
+            nid = f"N-{target_prop.proposal_id}"
+            if nid in session.mcts.nodes:
+                session.mcts.update_node_from_proposal(nid, target_prop, session._blackboard_dict())
+            adversarial_outcomes.append(
+                {
+                    "proposal_id": target_pid,
+                    "outcome": outcome,
+                    "status": target_prop.verification.status,
+                    "trust_level": target_prop.verification.trust_level,
+                }
+            )
+            session._emit(
+                "adversarial_verification_completed",
+                {
+                    "proposal_id": target_pid,
+                    "referee_name": audit_referee.profile.name,
+                    "rationale": spec["rationale"],
+                    "outcome": outcome,
+                    "proposal_status": target_prop.verification.status,
+                    "trust_level": target_prop.verification.trust_level,
+                    "adversarial_check": adv_check.model_dump(),
+                },
+            )
+
+        # Mechanically downgrade VERIFIED proposals flagged as weak/uncoupled by the Referee.
+        suspicious_ids: list[str] = []
+        for raw_pid in audit.get("suspicious_proposal_ids", []):
+            pid = str(raw_pid).strip()
+            target_prop = active_by_id.get(pid)
+            if (
+                target_prop is not None
+                and target_prop.verification.status == "VERIFIED"
+                and target_prop.verification.trust_level != "ADVERSARIALLY_VERIFIED"
+            ):
+                target_prop.verification.status = "WARNING"
+                target_prop.verification.trust_level = "SELF_VERIFIED_WEAK"
+                warn_msg = "Flagged by Adversarial Referee as weak or uncoupled self-verification."
+                if warn_msg not in target_prop.verification.verification_warnings:
+                    target_prop.verification.verification_warnings.append(warn_msg)
+                flag_msg = f"{pid} downgraded to WARNING by Adversarial Referee ({warn_msg})"
+                if flag_msg not in session.audit_flags:
+                    session.audit_flags.append(flag_msg)
+                nid = f"N-{target_prop.proposal_id}"
+                if nid in session.mcts.nodes:
+                    session.mcts.update_node_from_proposal(
+                        nid, target_prop, session._blackboard_dict()
+                    )
+                suspicious_ids.append(pid)
+
         for flag in audit["fatal_flags"]:
             cleaned_flag = str(flag).strip()
             if cleaned_flag and cleaned_flag not in session.audit_flags:
@@ -503,6 +623,8 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             {
                 "generation": session.generation,
                 "fatal_flags": list(audit["fatal_flags"]),
+                "suspicious_proposal_ids": suspicious_ids,
+                "adversarial_outcomes": adversarial_outcomes,
                 "summary": str(audit["summary"]),
             },
         )
@@ -1113,6 +1235,24 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
     final_verif = await session._run_verification(
         final_code, final_cdb, final_lean, 5.0, 0, None
     )
+    apply_verification_strength(
+        final_verif,
+        winner.core_ansatz_latex if appendix_subject == winner.proposal_id else "",
+    )
+    if appendix_subject == winner.proposal_id and final_code == winner.verification.code:
+        if winner.verification.adversarial_check is not None:
+            final_verif.adversarial_check = winner.verification.adversarial_check.model_copy(deep=True)
+        for w in winner.verification.verification_warnings:
+            if w not in final_verif.verification_warnings:
+                final_verif.verification_warnings.append(w)
+        if winner.verification.status == "WARNING" and final_verif.status == "VERIFIED":
+            final_verif.status = "WARNING"
+            final_verif.trust_level = "SELF_VERIFIED_WEAK"
+        elif (
+            winner.verification.trust_level == "ADVERSARIALLY_VERIFIED"
+            and final_verif.status == "VERIFIED"
+        ):
+            final_verif.trust_level = "ADVERSARIALLY_VERIFIED"
     if (
         not is_custom_live
         and final_verif.status not in ("VERIFIED", "UNAVAILABLE")

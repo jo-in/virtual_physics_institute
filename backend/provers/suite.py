@@ -13,6 +13,7 @@ from typing import Any
 from ..metrics import record_prover_run
 from ..schemas import ProverCheckResult, VerificationArtifact, VerificationStatus
 from .cadabra_prover import _resolve_cadabra_binary, run_cadabra_verification
+from .coupling import apply_verification_strength
 from .lean4_prover import _resolve_lean4_binary, run_lean4_verification
 from .sandbox import get_sympy_python, get_verifier_mode, resolve_verifier_hook
 from .sympy_prover import run_sympy_check
@@ -123,7 +124,7 @@ def run_verification_suite(
         if c.stderr
     ]
 
-    return VerificationArtifact(
+    artifact = VerificationArtifact(
         code=sympy_code,
         cadabra_code=cadabra_code,
         lean4_code=lean4_code,
@@ -135,6 +136,7 @@ def run_verification_suite(
         patched_by=patched_by,
         checks=checks,
     )
+    return apply_verification_strength(artifact)
 
 
 def get_max_concurrent_verifications() -> int:

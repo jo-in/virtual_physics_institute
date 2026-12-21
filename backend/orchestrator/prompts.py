@@ -54,13 +54,23 @@ def build_repair_patch_prompt(
 
 
 def build_phase2_audit_prompt(audit_digest: list[dict[str, Any]]) -> str:
-    """Build user prompt for referee verification audit in Compute Lab."""
+    """Build user prompt for referee verification audit & independent adversarial checks in Compute Lab."""
     return (
         f"Verification Digest: {json.dumps(audit_digest)}\n"
-        "Inspect all verification statuses and prover outputs for dimensional slips, "
-        "broken symmetries, or unresolved failures. Note that UNAVAILABLE status means the check "
-        "did not run due to infrastructure outage and must not produce fatal_flags. "
-        "Return JSON: {fatal_flags (list[str]), summary (str)}."
+        "Inspect every proposal's core_ansatz_latex, sympy_code, trust_level, verification_warnings, "
+        "and prover outputs for dimensional slips, sign/prefactor errors, broken symmetries, "
+        "tautological assertions, or scripts uncoupled from the claimed ansatz. "
+        "Note that UNAVAILABLE status means the check did not run due to infrastructure outage "
+        "and must not produce fatal_flags.\n"
+        "Return JSON: {\n"
+        "  fatal_flags: list[str],\n"
+        "  summary: str,\n"
+        "  suspicious_proposal_ids: list[str] (optional; VERIFIED proposals whose self-check is weak/uncoupled),\n"
+        "  adversarial_checks: list[{target_proposal_id, rationale, sympy_code}] "
+        "(optional; independent SymPy scripts with non-trivial asserts testing a VERIFIED proposal's "
+        "claimed formula, limits, or symmetries)\n"
+        "}.\n"
+        f"{NO_FORMAT_INSTRUCTION}"
     )
 
 

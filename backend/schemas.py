@@ -30,6 +30,12 @@ class PhaseId(str, Enum):
 
 
 VerificationStatus = Literal["PENDING", "VERIFIED", "WARNING", "FAILED", "UNAVAILABLE"]
+VerificationTrustLevel = Literal[
+    "UNVERIFIED",
+    "SELF_VERIFIED_WEAK",
+    "SELF_VERIFIED",
+    "ADVERSARIALLY_VERIFIED",
+]
 ProverKind = Literal["sympy", "cadabra2", "lean4"]
 LLMProviderName = Literal[
     "benchmark",
@@ -265,6 +271,9 @@ class VerificationArtifact(BaseModel):
     cadabra_code: str = ""
     lean4_code: str = ""
     status: VerificationStatus = "PENDING"
+    trust_level: VerificationTrustLevel = "UNVERIFIED"
+    verification_warnings: list[str] = Field(default_factory=list)
+    adversarial_check: ProverCheckResult | None = None
     stdout: str = ""
     stderr: str = ""
     duration_ms: float = 0.0
@@ -445,10 +454,14 @@ class DualFormatReport(BaseModel):
 
     def to_combined_markdown(self) -> str:
         appendix_blocks = [
-            f"### Appendix: Final Automated Multi-Prover Verification (`{self.final_verification.status}`)\n"
+            f"### Appendix: Final Automated Multi-Prover Verification "
+            f"(`{self.final_verification.status}` · `{self.final_verification.trust_level}`)\n"
         ]
         if self.final_verification_caveat:
             appendix_blocks.append(f"> **Caveat:** {self.final_verification_caveat}\n")
+        if self.final_verification.verification_warnings:
+            warn_list = "; ".join(self.final_verification.verification_warnings)
+            appendix_blocks.append(f"> **Verification Warnings:** {warn_list}\n")
         if self.final_verification.checks:
             for chk in self.final_verification.checks:
                 lang = "lean" if chk.prover == "lean4" else "python"
@@ -472,6 +485,14 @@ class DualFormatReport(BaseModel):
                 f"**Execution Output (`{self.final_verification.status}`, "
                 f"{self.final_verification.duration_ms:.1f} ms):**\n\n"
                 f"```text\n{self.final_verification.stdout.strip() or '(no stdout)'}\n```\n"
+            )
+        if self.final_verification.adversarial_check is not None:
+            adv = self.final_verification.adversarial_check
+            appendix_blocks.append(
+                f"#### Adversarial Referee Independent Check (`{adv.status}` via `{adv.engine_used}`, "
+                f"{adv.duration_ms:.1f} ms)\n\n"
+                f"```python\n{adv.code.strip()}\n```\n\n"
+                f"```text\n{(adv.stdout or adv.stderr or '(no output)').strip()}\n```\n"
             )
 
         decorr_line = ""

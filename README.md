@@ -112,3 +112,21 @@ Every test carries exactly one category marker, and its folder must match; both 
 End-to-end runs verify the same canned benchmark derivations repeatedly, so the orchestrator's
 `run_verification_suite` calls are memoised for the test session. Tests that call the verifier directly
 (sandbox/prover tests) are unaffected; `VPI_TEST_REAL_VERIFY=1` disables the cache.
+
+## Evaluation & Ablation Harness
+
+`backend/evals/` provides a ground-truth physics benchmark suite (`6` curated cases with independent sandboxed SymPy oracles), single-model baselines (`baseline_single`, `baseline_retry`), and an ablation runner across VPI search modes (`vpi_standard`, `vpi_mcts`, `vpi_beam`, `vpi_halving`) and multi-model decorrelation presets (`vpi_mcts_decorrelated`, `vpi_mcts_ollama_ensemble`). It reports independent ground-truth pass rate, self-verification false positives (`internal_verified and not ground_truth_passed`), fallback rate, token/USD spend, and passes per dollar.
+
+```bash
+.venv/bin/python -m backend.evals --list-cases
+.venv/bin/python -m backend.evals --list-arms
+
+# Synthetic dry-run smoke check (no API keys; marked DRY-RUN in report)
+.venv/bin/python -m backend.evals --cases casimir_plates_3d --arms baseline_single
+
+# Live multi-arm ablation sweep writing eval_results.json and eval_summary.md
+.venv/bin/python -m backend.evals \
+  --provider openai --model gpt-4o \
+  --cases all --arms default \
+  --max-usd-per-run 1.00 --output-dir eval_out/
+```

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..budget import BudgetGuard, BudgetRecord
@@ -118,6 +118,7 @@ class DeliberationSession:
         requires_client_api_key: bool | None = None,
         roster: list[AgentProfile] | None = None,
         event_publisher: Callable[[str, WorldEvent], None] | None = None,
+        arxiv_fetcher: Callable[[str, int], Awaitable[list[ArxivPaper]]] | None = None,
     ) -> None:
         self.session_id = session_id or uuid.uuid4().hex[:10]
         self.owner_id = owner_id
@@ -143,6 +144,7 @@ class DeliberationSession:
         )
         self.store = store
         self._event_publisher = event_publisher
+        self._arxiv_fetcher = arxiv_fetcher
         self._suppress_persistence = False
         self._created_at: str | None = None
 

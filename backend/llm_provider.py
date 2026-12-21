@@ -438,6 +438,7 @@ class BudgetedLLMClient:
             "openai",
             "deepseek",
             "ollama",
+            "openai_compatible",
         }
 
     @property

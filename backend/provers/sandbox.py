@@ -232,25 +232,194 @@ def _handler_swallows_assertions(handler: ast.ExceptHandler) -> bool:
     return False
 
 
-def _is_trivial_assert_test(test: ast.expr) -> bool:
-    """True for tests that cannot fail: constants and self-comparisons such as `x == x`."""
-    if isinstance(test, ast.Constant):
-        return True
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], (ast.Eq, ast.LtE, ast.GtE, ast.Is))
-    ):
-        return ast.dump(test.left) == ast.dump(test.comparators[0])
+_SIMPLIFIER_CALLS = frozenset(
+    {
+        "simplify",
+        "expand",
+        "factor",
+        "trigsimp",
+        "nsimplify",
+        "cancel",
+        "ratsimp",
+        "radsimp",
+        "powsimp",
+        "together",
+        "apart",
+        "abs",
+    }
+)
+
+
+def _call_func_name(node: ast.Call) -> str:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return ""
+
+
+def _is_const_falsy(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return not bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        if isinstance(node.operand, ast.Constant):
+            return bool(node.operand.value)
     return False
+
+
+def _is_const_truthy(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _is_const_falsy(node.operand)
+    return False
+
+
+def _is_numeric_literal(node: ast.expr, target: int) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value == target
+    if isinstance(node, ast.Call) and _call_func_name(node) in {"Integer", "Rational", "Float", "Number"}:
+        if len(node.args) == 1 and isinstance(node.args[0], ast.Constant):
+            val = node.args[0].value
+            return isinstance(val, (int, float)) and not isinstance(val, bool) and val == target
+    if isinstance(node, ast.Attribute):
+        if target == 0 and node.attr == "Zero":
+            return True
+        if target == 1 and node.attr == "One":
+            return True
+    return False
+
+
+def _unwrap_simplifier(node: ast.expr) -> ast.expr:
+    cur = node
+    while isinstance(cur, ast.Call) and _call_func_name(cur) in _SIMPLIFIER_CALLS and len(cur.args) == 1:
+        cur = cur.args[0]
+    return cur
+
+
+def _is_self_difference(node: ast.expr) -> bool:
+    inner = _unwrap_simplifier(node)
+    return (
+        isinstance(inner, ast.BinOp)
+        and isinstance(inner.op, ast.Sub)
+        and ast.dump(inner.left) == ast.dump(inner.right)
+    )
+
+
+def _is_self_quotient(node: ast.expr) -> bool:
+    inner = _unwrap_simplifier(node)
+    return (
+        isinstance(inner, ast.BinOp)
+        and isinstance(inner.op, ast.Div)
+        and ast.dump(inner.left) == ast.dump(inner.right)
+    )
+
+
+def _is_trivial_assert_test(test: ast.expr) -> bool:
+    """True for syntactic tautologies that cannot meaningfully falsify a derivation."""
+    if isinstance(test, ast.Constant) or _is_const_truthy(test):
+        return True
+
+    if isinstance(test, ast.BoolOp):
+        if isinstance(test.op, ast.Or):
+            return any(_is_trivial_assert_test(v) for v in test.values)
+        if isinstance(test.op, ast.And):
+            return all(_is_trivial_assert_test(v) for v in test.values)
+
+    if isinstance(test, ast.Call) and _call_func_name(test) == "Eq" and len(test.args) == 2:
+        if ast.dump(test.args[0]) == ast.dump(test.args[1]):
+            return True
+
+    if isinstance(test, ast.Compare) and test.ops and len(test.ops) == len(test.comparators):
+        operands = [test.left, *test.comparators]
+        all_reflexive = True
+        for left, op, right in zip(operands, test.ops, operands[1:], strict=False):
+            if not (
+                isinstance(op, (ast.Eq, ast.LtE, ast.GtE, ast.Is))
+                and ast.dump(left) == ast.dump(right)
+            ):
+                all_reflexive = False
+                break
+        if all_reflexive:
+            return True
+
+        if len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
+            lhs, rhs = test.left, test.comparators[0]
+            if (_is_self_difference(lhs) and _is_numeric_literal(rhs, 0)) or (
+                _is_self_difference(rhs) and _is_numeric_literal(lhs, 0)
+            ):
+                return True
+            if (_is_self_quotient(lhs) and _is_numeric_literal(rhs, 1)) or (
+                _is_self_quotient(rhs) and _is_numeric_literal(lhs, 1)
+            ):
+                return True
+
+    return False
+
+
+def _is_empty_iterable_literal(node: ast.expr) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return len(node.elts) == 0
+    if isinstance(node, ast.Dict):
+        return len(node.keys) == 0
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value) == 0
+    return False
+
+
+def _iter_reachable_assertions(stmts: list[ast.stmt]) -> list[ast.Assert]:
+    """Return `assert` nodes reachable from module-level execution (skipping def bodies & dead branches)."""
+    found: list[ast.Assert] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assert):
+            found.append(stmt)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Function definitions are not executed unless called; ignore hidden asserts inside them.
+            continue
+        elif isinstance(stmt, ast.If):
+            if not _is_const_falsy(stmt.test):
+                found.extend(_iter_reachable_assertions(stmt.body))
+            if not _is_const_truthy(stmt.test):
+                found.extend(_iter_reachable_assertions(stmt.orelse))
+        elif isinstance(stmt, ast.While):
+            if not _is_const_falsy(stmt.test):
+                found.extend(_iter_reachable_assertions(stmt.body))
+            found.extend(_iter_reachable_assertions(stmt.orelse))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            if not _is_empty_iterable_literal(stmt.iter):
+                found.extend(_iter_reachable_assertions(stmt.body))
+            found.extend(_iter_reachable_assertions(stmt.orelse))
+        elif isinstance(stmt, ast.Try):
+            found.extend(_iter_reachable_assertions(stmt.body))
+            for handler in stmt.handlers:
+                found.extend(_iter_reachable_assertions(handler.body))
+            found.extend(_iter_reachable_assertions(stmt.orelse))
+            found.extend(_iter_reachable_assertions(stmt.finalbody))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.ClassDef)):
+            found.extend(_iter_reachable_assertions(stmt.body))
+    return found
 
 
 def _has_meaningful_assertion(tree: ast.AST) -> bool:
-    """True if the script has an `assert` that is not trivially true (`assert True`, `assert x == x`)."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assert) and not _is_trivial_assert_test(node.test):
+    """True if the script has a reachable `assert` that is not a syntactic tautology."""
+    stmts = tree.body if isinstance(tree, ast.Module) else []
+    for node in _iter_reachable_assertions(stmts):
+        if not _is_trivial_assert_test(node.test):
             return True
     return False
+
+
+def count_meaningful_assertions(code: str) -> int:
+    """Count reachable, non-tautological `assert` statements in `code` (0 on parse error)."""
+    if not code or not code.strip():
+        return 0
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError:
+        return 0
+    return sum(
+        1 for node in _iter_reachable_assertions(tree.body) if not _is_trivial_assert_test(node.test)
+    )
 
 
 # Runs inside the child interpreter (`python -I -B -c RUNNER <cpu_s> <mem_bytes>`), reading the

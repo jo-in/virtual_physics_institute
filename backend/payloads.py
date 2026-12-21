@@ -78,9 +78,16 @@ class MCTSScorePayload(_Payload):
     rationale: str = Field(default="", max_length=_MAX_TEXT)
 
 
+class AdversarialCheckSpec(_Payload):
+    target_proposal_id: str = Field(min_length=1, max_length=64)
+    rationale: str = Field(default="", max_length=_MAX_TEXT)
+    sympy_code: str = Field(min_length=1, max_length=_MAX_CODE)
+
+
 class AuditPayload(_Payload):
     fatal_flags: list[str] = Field(max_length=_MAX_LIST)
     summary: str = Field(min_length=1, max_length=_MAX_TEXT)
+    suspicious_proposal_ids: list[str] = Field(default_factory=list, max_length=_MAX_LIST)
 
 
 class BridgePayload(_Payload):
@@ -160,6 +167,34 @@ def coerce_steps(raw: Any, fallback_steps: list[dict[str, Any]]) -> list[dict[st
             except ValidationError:
                 continue
     return steps or list(fallback_steps)
+
+
+def coerce_adversarial_checks(raw: Any) -> list[dict[str, str]]:
+    """Validate optional referee-authored adversarial SymPy checks entry by entry."""
+    if not isinstance(raw, list):
+        return []
+    checks: list[dict[str, str]] = []
+    seen_targets: set[str] = set()
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            validated = AdversarialCheckSpec.model_validate(item)
+        except ValidationError:
+            continue
+        pid = validated.target_proposal_id.strip()
+        code = validated.sympy_code.strip()
+        if not pid or not code or pid in seen_targets:
+            continue
+        seen_targets.add(pid)
+        checks.append(
+            {
+                "target_proposal_id": pid,
+                "rationale": validated.rationale.strip(),
+                "sympy_code": code,
+            }
+        )
+    return checks
 
 
 def coerce_ballots(
