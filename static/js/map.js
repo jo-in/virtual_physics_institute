@@ -33,11 +33,15 @@ export function renderSpatialAvatars() {
         g.setAttribute("class", "avatar-group");
         g.dataset.look = look;
 
-        const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        circle.setAttribute("r", prof.is_scholar ? "15" : "14");
-        circle.setAttribute("fill", prof.avatar_color);
-        circle.setAttribute("stroke", prof.is_scholar ? "var(--svg-avatar-scholar-stroke)" : "var(--svg-avatar-stroke)");
-        circle.setAttribute("stroke-width", prof.is_scholar ? "2.2" : "1.8");
+        const pillW = prof.is_scholar ? 36 : 32;
+        const pillH = 19;
+        const pill = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        pill.setAttribute("x", String(-pillW / 2));
+        pill.setAttribute("y", String(-pillH / 2));
+        pill.setAttribute("width", String(pillW));
+        pill.setAttribute("height", String(pillH));
+        pill.setAttribute("rx", String(pillH / 2));
+        pill.setAttribute("fill", prof.avatar_color);
 
         const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
         text.setAttribute("class", "avatar-label");
@@ -46,7 +50,7 @@ export function renderSpatialAvatars() {
         const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
         title.textContent = `${prof.name} (${prof.role_title})`;
 
-        g.appendChild(circle);
+        g.appendChild(pill);
         g.appendChild(text);
         g.appendChild(title);
         layer.appendChild(g);

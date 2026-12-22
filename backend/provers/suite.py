@@ -13,8 +13,15 @@ from typing import Any
 from ..metrics import record_prover_run
 from ..schemas import ProverCheckResult, VerificationArtifact, VerificationStatus
 from .cadabra_prover import _resolve_cadabra_binary, run_cadabra_verification
+from .coupling import apply_verification_strength
 from .lean4_prover import _resolve_lean4_binary, run_lean4_verification
-from .sandbox import get_sympy_python, get_verifier_mode, resolve_verifier_hook
+from .sandbox import (
+    get_lean_timeout_seconds,
+    get_sympy_python,
+    get_sympy_timeout_seconds,
+    get_verifier_mode,
+    resolve_verifier_hook,
+)
 from .sympy_prover import run_sympy_check
 
 logger = logging.getLogger("backend.verifier")
@@ -48,7 +55,13 @@ def detect_prover_toolchains() -> dict[str, dict[str, Any]]:
             "native": True,
             "engine": "sympy-ast-subprocess",
             "executable": sympy_python,
-            "capabilities": ["dimensional_analysis", "asymptotic_series", "symbolic_identities"],
+            "capabilities": [
+                "dimensional_analysis",
+                "asymptotic_series",
+                "symbolic_identities",
+                "scipy_numerical_integration",
+                "mpmath_high_precision",
+            ],
         },
         "cadabra2": {
             "available": True,
@@ -86,18 +99,26 @@ def run_verification_suite(
     sympy_code: str,
     cadabra_code: str = "",
     lean4_code: str = "",
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float | None = None,
     repair_attempts: int = 0,
     patched_by: str | None = None,
 ) -> VerificationArtifact:
     """Run SymPy alongside optional Cadabra2 tensor CAS and Lean 4 / PhysLean formal proof checks."""
+    sympy_timeout = (
+        get_sympy_timeout_seconds() if timeout_seconds is None else float(timeout_seconds)
+    )
+    lean_timeout = (
+        max(sympy_timeout, get_lean_timeout_seconds())
+        if timeout_seconds is None
+        else max(float(timeout_seconds), 8.0)
+    )
     checks: list[ProverCheckResult] = [
-        run_sympy_check(sympy_code, timeout_seconds=timeout_seconds)
+        run_sympy_check(sympy_code, timeout_seconds=sympy_timeout)
     ]
     if cadabra_code and cadabra_code.strip():
-        checks.append(run_cadabra_verification(cadabra_code, timeout_seconds=timeout_seconds))
+        checks.append(run_cadabra_verification(cadabra_code, timeout_seconds=sympy_timeout))
     if lean4_code and lean4_code.strip():
-        checks.append(run_lean4_verification(lean4_code, timeout_seconds=max(timeout_seconds, 8.0)))
+        checks.append(run_lean4_verification(lean4_code, timeout_seconds=lean_timeout))
 
     for chk in checks:
         record_prover_run(chk.prover, chk.status, chk.duration_ms / 1000.0)
@@ -123,7 +144,7 @@ def run_verification_suite(
         if c.stderr
     ]
 
-    return VerificationArtifact(
+    artifact = VerificationArtifact(
         code=sympy_code,
         cadabra_code=cadabra_code,
         lean4_code=lean4_code,
@@ -135,6 +156,7 @@ def run_verification_suite(
         patched_by=patched_by,
         checks=checks,
     )
+    return apply_verification_strength(artifact)
 
 
 def get_max_concurrent_verifications() -> int:
@@ -182,7 +204,7 @@ async def run_verification_suite_async(
     sympy_code: str,
     cadabra_code: str = "",
     lean4_code: str = "",
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float | None = None,
     repair_attempts: int = 0,
     patched_by: str | None = None,
     *,

@@ -11,6 +11,7 @@ import pytest
 from backend.app import app, set_persistence_store
 from backend.orchestrator import DeliberationSession
 from backend.persistence import (
+    _FALLBACK_PROJECT_SEARCH_MODE_DDL,
     _FALLBACK_PROJECTS_DDL,
     MIGRATIONS_DIR,
     PersistenceStore,
@@ -28,6 +29,10 @@ def _client(host: str = "127.0.0.1") -> httpx.AsyncClient:
 def test_fallback_ddl_matches_migration_file() -> None:
     sql_text = (MIGRATIONS_DIR / "007_projects.sql").read_text(encoding="utf-8")
     assert _split_sql_statements(_FALLBACK_PROJECTS_DDL) == _split_sql_statements(sql_text)
+    search_mode_sql = (MIGRATIONS_DIR / "010_project_search_mode.sql").read_text(encoding="utf-8")
+    assert _split_sql_statements(_FALLBACK_PROJECT_SEARCH_MODE_DDL) == _split_sql_statements(
+        search_mode_sql
+    )
 
 
 @pytest.mark.integration
@@ -187,15 +192,26 @@ async def test_projects_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
                     "boundary_conditions": "Parallel plates",
                     "symmetries": "Translation invariance",
                     "known_constraints": "Attractive force",
+                    "search_mode": "beam_search",
                 },
             )
             assert created.status_code == 200, created.text
             project = created.json()["project"]
             assert project["title"] == "Casimir Effect"
+            assert project["search_mode"] == "beam_search"
             assert project["is_default"] is False
             pid = project["project_id"]
             listed = (await c.get("/api/projects")).json()["projects"]
             assert listed[-1]["project_id"] == pid
+
+            # Update project default search_mode via PATCH.
+            patched = await c.patch(
+                f"/api/projects/{pid}",
+                json={"search_mode": "sequential_halving"},
+            )
+            assert patched.status_code == 200, patched.text
+            assert patched.json()["project"]["search_mode"] == "sequential_halving"
+            assert (await c.patch("/api/projects/does-not-exist", json={"search_mode": "mcts"})).status_code == 404
 
             # Validation: required fields, whitespace-only, and length limits.
             invalid_payloads = [

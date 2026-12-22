@@ -13,13 +13,34 @@ NO_FORMAT_INSTRUCTION = (
 )
 
 
+def scratchpad_instruction(max_turns: int) -> str:
+    """Return optional Compute Lab scratchpad instructions when `max_turns > 0`."""
+    if max_turns <= 0:
+        return ""
+    return (
+        f"\nOptional Compute Lab Scratchpad (up to {max_turns} exploratory turns): "
+        "Before committing your final proposal JSON, you may run exploratory Python calculations "
+        "using `sympy`, `numpy`, `scipy` (no `scipy.io`/`scipy.datasets`), or `mpmath` by returning "
+        'JSON: {"action": "compute", "note": "<what you are computing>", "code": "<python with print(...)>"}. '
+        "You will receive exact sandbox stdout/stderr and can iterate before returning the final proposal JSON."
+    )
+
+
 def build_phase1_proposal_prompt(
     problem: str,
     directives: list[str],
     papers: list[ArxivPaper],
+    *,
+    max_scratchpad_turns: int = 0,
+    constraint_spec_contract: str = "",
+    methodology_instruction: str = "",
+    literature_grounding: str = "",
 ) -> str:
     """Build user prompt for isolated Phase-1 ansatz brainstorming."""
     arxiv_constraints = [f"{p.arxiv_id}: {p.constraint_text}" for p in papers]
+    lit_block = f"\n{literature_grounding}" if literature_grounding else ""
+    spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    method_block = f"\n{methodology_instruction}" if methodology_instruction else ""
     return (
         f"Problem: {problem}\n"
         f"Chair Directives: {directives}\n"
@@ -29,6 +50,10 @@ def build_phase1_proposal_prompt(
         "steps (list[{step_number, statement, latex}]), limiting_cases (list[str]), "
         "falsifiable_prediction, sympy_code, cadabra_code (optional), lean4_code (optional).\n"
         f"{NO_FORMAT_INSTRUCTION}"
+        f"{lit_block}"
+        f"{spec_block}"
+        f"{method_block}"
+        f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
 
 
@@ -53,14 +78,30 @@ def build_repair_patch_prompt(
     )
 
 
-def build_phase2_audit_prompt(audit_digest: list[dict[str, Any]]) -> str:
-    """Build user prompt for referee verification audit in Compute Lab."""
+def build_phase2_audit_prompt(
+    audit_digest: list[dict[str, Any]],
+    *,
+    literature_grounding: str = "",
+) -> str:
+    """Build user prompt for referee verification audit & independent adversarial checks in Compute Lab."""
+    lit_block = f"\n{literature_grounding}\n" if literature_grounding else "\n"
     return (
-        f"Verification Digest: {json.dumps(audit_digest)}\n"
-        "Inspect all verification statuses and prover outputs for dimensional slips, "
-        "broken symmetries, or unresolved failures. Note that UNAVAILABLE status means the check "
-        "did not run due to infrastructure outage and must not produce fatal_flags. "
-        "Return JSON: {fatal_flags (list[str]), summary (str)}."
+        f"Verification Digest: {json.dumps(audit_digest)}"
+        f"{lit_block}"
+        "Inspect every proposal's core_ansatz_latex, sympy_code, trust_level, verification_warnings, "
+        "and prover outputs for dimensional slips, sign/prefactor errors, broken symmetries, "
+        "tautological assertions, or scripts uncoupled from the claimed ansatz. "
+        "Note that UNAVAILABLE status means the check did not run due to infrastructure outage "
+        "and must not produce fatal_flags.\n"
+        "Return JSON: {\n"
+        "  fatal_flags: list[str],\n"
+        "  summary: str,\n"
+        "  suspicious_proposal_ids: list[str] (optional; VERIFIED proposals whose self-check is weak/uncoupled),\n"
+        "  adversarial_checks: list[{target_proposal_id, rationale, sympy_code}] "
+        "(optional; independent SymPy scripts with non-trivial asserts testing a VERIFIED proposal's "
+        "claimed formula, limits, or symmetries)\n"
+        "}.\n"
+        f"{NO_FORMAT_INSTRUCTION}"
     )
 
 
@@ -117,8 +158,12 @@ def build_mcts_expansion_prompt(
     node_id: str,
     branch_label: str,
     checkpoint_bb_json: str,
+    *,
+    max_scratchpad_turns: int = 0,
+    constraint_spec_contract: str = "",
 ) -> str:
     """Build user prompt for expanding a child MCTS checkpoint."""
+    spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
     return (
         f"Checkpointed Blackboard ({node_id}): {checkpoint_bb_json}\n"
         f"Parent Branch: {branch_label}\n"
@@ -126,6 +171,8 @@ def build_mcts_expansion_prompt(
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}"
+        f"{spec_block}"
+        f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
 
 
@@ -133,12 +180,80 @@ def build_mcts_fork_prompt(
     parent_node_id: str,
     checkpoint_bb_json: str,
     directive_note: str,
+    *,
+    max_scratchpad_turns: int = 0,
+    constraint_spec_contract: str = "",
 ) -> str:
     """Build user prompt for manually forking an MCTS checkpoint."""
+    spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
     return (
         f"Restored Checkpoint ({parent_node_id}): {checkpoint_bb_json}\n"
         f"Fork Directive: {directive_note}\n"
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}"
+        f"{spec_block}"
+        f"{scratchpad_instruction(max_scratchpad_turns)}"
+    )
+
+
+def build_beam_expansion_prompt(
+    parent_proposal_id: str,
+    parent_title: str,
+    depth: int,
+    beam_width: int,
+    checkpoint_bb_json: str,
+    sibling_summaries: list[str],
+    *,
+    max_scratchpad_turns: int = 0,
+    constraint_spec_contract: str = "",
+) -> str:
+    """Build user prompt for expanding a surviving branch in verifier-guided Beam Search."""
+    siblings_note = (
+        f"Competing Beam Branches (differentiate your refinement from these): {sibling_summaries}\n"
+        if sibling_summaries
+        else ""
+    )
+    spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    return (
+        f"Checkpointed Blackboard: {checkpoint_bb_json}\n"
+        f"Beam Depth {depth} (width={beam_width}) — Expanding {parent_proposal_id}: {parent_title}\n"
+        f"{siblings_note}"
+        "Refine this derivation, resolve open critiques, and strengthen its symbolic/formal proof. "
+        "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
+        "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
+        f"{NO_FORMAT_INSTRUCTION}"
+        f"{spec_block}"
+        f"{scratchpad_instruction(max_scratchpad_turns)}"
+    )
+
+
+def build_halving_refinement_prompt(
+    proposal_id: str,
+    title: str,
+    round_number: int,
+    survivors_target: int,
+    checkpoint_bb_json: str,
+    *,
+    max_scratchpad_turns: int = 0,
+    constraint_spec_contract: str = "",
+) -> str:
+    """Build user prompt for an escalating-fidelity Sequential Halving refinement round."""
+    fidelity = (
+        "SymPy dimensional & asymptotic stress-test"
+        if round_number == 1
+        else "deep multi-prover (SymPy + Cadabra2 + Lean 4) formalization & critique resolution"
+    )
+    spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    return (
+        f"Checkpointed Blackboard: {checkpoint_bb_json}\n"
+        f"Sequential Halving Round {round_number} (advancing top {survivors_target}) — "
+        f"Target {proposal_id}: {title}\n"
+        f"Focus ({fidelity}): tighten derivations, address open objections, and eliminate any "
+        "sign, dimensional, or limiting-case flaws so this branch survives elimination. "
+        "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
+        "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
+        f"{NO_FORMAT_INSTRUCTION}"
+        f"{spec_block}"
+        f"{scratchpad_instruction(max_scratchpad_turns)}"
     )

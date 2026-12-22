@@ -11,15 +11,15 @@ Virtual Physics Institute is a multi-agent theoretical and observational physics
 
 ## Repository Layout
 
-- `backend/` — FastAPI routes, auth/OIDC (`auth_sessions.py`, `oidc.py`, `security.py`), LLM router (`llm_provider.py`), persistence (`persistence.py`), scenarios (`scenarios.py`), schemas (`schemas.py`), and background worker (`worker.py`).
-- `backend/orchestrator/` — 5-phase deliberation loop (`phases.py`, `session.py`), MCTS runner (`mcts_runner.py`), prompts (`prompts.py`), roles (`roles.py`), and report fallback (`report_fallback.py`).
-- `backend/provers/` — Verifier suite (`suite.py`), local/container sandbox (`sandbox.py`), remote sandbox client (`remote_client.py`), and SymPy/Lean4/Cadabra provers.
+- `backend/` — FastAPI routes (`app.py`), auth/OIDC (`auth_sessions.py`, `oidc.py`, `security.py`), LLM router (`llm_provider.py`), persistence (`persistence.py`), URL/arXiv paper resolver & LaTeX extractor (`paper_resolver.py`, `latex_extractor.py`), verified lemma DAG (`lemma_graph.py`), scenarios (`scenarios.py`), schemas (`schemas.py`), evals harness (`evals/`), and background worker (`worker.py`).
+- `backend/orchestrator/` — 5-phase deliberation loop (`phases.py`, `session.py`), Phase 0 constraint specs (`constraint_spec.py`), cross-method triangulation (`triangulation.py`), MCTS & pluggable search runners (`mcts_runner.py`, `search_runners.py`), prompts (`prompts.py`), roles (`roles.py`), and report fallback (`report_fallback.py`).
+- `backend/provers/` — Verifier suite (`suite.py`), local/container sandbox (`sandbox.py`), formula-coupling & trust provenance (`coupling.py`), interactive Compute Lab scratchpad REPL (`scratchpad.py`), remote sandbox client (`remote_client.py`), and SymPy/Lean4/Cadabra provers.
 - `sandbox_service/` — Standalone containerized verifier service (`server.py`).
 - `static/` — Frontend HTML, CSS, `theme-init.js`, `js/` ES modules, and `vendor/katex/`.
 - `migrations/` — Sequentially numbered SQL migrations (`001_*.sql` …) run automatically at startup.
 - `tests/` — `tests/unit/` (`unit`, `static` markers) and `tests/integration/` (`integration`, `e2e` markers).
 - `scripts/` — Helper scripts such as `setup_native_provers.sh`.
-- `docs/` — Architecture, authentication, deployment, security remediation, and code review docs.
+- `docs/` — Architecture, authentication, deployment, user guide, hard physics roadmap, and code review docs.
 
 ## Setup & Running Locally
 
@@ -71,14 +71,16 @@ Enforced by `tests/unit/test_frontend_assets.py` and `tests/unit/test_phase2_fro
 
 - **Authentication**: Unauthenticated loopback-only dev mode applies *only* when neither `VPI_API_TOKEN`/`VPI_API_TOKENS` nor OIDC is configured and no proxy forwarding headers are present.
 - **LLM routing & SSRF**: Custom `base_url` endpoints must pass `assert_endpoint_resolves_safely`. Server `*_API_KEY` env vars are only sent to vendor default endpoints or `VPI_ALLOWED_LLM_HOSTS`. Client-supplied API keys are never persisted. Per-request HTTP timeouts use `VPI_LLM_TIMEOUT_SECONDS` (default `120.0`, clamped `5..600`).
-- **Orchestrator quotas & errors**: Equal per-agent call quotas (`BudgetGuard`) and USD budgets are strict. Raise `PhaseExecutionError` for user-visible phase failures (triggers `pre_phase`/`pre_gen` rollback in `advance_one_phase()` and HTTP `502` on `/advance`) and `SandboxUnavailableError` for verifier sandbox outages (HTTP `503`).
-- **Verification sandbox**: Never execute untrusted or LLM-generated Python, Lean, or Cadabra code inside the API process. Always route through `backend/provers/` (`sandbox.py`, container mode, or `sandbox_service`) and never weaken AST or audit-hook restrictions.
-- **Database migrations**: Add schema or seed changes as sequentially numbered SQL files in `migrations/` that are compatible with both SQLite and PostgreSQL (see `backend/persistence.py`).
+- **Orchestrator quotas & errors**: Per-agent call quotas (`BudgetGuard`, supporting `equal` and `compute_heavy` 80/20 policies) and USD budgets are strict. Raise `PhaseExecutionError` for user-visible phase failures (triggers `pre_phase`/`pre_gen` rollback in `advance_one_phase()` and HTTP `502` on `/advance`) and `SandboxUnavailableError` for verifier sandbox outages (HTTP `503`).
+- **Verification sandbox**: Never execute untrusted or LLM-generated Python, Lean, or Cadabra code inside the API process. Always route through `backend/provers/` (`sandbox.py`, container mode, or `sandbox_service`) and never weaken AST or audit-hook restrictions. `scipy` and `mpmath` are allowed, while `scipy.io`, `scipy.datasets`, `numpy.f2py`, `numpy.ctypeslib`, and `numpy.testing` must stay blocked; keep `OPENBLAS_MAIN_FREE=1` and `VECLIB_MAXIMUM_THREADS=1` set in sandbox env and container args.
+- **arXiv LaTeX extraction**: Keep SSRF host/redirect validation and extract archives strictly in memory via `tar.extractfile()` (never `tar.extractall()` or `tar.extract()`), preserving archive and decompressed TeX size caps.
+- **Database migrations**: Add schema or seed changes as sequentially numbered SQL files in `migrations/` compatible with both SQLite and PostgreSQL, and add a verbatim-matching `_FALLBACK_*_DDL` constant registered in `backend/persistence.py::_load_migration_files()`.
 
 ## Reference Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System topology, ADRs, and module map
 - [`docs/AUTHENTICATION.md`](docs/AUTHENTICATION.md) — OIDC, opaque sessions, and service tokens
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Docker Compose, PostgreSQL, nginx, limits, and observability
-- [`docs/SECURITY_REMEDIATION.md`](docs/SECURITY_REMEDIATION.md) — Security findings and remediation status
+- [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) — End-user guide and research playbook
+- [`docs/HARD_PHYSICS_ROADMAP.md`](docs/HARD_PHYSICS_ROADMAP.md) — Phases A–C hard physics architecture roadmap (WS-1 through WS-6)
 - [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) — Tracked code quality and architecture review items

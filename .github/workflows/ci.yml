@@ -1,9 +1,5 @@
 name: CI
 
-# Lives in the project directory. GitHub only reads `.github/workflows` at the repository root, so if this
-# project stays inside a larger repo, move the file there and add `working-directory: virtual_physics_institute`
-# (or `defaults.run.working-directory`) to the jobs.
-
 on:
   push:
     branches: [main]

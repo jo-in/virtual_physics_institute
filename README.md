@@ -6,15 +6,15 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 
 1. **Customizable Role-Based Epistemic Roster & Projects:**
    - Default 6-agent roster: **Dr. Emmy Noether** (*Formal Theorist* — Chalkboard Hall), **Dr. Lev Landau** (*Computational & Lattice Specialist* — Compute Lab), **Dr. Vera Rubin** (*Phenomenologist & Observationalist* — arXiv Library), **Dr. Wolfgang Pauli** (*Adversarial Referee* — Seminar Podium), **Maya Lin ★** (*PhD Scholar, Quantum Info & Geometry* — Scholars' Commons), and **Leo Alvarez ★** (*PhD Scholar, Emergent & Non-Perturbative* — Scholars' Commons).
-   - Admins can manage custom researchers (`/api/researchers`, role assignments, soft delete, restore defaults) and top-level research **Projects** (`/api/projects`).
-2. **5-Phase Deliberation + UCT MCTS Search & Branch Forking:**
-   - Multi-generation 5-phase loop (`grounding_and_brainstorm`, `formalize_and_verify`, `adversarial_debate`, `referee_gate_and_vote`, `synthesize_and_publish`), UCT Monte Carlo Tree Search (`search_mode="mcts"` by default), checkpoint snapshots, manual branch forking, and live Chair directives.
-3. **Strict Equal Per-Agent Call Quota (`BudgetGuard`) & USD Ceilings:**
-   - Every agent receives the exact same hard call quota `B` (API range `4..250`, default `B = 25`; UI tiers `B = 5, 25, 100, 200`; `150` total calls on the default 6-agent roster). Attempts past `B` raise `QuotaExhaustedError` and are hard-blocked, alongside server-enforced USD cost ceilings (`VPI_DEFAULT_MAX_USD_BUDGET`, `VPI_MAX_USD_BUDGET`).
+   - Admins can manage custom researchers (`/api/researchers`, role assignments, soft delete, restore defaults) and top-level research **Projects** (`/api/projects`, `PATCH /api/projects/{project_id}`) with a persisted default search strategy.
+2. **5-Phase Deliberation + Pluggable Search Strategies & Branch Forking:**
+   - Multi-generation 5-phase loop (`grounding_and_brainstorm`, `formalize_and_verify`, `adversarial_debate`, `referee_gate_and_vote`, `synthesize_and_publish`) with four configurable search modes: **UCT MCTS** (`mcts`, default), **Verifier-Guided Beam Search** (`beam_search`, configurable `beam_width`), **Sequential Halving** (`sequential_halving`, successive elimination across escalating fidelity rounds), and **Linear Multi-Gen** (`standard`), plus checkpoint snapshots, manual branch forking, and live Chair directives.
+3. **Strict Per-Agent Call Quotas (`BudgetGuard`) & USD Ceilings:**
+   - Supports `equal` (default: every agent receives the exact same hard call quota `B`, API range `4..250`, default `B = 25`; UI tiers `B = 5, 25, 100, 200`) and `compute_heavy` (80/20 role-weighted allocation concentrating calls on mathematical derivation, compute, and referee roles), plus optional `skip_ste100` to conserve calls. Attempts past an agent's cap raise `QuotaExhaustedError` and are hard-blocked alongside server-enforced USD cost ceilings (`VPI_DEFAULT_MAX_USD_BUDGET`, `VPI_MAX_USD_BUDGET`).
 4. **Heterogeneous Multi-LLM Routing & Decorrelation Presets:**
-   - Supports `benchmark` (keyless local simulator), `gemini`, `anthropic`, `openai`, `deepseek`, and `ollama`, with per-agent model overrides and decorrelation presets (`uniform`, `frontier_decorrelated`, `local_ollama_ensemble`, `custom_per_agent`).
-5. **Multi-Prover Verification Suite & Inner Self-Repair Loop:**
-   - Runs **SymPy** (dimensional, asymptotic, and symbolic identity checks), **Cadabra2** (native binary or SymPy tensor bridge), and **Lean 4 / PhysLean** (native `lake`/`lean` or SymPy equational kernel fallback), with PhD scholar self-repair, bounded verification concurrency (`VPI_MAX_CONCURRENT_VERIFICATIONS`, default `4`), and an optional native toolchain installer (`scripts/setup_native_provers.sh`).
+   - Supports `benchmark` (keyless local simulator), `gemini`, `anthropic`, `openai`, `deepseek`, `ollama`, and `openai_compatible` (any OpenAI-compatible proxy such as OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM via `base_url`), with per-agent model overrides and decorrelation presets (`uniform`, `frontier_decorrelated`, `reasoning_tiered`, `local_ollama_ensemble`, `custom_per_agent`).
+5. **Multi-Prover Verification, Compute REPL, Frozen Specs, Triangulation, Lemma DAGs & arXiv LaTeX Grounding:**
+   - Runs **SymPy / SciPy / mpmath** (symbolic dimensional/asymptotic checks + numerical ODE/eigenvalue/quadrature verification + interactive multi-turn Compute Lab scratchpad REPL), **Cadabra2** (native binary or SymPy tensor bridge), and **Lean 4 / PhysLean** (native `lake`/`lean` or SymPy equational kernel fallback), with hardened AST tautology/formula-coupling trust tiers (`TRIANGULATED_VERIFIED` down to `SELF_VERIFIED_WEAK`), Phase 0 frozen `PhysicsConstraintSpec` checks (`spec_pass_rate`), Cross-Method Triangulation across orthogonal tracks, Verified Lemma DAGs (`derivation_mode="lemma_dag"`), deep SSRF-safe arXiv LaTeX equation/convention extraction, PhD scholar self-repair, bounded verification concurrency (`VPI_MAX_CONCURRENT_VERIFICATIONS`, default `4`), and an optional native toolchain installer (`scripts/setup_native_provers.sh`).
 6. **Blackboard State Compression & Persistent Event Store:**
    - Compresses active equations, prover diagnostics, and unresolved objections (`compress_blackboard`), backed by SQLite (WAL) or PostgreSQL event sourcing with restart hydration and resumable SSE streaming (`Last-Event-ID`).
 7. **Dual-Format Final Deliverable:**
@@ -30,6 +30,7 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Docker Compose + PostgreSQL + nginx (TLS) + `vpi-sandbox`, cost limits, rate limits, retention and observability |
 | [`docs/KUBERNETES.md`](docs/KUBERNETES.md) | Reference manifests for Kubernetes / OpenShift (untested on a live cluster; read the constraints first) |
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Using the UI and running a research session |
+| [`docs/HARD_PHYSICS_ROADMAP.md`](docs/HARD_PHYSICS_ROADMAP.md) | Hard physics architecture roadmap (Phases A–C / WS-1 through WS-6) |
 | [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) | Tracked code quality and architecture review items |
 
 ## Quickstart
@@ -59,6 +60,7 @@ Then open `http://127.0.0.1:8090` in your browser. The default benchmark LLM eng
 | `VPI_TRUST_PROXY_HEADERS` / `VPI_FORWARDED_ALLOW_IPS` / `VPI_COOKIE_SECURE` | Set `VPI_TRUST_PROXY_HEADERS=1` behind a trusted reverse proxy so rate limiters read `X-Forwarded-For` / `X-Real-IP`, with `VPI_FORWARDED_ALLOW_IPS` narrowing which proxy IPs uvicorn trusts (default `127.0.0.1` in `Dockerfile`, nginx's IP in `docker-compose.yml`). `VPI_COOKIE_SECURE` (`auto|true|false`; `auto` for the app, `true` in `docker-compose.yml`) forces `Secure` cookies and emits `Strict-Transport-Security` when `true` or HTTPS. |
 | `VPI_VERIFIER_MODE` | Verification isolation mode: `remote` (production default when `VPI_ENV=production`, delegating to the standalone `vpi-sandbox` service via `VPI_VERIFIER_URL` and `VPI_SANDBOX_AUTH_TOKEN` / `VPI_SANDBOX_AUTH_TOKEN_FILE`, requiring `https://` unless `VPI_ALLOW_INSECURE_VERIFIER_URL=1` on an internal network, with optional mTLS `VPI_VERIFIER_CA_BUNDLE` / `VPI_VERIFIER_CLIENT_CERT` / `VPI_VERIFIER_CLIENT_KEY` and circuit breaker `VPI_SANDBOX_BREAKER_THRESHOLD`), `subprocess` (local-dev default; disallowed in production unless break-glass `VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1` is set), or `container` (deprecated). |
 | `VPI_MAX_CONCURRENT_VERIFICATIONS` / `VPI_SESSION_RETENTION_DAYS` | `VPI_MAX_CONCURRENT_VERIFICATIONS` bounds concurrent verification suites (default `4`). `VPI_SESSION_RETENTION_DAYS` enables automatic pruning of old sessions after N days (disabled by default; `30` in `docker-compose.yml`). |
+| `VPI_SYMPY_TIMEOUT_SECONDS` / `VPI_NUMERIC_TIMEOUT_SECONDS` / `VPI_LEAN_TIMEOUT_SECONDS` | Configurable per-prover sandbox execution timeouts (defaults `15` s for SymPy, `30` s for numerical/REPL checks, `45` s for Lean 4). |
 
 In local `subprocess` mode and inside the `vpi-sandbox` service (`Dockerfile.sandbox` / `sandbox_service/`), verification scripts execute in a locked-down subprocess (AST pre-filter, isolated interpreter, scratch cwd, scrubbed env, CPU/file-size rlimits, and an audit hook that blocks process spawning, networking, file writes, and reads outside the interpreter paths). The Lean 4 "equational kernel" fallback is a SymPy identity check, **not** a Lean proof; it is labelled as such in reports.
 
@@ -112,3 +114,22 @@ Every test carries exactly one category marker, and its folder must match; both 
 End-to-end runs verify the same canned benchmark derivations repeatedly, so the orchestrator's
 `run_verification_suite` calls are memoised for the test session. Tests that call the verifier directly
 (sandbox/prover tests) are unaffected; `VPI_TEST_REAL_VERIFY=1` disables the cache.
+
+## Evaluation & Ablation Harness
+
+`backend/evals/` provides a 15-case ground-truth physics benchmark ladder (`6` foundational + `9` hard cases across `tier1_quals`, `tier2_arxiv`, and `tier3_numeric` with independent sandboxed SymPy/SciPy/mpmath oracles), single-model baselines (`baseline_single`, `baseline_retry`), and an ablation runner across VPI search modes (`vpi_standard`, `vpi_mcts`, `vpi_mcts_no_repl`, `vpi_beam`, `vpi_halving`, `vpi_phase0_compute_heavy`, `vpi_phase_b_full`, `vpi_lemma_dag`, `vpi_phase_c_full`) and multi-model decorrelation presets (`vpi_mcts_decorrelated`, `vpi_mcts_ollama_ensemble`). It reports independent ground-truth pass rate, self-verification false positives (`internal_verified and not ground_truth_passed`), fallback rate, token/USD spend, and passes per dollar.
+
+```bash
+.venv/bin/python -m backend.evals --list-cases
+.venv/bin/python -m backend.evals --list-cases --tier hard
+.venv/bin/python -m backend.evals --list-arms
+
+# Synthetic dry-run smoke check (no API keys; marked DRY-RUN in report)
+.venv/bin/python -m backend.evals --cases casimir_plates_3d --arms baseline_single
+
+# Live multi-arm ablation sweep on hard tiers writing eval_results.json and eval_summary.md
+.venv/bin/python -m backend.evals \
+  --provider openai --model gpt-4o \
+  --tier hard --arms baseline_single,baseline_retry,vpi_mcts,vpi_phase0_compute_heavy \
+  --max-usd-per-run 1.00 --output-dir eval_out/
+```

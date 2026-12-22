@@ -118,3 +118,51 @@ def test_sse_client_dedupes_by_seq_and_stops_reconnecting_after_terminal_event()
     assert "if (ev.seq <= state.lastEventSeq) return;" in js
     assert "state.lastEventSeq = ev.seq;" in js
     assert 'ev.event_type === "session_failed"' in js and "es.close();" in js
+
+
+@pytest.mark.static
+def test_phase_abc_ui_controls_sse_and_extraction_handlers_wired() -> None:
+    html = (STATIC / "index.html").read_text()
+    main_js = (JS_DIR / "main.js").read_text()
+    sse_js = (JS_DIR / "sse.js").read_text()
+    chalkboard_js = (JS_DIR / "chalkboard.js").read_text()
+
+    assert 'value="reasoning_tiered"' in html
+    for elem_id in (
+        "budget-policy-select",
+        "derivation-mode-select",
+        "scratchpad-turns-input",
+        "phase0-spec-toggle",
+        "triangulation-toggle",
+        "skip-ste100-toggle",
+        "constraint-spec-panel",
+        "triangulation-panel",
+        "lemma-graph-panel",
+        "scratchpad-console",
+    ):
+        assert f'id="{elem_id}"' in html, f"missing #{elem_id} in static/index.html"
+
+    for payload_key in (
+        "budget_policy",
+        "derivation_mode",
+        "max_scratchpad_turns",
+        "enable_phase0_spec",
+        "enable_triangulation",
+        "skip_ste100",
+    ):
+        assert payload_key in main_js, f"missing {payload_key} in static/js/main.js"
+
+    for ev_name in (
+        "constraint_spec_frozen",
+        "triangulation_completed",
+        "lemma_graph_planned",
+        "lemma_verified",
+        "scratchpad_executed",
+        "adversarial_verification_completed",
+    ):
+        assert f'case "{ev_name}"' in sse_js, f"missing SSE handler for {ev_name}"
+
+    assert "data-inspect-extraction=" in chalkboard_js
+    assert "data-extract-latex=" in chalkboard_js
+    assert 'closest("[data-inspect-extraction]")' in main_js
+    assert 'closest("[data-extract-latex]")' in main_js

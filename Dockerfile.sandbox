@@ -35,13 +35,14 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     HOME=/tmp \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    OPENBLAS_MAIN_FREE=1 \
     OPENBLAS_NUM_THREADS=1 \
     OMP_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
     NUMEXPR_NUM_THREADS=1
 
 # Build-time verification checks
-RUN python -c "import backend.provers, sandbox_service.server"
+RUN python -c "import scipy, mpmath, backend.provers, sandbox_service.server"
 RUN python -c "import importlib.util as u, sys; sys.exit(1 if u.find_spec('httpx') or u.find_spec('fastapi') or u.find_spec('dotenv') else 0)"
 RUN python3 --version
 
@@ -54,9 +55,25 @@ CMD ["python", "-m", "sandbox_service"]
 
 FROM sympy AS full
 
+ARG INSTALL_LEAN4=0
+ARG INSTALL_CADABRA2=0
+
 USER root
 # Pre-compile read-only PhysLean / Cadabra environment when target is full
 RUN mkdir -p /opt/physlean && chmod -R a+rX /opt/physlean
+
+RUN if [ "${INSTALL_LEAN4}" = "1" ]; then \
+      curl -sSf https://elan.lean-lang.org/elan-init.sh | ELAN_HOME=/opt/elan sh -s -- -y --no-modify-path && \
+      chmod -R a+rX /opt/elan; \
+    fi
+
+RUN if [ "${INSTALL_CADABRA2}" = "1" ]; then \
+      microdnf install -y cadabra2 && microdnf clean all || \
+      echo "Note: cadabra2 not available in default UBI repos; install from source or custom repo"; \
+    fi
+
+ENV PHYSLEAN_PROJECT_DIR=/opt/physlean \
+    PATH="/opt/elan/bin:${PATH}"
 
 USER 65532:65532
 WORKDIR /tmp

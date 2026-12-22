@@ -30,15 +30,46 @@ class PhaseId(str, Enum):
 
 
 VerificationStatus = Literal["PENDING", "VERIFIED", "WARNING", "FAILED", "UNAVAILABLE"]
+VerificationTrustLevel = Literal[
+    "UNVERIFIED",
+    "SELF_VERIFIED_WEAK",
+    "SELF_VERIFIED",
+    "ADVERSARIALLY_VERIFIED",
+    "TRIANGULATED_VERIFIED",
+]
+MethodologyTrack = Literal[
+    "analytical_perturbative",
+    "orthogonal_formalism",
+    "direct_numerical",
+    "wildcard_synthesis",
+]
+DerivationMode = Literal["monolithic", "lemma_dag"]
+BudgetPolicy = Literal["equal", "compute_heavy"]
+SpecCheckCategory = Literal[
+    "dimensional",
+    "symmetry",
+    "limit",
+    "positivity_causality",
+    "empirical_bound",
+]
 ProverKind = Literal["sympy", "cadabra2", "lean4"]
-LLMProviderName = Literal["benchmark", "gemini", "anthropic", "openai", "deepseek", "ollama"]
+LLMProviderName = Literal[
+    "benchmark",
+    "gemini",
+    "anthropic",
+    "openai",
+    "deepseek",
+    "ollama",
+    "openai_compatible",
+]
 DecorrelationPresetName = Literal[
     "uniform",
     "frontier_decorrelated",
+    "reasoning_tiered",
     "local_ollama_ensemble",
     "custom_per_agent",
 ]
-SearchMode = Literal["mcts", "standard"]
+SearchMode = Literal["mcts", "beam_search", "sequential_halving", "standard"]
 ResearcherRole = Literal[
     "proposer",
     "formal_theorist",
@@ -88,6 +119,7 @@ class Project(BaseModel):
     boundary_conditions: str = ""
     symmetries: str = ""
     known_constraints: str = ""
+    search_mode: SearchMode = "mcts"
     is_default: bool = False
     created_at: str = ""
     updated_at: str = ""
@@ -103,6 +135,13 @@ class CreateProjectRequest(BaseModel):
     boundary_conditions: str = Field(default="", max_length=750)
     symmetries: str = Field(default="", max_length=750)
     known_constraints: str = Field(default="", max_length=750)
+    search_mode: SearchMode = "mcts"
+
+
+class UpdateProjectRequest(BaseModel):
+    """Update mutable project configuration (currently default search strategy)."""
+
+    search_mode: SearchMode
 
 
 DEFAULT_ROSTER: list[AgentProfile] = [
@@ -209,11 +248,23 @@ class ArxivPaper(BaseModel):
     # Curated entries carry a hand-written constraint; live arXiv results leave this empty.
     key_constraint: str = ""
     url: str
+    reference_id: str = ""
+    user_added: bool = False
 
     @property
     def constraint_text(self) -> str:
         """Text to pin on the blackboard: the curated constraint, else a truncated abstract."""
         return self.key_constraint or self.summary[:180]
+
+
+class AddReferenceRequest(BaseModel):
+    """Pin a research paper to a project (and optionally an active session) by URL."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    url: str = Field(min_length=8, max_length=2048)
+    key_constraint: str = Field(default="", max_length=500)
+    session_id: str | None = Field(default=None, max_length=32)
 
 
 class DerivationStep(BaseModel):
@@ -232,11 +283,30 @@ class ProverCheckResult(BaseModel):
     duration_ms: float = 0.0
 
 
+class SpecCheckResult(BaseModel):
+    """Outcome of a single frozen Phase 0 PhysicsConstraintSpec check."""
+
+    name: str
+    category: SpecCheckCategory = "limit"
+    required: bool = True
+    passed: bool
+    status: VerificationStatus = "PENDING"
+    detail: str = ""
+    duration_ms: float = 0.0
+
+
 class VerificationArtifact(BaseModel):
     code: str
     cadabra_code: str = ""
     lean4_code: str = ""
     status: VerificationStatus = "PENDING"
+    trust_level: VerificationTrustLevel = "UNVERIFIED"
+    verification_warnings: list[str] = Field(default_factory=list)
+    adversarial_check: ProverCheckResult | None = None
+    spec_pass_rate: float | None = None
+    spec_checks_passed: int = 0
+    spec_checks_total: int = 0
+    spec_check_results: list[SpecCheckResult] = Field(default_factory=list)
     stdout: str = ""
     stderr: str = ""
     duration_ms: float = 0.0
@@ -252,6 +322,7 @@ class Proposal(BaseModel):
     author_name: str
     is_wildcard_scholar: bool = False
     generation: int = 1
+    methodology_track: str = ""
     physical_regime: str
     assumptions: list[str]
     core_ansatz_latex: str
@@ -262,6 +333,30 @@ class Proposal(BaseModel):
     pruned: bool = False
     referee_gate_penalty: float = 0.0
     average_score: float = 0.0
+
+
+class TriangulationPairResult(BaseModel):
+    """Cross-method agreement check outcome between two proposals from distinct methodologies."""
+
+    proposal_a_id: str
+    proposal_b_id: str
+    track_a: str = ""
+    track_b: str = ""
+    method: Literal["symbolic", "numeric", "skipped"]
+    agreed: bool
+    max_rel_error: float | None = None
+    detail: str = ""
+    duration_ms: float = 0.0
+
+
+class TriangulationSummary(BaseModel):
+    """Aggregated cross-method triangulation results across surviving proposals."""
+
+    triangulated_proposal_ids: list[str] = Field(default_factory=list)
+    discrepancy_pairs: list[TriangulationPairResult] = Field(default_factory=list)
+    pairs: list[TriangulationPairResult] = Field(default_factory=list)
+    agreement_count: int = 0
+    disagreement_count: int = 0
 
 
 class StepCritique(BaseModel):
@@ -312,6 +407,7 @@ DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "openai": "gpt-4o",
     "deepseek": "deepseek-reasoner",
     "ollama": "llama3.1",
+    "openai_compatible": "default",
 }
 
 
@@ -331,6 +427,12 @@ def infer_model_family(provider: str, model: str) -> str:
         return "openai-o-series"
     if "gpt" in m or p == "openai":
         return "openai-gpt"
+    if "grok" in m:
+        return "xai-grok"
+    if "command" in m:
+        return "cohere-command"
+    if "sonar" in m:
+        return "perplexity-sonar"
     if "qwen" in m or "qwq" in m:
         return "alibaba-qwen"
     if "mistral" in m or "mixtral" in m:
@@ -378,6 +480,7 @@ class LLMConfig(BaseModel):
             "model": self.effective_model(),
             "model_family": self.model_family(),
             "reasoning_effort": self.reasoning_effort,
+            "base_url": self.base_url,
         }
 
 
@@ -409,10 +512,28 @@ class DualFormatReport(BaseModel):
 
     def to_combined_markdown(self) -> str:
         appendix_blocks = [
-            f"### Appendix: Final Automated Multi-Prover Verification (`{self.final_verification.status}`)\n"
+            f"### Appendix: Final Automated Multi-Prover Verification "
+            f"(`{self.final_verification.status}` · `{self.final_verification.trust_level}`)\n"
         ]
         if self.final_verification_caveat:
             appendix_blocks.append(f"> **Caveat:** {self.final_verification_caveat}\n")
+        if self.final_verification.verification_warnings:
+            warn_list = "; ".join(self.final_verification.verification_warnings)
+            appendix_blocks.append(f"> **Verification Warnings:** {warn_list}\n")
+        if self.final_verification.spec_checks_total > 0:
+            rate = (
+                self.final_verification.spec_pass_rate
+                if self.final_verification.spec_pass_rate is not None
+                else (
+                    self.final_verification.spec_checks_passed
+                    / self.final_verification.spec_checks_total
+                )
+            )
+            appendix_blocks.append(
+                f"> **Frozen Physics Constraint Spec:** "
+                f"{self.final_verification.spec_checks_passed}/"
+                f"{self.final_verification.spec_checks_total} ({rate * 100:.1f}%)\n"
+            )
         if self.final_verification.checks:
             for chk in self.final_verification.checks:
                 lang = "lean" if chk.prover == "lean4" else "python"
@@ -436,6 +557,14 @@ class DualFormatReport(BaseModel):
                 f"**Execution Output (`{self.final_verification.status}`, "
                 f"{self.final_verification.duration_ms:.1f} ms):**\n\n"
                 f"```text\n{self.final_verification.stdout.strip() or '(no stdout)'}\n```\n"
+            )
+        if self.final_verification.adversarial_check is not None:
+            adv = self.final_verification.adversarial_check
+            appendix_blocks.append(
+                f"#### Adversarial Referee Independent Check (`{adv.status}` via `{adv.engine_used}`, "
+                f"{adv.duration_ms:.1f} ms)\n\n"
+                f"```python\n{adv.code.strip()}\n```\n\n"
+                f"```text\n{(adv.stdout or adv.stderr or '(no output)').strip()}\n```\n"
             )
 
         decorr_line = ""
@@ -498,6 +627,14 @@ class CreateSessionRequest(BaseModel):
     max_generations: int = Field(default=3, ge=1, le=10)
     search_mode: SearchMode = "mcts"
     mcts_rollouts: int = Field(default=4, ge=1, le=30)
+    beam_width: int = Field(default=2, ge=1, le=6)
+    max_scratchpad_turns: int = Field(default=3, ge=0, le=6)
+    budget_policy: BudgetPolicy = "equal"
+    enable_phase0_spec: bool = False
+    constraint_spec: dict[str, Any] | None = None
+    enable_triangulation: bool = False
+    derivation_mode: DerivationMode = "monolithic"
+    skip_ste100: bool = False
     exploration_c: float = Field(default=1.14, ge=0.1, le=5.0)
     auto_run: bool = True
     max_usd_budget: float | None = Field(default=None, gt=0.0, le=1000.0)
@@ -593,7 +730,7 @@ def compress_blackboard(
                 "title": _clip(p.title),
                 "constraint": _clip(p.constraint_text),
             }
-            for p in papers[:4]
+            for p in sorted(papers, key=lambda item: not item.user_added)[:6]
         ],
         "active_proposals": [
             {

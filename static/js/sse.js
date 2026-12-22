@@ -5,13 +5,17 @@ import {
   renderAgentRoster,
   renderArxivList,
   renderChalkboardPreview,
+  renderConstraintSpecPanel,
   renderLabPreview,
   renderLeaderboard,
+  renderLemmaGraphPanel,
   renderLibraryPreview,
   renderProposals,
+  renderScratchpadConsole,
   renderSeminarPreview,
   renderSympyConsole,
   renderTeamPreview,
+  renderTriangulationPanel,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
 import { renderMctsPreview, renderMctsTree } from "./mcts.js";
@@ -69,7 +73,10 @@ export async function handleWorldEvent(ev) {
   switch (ev.event_type) {
     case "phase_changed":
       state.phase = p.phase;
-      updatePhaseStepper(p.phase);
+      updatePhaseStepper(p.phase, {
+        running: p.phase !== "completed" && p.phase !== "idle",
+        failedPhase: null,
+      });
       appendFeedItem(`Phase → ${formatPhaseName(p.phase)} (Gen ${p.generation})`, "State transition", false);
       updateLiveTicker(`Phase ${formatPhaseName(p.phase)} · Generation ${p.generation}`);
       refreshCompressedBlackboard();
@@ -122,6 +129,106 @@ export async function handleWorldEvent(ev) {
       appendFeedItem("arXiv Library Grounded", `Pinned ${state.papers.length} relevant preprints & symmetry bounds.`, false);
       break;
 
+    case "constraint_spec_frozen":
+      state.constraintSpec = p.constraint_spec || null;
+      renderConstraintSpecPanel();
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        "Phase 0 Frozen Physics Constraint Spec",
+        `${state.constraintSpec?.title || "Constraint spec"} (${(state.constraintSpec?.checks || []).length} checks)`,
+        false
+      );
+      updateLiveTicker(`Phase 0 Constraint Spec frozen (${(state.constraintSpec?.checks || []).length} checks)`);
+      break;
+
+    case "lemma_graph_planned":
+      state.lemmaGraph = p.lemma_graph || null;
+      renderLemmaGraphPanel();
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        "Verified Lemma DAG Planned",
+        `Decomposed problem into ${Object.keys(state.lemmaGraph?.nodes || {}).length} dependency-ordered lemmas.`,
+        false
+      );
+      break;
+
+    case "lemma_verified":
+      if (p.lemma_graph) state.lemmaGraph = p.lemma_graph;
+      renderLemmaGraphPanel();
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        `Lemma ${p.lemma?.lemma_id || ""} → ${p.lemma?.verification_status || "UPDATED"}`,
+        p.lemma?.title || "",
+        false
+      );
+      break;
+
+    case "scratchpad_executed":
+      state.scratchpadSteps.push(p);
+      if (state.scratchpadSteps.length > 40) {
+        state.scratchpadSteps = state.scratchpadSteps.slice(-40);
+      }
+      renderScratchpadConsole();
+      renderLabPreview();
+      markTileUnread("lab");
+      appendFeedItem(
+        `Compute REPL (${p.agent_name || p.agent_id} · turn ${p.turn}/${p.max_turns}) → ${p.status}`,
+        p.note || (p.stdout || p.stderr || "").slice(0, 160),
+        false
+      );
+      break;
+
+    case "adversarial_verification_completed": {
+      const target = state.proposals[p.proposal_id];
+      if (target && target.verification) {
+        if (p.proposal_status) target.verification.status = p.proposal_status;
+        if (p.trust_level) target.verification.trust_level = p.trust_level;
+        if (p.adversarial_check) target.verification.adversarial_check = p.adversarial_check;
+      }
+      renderProposals(state.winningProposalId);
+      renderSympyConsole();
+      renderChalkboardPreview();
+      markTileUnread("lab");
+      appendFeedItem(
+        `Referee Adversarial Check (${p.proposal_id}) → ${p.outcome || p.proposal_status}`,
+        `${p.referee_name || "Referee"}: ${p.rationale || ""}`,
+        false
+      );
+      break;
+    }
+
+    case "verification_audited":
+      appendFeedItem(
+        `Referee Audit (Gen ${p.generation || state.generation})`,
+        `${p.summary || ""} (${(p.fatal_flags || []).length} fatal flags, ${(p.suspicious_proposal_ids || []).length} flagged weak)`,
+        false
+      );
+      break;
+
+    case "triangulation_completed": {
+      state.triangulationSummary = p.triangulation || null;
+      const triIds = state.triangulationSummary?.triangulated_proposal_ids || [];
+      triIds.forEach((pid) => {
+        if (state.proposals[pid]?.verification?.status === "VERIFIED") {
+          state.proposals[pid].verification.trust_level = "TRIANGULATED_VERIFIED";
+        }
+      });
+      renderTriangulationPanel();
+      renderProposals(state.winningProposalId);
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        "Cross-Method Triangulation Completed",
+        `${state.triangulationSummary?.agreement_count || 0} agreed · ${state.triangulationSummary?.disagreement_count || 0} discrepancies · Triangulated: ${triIds.join(", ") || "none"}`,
+        false
+      );
+      updateLiveTicker(`Triangulation: ${triIds.length} corroborated, ${state.triangulationSummary?.disagreement_count || 0} discrepancies`);
+      break;
+    }
+
     case "proposal_posted":
       state.proposals[p.proposal.proposal_id] = p.proposal;
       renderProposals(state.winningProposalId);
@@ -167,6 +274,10 @@ export async function handleWorldEvent(ev) {
 
     case "session_failed":
       setCancelButtonState(false);
+      {
+        const failedPhase = p.failed_in_phase || state.phase;
+        updatePhaseStepper(failedPhase, { running: false, failedPhase });
+      }
       setLaunchError(p.reason || "Session stopped by an internal error");
       appendFeedItem(
         "⚠ Session stopped by an internal error",
@@ -179,6 +290,7 @@ export async function handleWorldEvent(ev) {
 
     case "session_cancelled":
       setCancelButtonState(false);
+      updatePhaseStepper(state.phase, { running: false });
       {
         const sBtn = document.getElementById("step-btn");
         if (sBtn && state.phase !== "completed") sBtn.disabled = false;
@@ -271,6 +383,45 @@ export async function handleWorldEvent(ev) {
       }
       break;
 
+    case "beam_search_step":
+      appendFeedItem(
+        `Beam Search Depth ${p.depth} (width=${p.beam_width})`,
+        `Expanding surviving branches: ${(p.beam_proposal_ids || []).join(", ")}`,
+        false
+      );
+      updateLiveTicker(`Beam Search depth ${p.depth} (width ${p.beam_width})`);
+      markTileUnread("mcts");
+      break;
+
+    case "beam_pruned":
+      appendFeedItem(
+        `Beam Search Depth ${p.depth} Pruned`,
+        `Kept: ${(p.kept_ids || []).join(", ") || "none"} · Pruned: ${(p.pruned_ids || []).join(", ") || "none"}`,
+        false
+      );
+      (p.pruned_ids || []).forEach((pid) => {
+        if (state.proposals[pid]) state.proposals[pid].pruned = true;
+      });
+      renderProposals(state.winningProposalId);
+      renderMctsTree();
+      markTileUnread("chalkboard");
+      break;
+
+    case "halving_round_completed":
+      appendFeedItem(
+        `Sequential Halving Round ${p.round} (${p.fidelity})`,
+        `Survivors: ${(p.survivor_ids || []).join(", ") || "none"} · Eliminated: ${(p.eliminated_ids || []).join(", ") || "none"}`,
+        false
+      );
+      (p.eliminated_ids || []).forEach((pid) => {
+        if (state.proposals[pid]) state.proposals[pid].pruned = true;
+      });
+      renderProposals(state.winningProposalId);
+      renderMctsTree();
+      updateLiveTicker(`Sequential Halving round ${p.round}: ${(p.survivor_ids || []).length} survivor(s)`);
+      markTileUnread("mcts");
+      break;
+
     case "mcts_branch_forked":
       state.mctsTree = p.tree || state.mctsTree;
       renderMctsTree();
@@ -302,6 +453,7 @@ export async function handleWorldEvent(ev) {
 
     case "session_completed":
       state.phase = "completed";
+      updatePhaseStepper("completed", { running: false, failedPhase: null });
       document.getElementById("metric-phase").textContent = "Completed ✓";
       setCancelButtonState(false);
       {

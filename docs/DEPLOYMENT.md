@@ -100,7 +100,8 @@ Browser users should sign in through OIDC; tokens are for scripts and CI. Both p
   - Resilience: Outages report `UNAVAILABLE` status, skipping LLM repair loops; consecutive outages trip the sustained-outage circuit breaker (`VPI_SANDBOX_BREAKER_THRESHOLD`, default `3`) with phase and generation rollback.
   - Observability: `vpi_sandbox_up` gauge reflects live readiness and verification outcomes; alert on `vpi_sandbox_up == 0` or `vpi_prover_runs_total{status="UNAVAILABLE"}`.
   - Break-Glass: In emergency scenarios without sandbox connectivity, `VPI_VERIFIER_MODE=subprocess` with `VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1` allows in-process fallback.
-- **Development Mode (`VPI_VERIFIER_MODE=subprocess`):** Local AST-validated SymPy with restricted builtins, AST sympification guard, scratch `HOME`, CPU/fsize rlimits, and audit hook containment.
+- **Development Mode (`VPI_VERIFIER_MODE=subprocess`):** Local AST-validated SymPy/SciPy/mpmath with restricted builtins, AST sympification guard, scratch `HOME`, CPU/fsize rlimits, and audit hook containment.
+- **Timeouts & Native Prover Toolchains:** Configure per-prover timeouts with `VPI_SYMPY_TIMEOUT_SECONDS` (default `15`), `VPI_NUMERIC_TIMEOUT_SECONDS` (default `30`), and `VPI_LEAN_TIMEOUT_SECONDS` (default `45`). To bundle native Lean 4 / PhysLean or Cadabra2 into `vpi-sandbox`, build the `full` stage of `Dockerfile.sandbox` (`--target full --build-arg INSTALL_LEAN4=1 --build-arg INSTALL_CADABRA2=1`) and point `PHYSLEAN_PROJECT_DIR` (default `/opt/physlean`) to the Lake project directory.
 - **Deprecated Container Mode (`VPI_VERIFIER_MODE=container`):** Single-container CLI invocation, superseded by `remote` mode.
 
 ---
@@ -132,9 +133,9 @@ When `VPI_REDIS_URL` is set, rate limits are shared across replicas through Redi
 
 ---
 
-## 6. Monorepo CI Note
+## 6. CI Workflow
 
-The workflow definition lives at `.github/workflows/ci.yml` inside `virtual_physics_institute/`. GitHub only reads workflows at the repository root, so a copy with `defaults.run.working-directory: virtual_physics_institute` and path filters lives at `<repo-root>/.github/workflows/vpi-ci.yml`; keep the two in sync.
+The CI workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) at the repository root.
 
 ---
 

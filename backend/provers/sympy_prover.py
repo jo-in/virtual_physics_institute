@@ -6,17 +6,26 @@ from ..schemas import ProverCheckResult, VerificationArtifact
 from .sandbox import (
     UnsafeVerificationCodeError,
     _execute_python_sandbox,
+    get_sympy_timeout_seconds,
     get_verifier_mode,
     resolve_verifier_hook,
     validate_verification_ast,
 )
 
 
-def run_sympy_check(code: str, timeout_seconds: float = 5.0) -> ProverCheckResult:
-    """Execute a SymPy verification script inside the AST-validated Python sandbox."""
+def run_sympy_check(
+    code: str,
+    timeout_seconds: float | None = None,
+    *,
+    require_assertion: bool = True,
+) -> ProverCheckResult:
+    """Execute a SymPy/NumPy/SciPy/mpmath script inside the AST-validated Python sandbox."""
+    effective_timeout = (
+        get_sympy_timeout_seconds() if timeout_seconds is None else float(timeout_seconds)
+    )
     validator = resolve_verifier_hook("validate_verification_ast", validate_verification_ast)
     try:
-        validator(code, require_assertion=True)
+        validator(code, require_assertion=require_assertion)
     except UnsafeVerificationCodeError as exc:
         return ProverCheckResult(
             prover="sympy",
@@ -47,8 +56,8 @@ def run_sympy_check(code: str, timeout_seconds: float = 5.0) -> ProverCheckResul
         return run_remote_verification(
             "sympy",
             code,
-            timeout_seconds=timeout_seconds,
-            require_assertion=True,
+            timeout_seconds=effective_timeout,
+            require_assertion=require_assertion,
         )
 
     return _execute_python_sandbox(
@@ -56,19 +65,19 @@ def run_sympy_check(code: str, timeout_seconds: float = 5.0) -> ProverCheckResul
         prover="sympy",
         engine_used="sympy-ast-subprocess",
         display_code=code,
-        timeout_seconds=timeout_seconds,
-        require_assertion=True,
+        timeout_seconds=effective_timeout,
+        require_assertion=require_assertion,
     )
 
 
 def run_sympy_verification(
     code: str,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float | None = None,
     repair_attempts: int = 0,
     patched_by: str | None = None,
 ) -> VerificationArtifact:
     """Backward-compatible single-prover SymPy wrapper."""
-    chk = run_sympy_check(code, timeout_seconds=timeout_seconds)
+    chk = run_sympy_check(code, timeout_seconds=timeout_seconds, require_assertion=True)
     return VerificationArtifact(
         code=code,
         status=chk.status,

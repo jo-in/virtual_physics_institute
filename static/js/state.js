@@ -2,24 +2,24 @@
 
 export const ROOM_SLOTS = {
   library: [
-    { x: 58, y: 95 }, { x: 100, y: 95 }, { x: 142, y: 95 },
-    { x: 58, y: 122 }, { x: 100, y: 122 }, { x: 142, y: 122 },
+    { x: 60, y: 92 }, { x: 104, y: 92 }, { x: 148, y: 92 },
+    { x: 60, y: 118 }, { x: 104, y: 118 }, { x: 148, y: 118 },
   ],
   chalkboard: [
-    { x: 330, y: 95 }, { x: 372, y: 95 }, { x: 414, y: 95 },
-    { x: 330, y: 122 }, { x: 372, y: 122 }, { x: 414, y: 122 },
+    { x: 352, y: 92 }, { x: 396, y: 92 }, { x: 440, y: 92 },
+    { x: 352, y: 118 }, { x: 396, y: 118 }, { x: 440, y: 118 },
   ],
   scholars_commons: [
-    { x: 215, y: 210 }, { x: 285, y: 210 }, { x: 250, y: 210 },
-    { x: 195, y: 210 }, { x: 305, y: 210 }, { x: 250, y: 198 },
+    { x: 215, y: 230 }, { x: 285, y: 230 }, { x: 250, y: 230 },
+    { x: 195, y: 230 }, { x: 305, y: 230 }, { x: 250, y: 216 },
   ],
   compute_lab: [
-    { x: 58, y: 318 }, { x: 100, y: 318 }, { x: 142, y: 318 },
-    { x: 58, y: 345 }, { x: 100, y: 345 }, { x: 142, y: 345 },
+    { x: 60, y: 356 }, { x: 104, y: 356 }, { x: 148, y: 356 },
+    { x: 60, y: 382 }, { x: 104, y: 382 }, { x: 148, y: 382 },
   ],
   podium: [
-    { x: 330, y: 318 }, { x: 372, y: 318 }, { x: 414, y: 318 },
-    { x: 330, y: 345 }, { x: 372, y: 345 }, { x: 414, y: 345 },
+    { x: 352, y: 356 }, { x: 396, y: 356 }, { x: 440, y: 356 },
+    { x: 352, y: 382 }, { x: 396, y: 382 }, { x: 440, y: 382 },
   ],
 };
 
@@ -55,6 +55,7 @@ export const state = {
   provers: {},
   savedSessions: [],
   rosterList: [],
+  projectReferences: [],
   sessionId: null,
   eventSource: null,
   eventCount: 0,
@@ -65,9 +66,17 @@ export const state = {
   critiques: [],
   leaderboard: [],
   winningProposalId: null,
+  constraintSpec: null,
+  triangulationSummary: null,
+  lemmaGraph: null,
+  scratchpadSteps: [],
+  referenceExtractions: {},
+  openExtractions: {},
   mctsTree: { total_nodes: 0, nodes: [], best_node_id: null },
   report: null,
   phase: "idle",
+  phaseRunning: false,
+  failedPhase: null,
   generation: 1,
   budgetPerAgent: 25,
   totalCallsUsed: 0,
@@ -107,6 +116,16 @@ export function renderHeaderProject() {
   }
 }
 
+export function formatSearchMode(mode) {
+  const labels = {
+    mcts: "UCT MCTS",
+    beam_search: "Beam Search",
+    sequential_halving: "Sequential Halving",
+    standard: "Linear Multi-Gen",
+  };
+  return labels[mode] || mode || "UCT MCTS";
+}
+
 export function renderProjectsList() {
   const container = document.getElementById("projects-list");
   if (!container) return;
@@ -114,9 +133,22 @@ export function renderProjectsList() {
     container.innerHTML = '<p class="empty-hint">No projects yet. Create one to get started.</p>';
     return;
   }
+  const modeOptions = [
+    ["mcts", "UCT MCTS Tree"],
+    ["beam_search", "Beam Search"],
+    ["sequential_halving", "Sequential Halving"],
+    ["standard", "Linear Multi-Gen"],
+  ];
   container.innerHTML = state.projects
     .map((p) => {
       const active = p.project_id === state.activeProjectId;
+      const mode = p.search_mode || "mcts";
+      const optsHtml = modeOptions
+        .map(
+          ([val, label]) =>
+            `<option value="${val}"${mode === val ? " selected" : ""}>${escapeHtml(label)}</option>`
+        )
+        .join("");
       return `
       <div class="saved-session-card project-card ${active ? "active" : ""}">
         <div style="min-width:0;flex:1;">
@@ -127,11 +159,16 @@ export function renderProjectsList() {
           </div>
           <div class="subtitle project-excerpt">${escapeHtml(p.core_question)}</div>
         </div>
-        ${
-          active
-            ? ""
-            : `<button type="button" class="btn btn-secondary" data-switch-project="${escapeHtml(p.project_id)}">Open →</button>`
-        }
+        <div class="row-inline" style="gap:8px;align-items:center;flex-shrink:0;">
+          <select class="project-search-select" data-project-search-mode="${escapeHtml(p.project_id)}" aria-label="Default search strategy for ${escapeHtml(p.title)}">
+            ${optsHtml}
+          </select>
+          ${
+            active
+              ? ""
+              : `<button type="button" class="btn btn-secondary" data-switch-project="${escapeHtml(p.project_id)}">Open →</button>`
+          }
+        </div>
       </div>`;
     })
     .join("");
@@ -261,15 +298,31 @@ export function renderMarkdownToHtml(md) {
   return html;
 }
 
-export function updatePhaseStepper(phase) {
+export function updatePhaseStepper(phase, opts = {}) {
+  if (phase === "idle" || phase === "completed") {
+    state.phaseRunning = false;
+    state.failedPhase = null;
+  } else {
+    if ("running" in opts) state.phaseRunning = Boolean(opts.running);
+    if ("failedPhase" in opts) state.failedPhase = opts.failedPhase || null;
+  }
   const mEl = document.getElementById("metric-phase");
   if (mEl) mEl.textContent = formatPhaseName(phase);
   const currentIdx = PHASE_ORDER.indexOf(phase);
   document.querySelectorAll(".phase-step").forEach((el) => {
     const idx = PHASE_ORDER.indexOf(el.dataset.phase);
-    el.classList.remove("active", "done");
-    if (idx === currentIdx) el.classList.add("active");
-    else if (currentIdx > idx || phase === "completed") el.classList.add("done");
+    el.classList.remove("active", "done", "running", "failed");
+    el.removeAttribute("aria-current");
+    if (state.failedPhase && el.dataset.phase === state.failedPhase) {
+      el.classList.add("failed");
+      el.setAttribute("aria-current", "step");
+    } else if (idx === currentIdx) {
+      el.classList.add("active");
+      if (state.phaseRunning) el.classList.add("running");
+      el.setAttribute("aria-current", "step");
+    } else if (currentIdx > idx || phase === "completed") {
+      el.classList.add("done");
+    }
   });
 }
 
@@ -323,9 +376,27 @@ export function renderLaunchPreview() {
   const el = document.getElementById("preview-launch");
   if (!el) return;
   const budget = document.getElementById("budget-input")?.value || state.budgetPerAgent || 25;
-  const mode = document.getElementById("search-mode-select")?.value === "standard" ? "Linear Multi-Gen" : "UCT MCTS";
+  const rawMode = document.getElementById("search-mode-select")?.value || "mcts";
+  const modeLabel = formatSearchMode(rawMode);
   const rollouts = document.getElementById("mcts-rollouts-input")?.value || 3;
-  const prov = document.getElementById("provider-select")?.value || "benchmark";
+  const beamWidth = document.getElementById("beam-width-input")?.value || 2;
+  const modeDetail =
+    rawMode === "mcts"
+      ? ` · ${escapeHtml(rollouts)} rollouts`
+      : rawMode === "beam_search"
+        ? ` · width ${escapeHtml(beamWidth)}`
+        : "";
+  const rawProv = document.getElementById("provider-select")?.value || "benchmark";
+  const prov = rawProv === "openai_compatible" ? "OpenAI-Compatible" : rawProv;
+  const budgetPolicy = document.getElementById("budget-policy-select")?.value || "equal";
+  const derivMode = document.getElementById("derivation-mode-select")?.value || "monolithic";
+  const phase0On = Boolean(document.getElementById("phase0-spec-toggle")?.checked);
+  const triOn = Boolean(document.getElementById("triangulation-toggle")?.checked);
+  const featureBadges = [];
+  if (phase0On) featureBadges.push('<span class="badge">Phase 0 Spec</span>');
+  if (triOn) featureBadges.push('<span class="badge">Triangulation</span>');
+  if (derivMode === "lemma_dag") featureBadges.push('<span class="badge">Lemma DAG</span>');
+  if (budgetPolicy === "compute_heavy") featureBadges.push('<span class="badge">Compute-Heavy</span>');
   const problem = document.getElementById("problem-input")?.value.trim() || "No active project selected — switch or create one via 📁 Projects";
   el.innerHTML = `
     <div style="font-size:14px;color:var(--text-main);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -333,8 +404,9 @@ export function renderLaunchPreview() {
     </div>
     <div class="preview-row">
       <span class="badge">B = ${escapeHtml(budget)} / agent</span>
-      <span class="badge">${escapeHtml(mode)}${mode === "UCT MCTS" ? ` · ${escapeHtml(rollouts)} rollouts` : ""}</span>
+      <span class="badge">${escapeHtml(modeLabel)}${modeDetail}</span>
       <span class="badge">Backend: ${escapeHtml(prov)}</span>
+      ${featureBadges.join("")}
       <span class="badge">${state.sessionId ? `Active: ${escapeHtml(state.sessionId)}` : "Ready to launch"}</span>
     </div>
   `;

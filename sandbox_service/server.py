@@ -104,7 +104,7 @@ def _init_security_and_auth() -> None:
 class VerifyRequestBody(BaseModel):
     prover: Literal["sympy", "cadabra2", "lean4"]
     code: str = Field(max_length=MAX_CODE_CHARS)
-    timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
+    timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     require_assertion: bool = False
 
 
@@ -202,7 +202,10 @@ async def verify_endpoint(request: Request) -> Response:
     try:
         if req.prover == "sympy":
             result = await asyncio.to_thread(
-                run_sympy_check, req.code, timeout_seconds=req.timeout_seconds
+                run_sympy_check,
+                req.code,
+                timeout_seconds=req.timeout_seconds,
+                require_assertion=req.require_assertion,
             )
         elif req.prover == "cadabra2":
             result = await asyncio.to_thread(

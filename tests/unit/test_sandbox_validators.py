@@ -94,13 +94,45 @@ def test_early_exit_and_swallowed_assertions_are_rejected(code: str) -> None:
         "import sympy\nx = sympy.Symbol('x')\nassert x == x",
         "assert 1 + 1 == 1 + 1",
         "x = 3\nassert x <= x",
+        "import sympy as sp\nx = sp.Symbol('x')\nassert x - x == 0",
+        "import sympy as sp\nx = sp.Symbol('x')\nassert sp.simplify(x - x) == 0",
+        "import sympy as sp\nx = sp.Symbol('x')\nassert sp.expand(x - x) == 0",
+        "import sympy as sp\nx = sp.Symbol('x')\nassert x / x == 1",
+        "import sympy as sp\nx = sp.Symbol('x')\nassert sp.simplify(x / x) == 1",
+        "import sympy as sp\nx = sp.Symbol('x')\nassert sp.Eq(x, x)",
+        "assert not False",
+        "assert not 0",
+        "x = 3\nassert x == 0 or True",
+        "x = 3\nassert True and (x == x)",
+        "if False:\n    assert 1 == 2",
+        "while False:\n    assert 1 == 2",
+        "def unused():\n    assert 1 == 2",
     ],
 )
 @pytest.mark.unit
-def test_tautological_assertions_do_not_count(code: str) -> None:
+def test_tautological_and_unreachable_assertions_do_not_count(code: str) -> None:
     res = run_sympy_check(code)
     assert res.status == "FAILED"
     assert "assert" in res.stderr
+
+
+@pytest.mark.unit
+def test_all_preset_scenario_sympy_scripts_pass_hardened_ast_gate() -> None:
+    from backend.provers.sandbox import validate_verification_ast
+    from backend.scenarios import PRESET_SCENARIOS, get_benchmark_blueprint
+
+    for sc in PRESET_SCENARIOS:
+        bp = get_benchmark_blueprint(sc["key"], sc["problem"])
+        for prop in bp["proposals_gen1"]:
+            code = prop.get("sympy_code", "")
+            if code.strip():
+                validate_verification_ast(code, require_assertion=True)
+            patch = prop.get("repair_patch") or {}
+            if patch.get("patched_sympy_code", "").strip():
+                validate_verification_ast(patch["patched_sympy_code"], require_assertion=True)
+        g2 = bp.get("gen2_refined_proposal") or {}
+        if g2.get("sympy_code", "").strip():
+            validate_verification_ast(g2["sympy_code"], require_assertion=True)
 
 
 @pytest.mark.unit

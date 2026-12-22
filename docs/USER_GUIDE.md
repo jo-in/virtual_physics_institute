@@ -1,6 +1,6 @@
 # Virtual Physics Institute — End-User Guide & Research Playbook
 
-This guide explains how to use the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent research platform designed to investigate complex problems in theoretical, computational, and observational physics (such as Quantum Chromodynamics, General Relativity, Quantum Gravity, and Particle Phenomenology).
+This guide explains how to use the **Virtual Physics Institute** (`virtual_physics_institute/`): a tool-grounded, multi-agent research platform designed to investigate complex problems in theoretical, computational, and observational physics (such as Quantum Chromodynamics, General Relativity, Quantum Gravity, Cosmology / QCD Vacuum Dark Energy, and Particle Phenomenology).
 
 ---
 
@@ -15,10 +15,12 @@ The Virtual Physics Institute solves these challenges by combining:
 * **The Project as Top-Level Context:** Every problem definition, derivation, chalkboard state, and saved run is scoped to a specific project.
 * **A 5-Phase Evolutionary State Machine:** Replaces free-form group chat with structured, tool-gated deliberation phases.
 * **Isolated Multi-Model Brainstorming:** Prevents early anchoring by forcing theorists to work in isolation during initial proposal generation.
-* **A Tri-Prover Verification Suite (`SymPy` + `Cadabra2` + `Lean 4`):** Deterministically verifies equations in isolated sandboxes and triggers automated algebraic self-repair loops.
-* **Heterogeneous Model Decorrelation:** Eliminates shared pretraining blind spots by assigning independent model families across research roles and red-teaming referees.
+* **A Tri-Prover Verification Suite (`SymPy` / `SciPy` / `mpmath` + `Cadabra2` + `Lean 4`) & Interactive Compute REPL:** Deterministically verifies symbolic and numerical derivations in isolated sandboxes, lets agents run exploratory scratchpad calculations before committing proposals, and triggers automated algebraic self-repair loops.
+* **Phase 0 Frozen Physics Constraint Specs, Cross-Method Triangulation & Verified Lemma DAGs:** Compiles frozen executable physics specs (`spec_pass_rate`), corroborates independent derivations across orthogonal analytical/formalism/numerical tracks (`TRIANGULATED_VERIFIED`), and decomposes multi-stage derivations into dependency-ordered verified lemma graphs.
+* **Deep arXiv LaTeX Source Extraction:** Automatically parses labeled equations, conventions, and tables from pinned arXiv papers to ground Phases 0–2.
+* **Heterogeneous Model Decorrelation & Role-Tiered Reasoning:** Eliminates shared pretraining blind spots by assigning independent model families across research roles and red-teaming referees, or concentrating frontier high-effort reasoning models on math/compute/referee roles.
 * **Deterministic Referee Gating & Rubric Scoring:** Prunes mathematically disproven theories before anti-self rubric scoring.
-* **UCT Monte Carlo Tree Search (MCTS) & Checkpoint Forking:** Enables systematic exploration of mathematical solution spaces and interactive branch branching.
+* **Pluggable Search Strategies (UCT MCTS, Verifier-Guided Beam Search, Sequential Halving, Linear Multi-Gen) & Checkpoint Forking:** Enables systematic exploration of mathematical solution spaces—whether via UCT tree rollouts, fixed-width beam refinement, escalating-fidelity successive elimination, or linear generation evolution—plus interactive branch forking.
 * **Dual-Format Final Publication:** Delivers an ASD-STE100 plain-English summary for broad dissemination alongside a rigorous LaTeX manuscript with executable verification scripts.
 
 ---
@@ -50,6 +52,8 @@ The institute is modeled around five specialized rooms and six canonical researc
 ```
 
 ### Specialist Profiles
+The six profiles provided out of the box are **default starter profiles**—they are not a fixed roster. You can add custom specialist profiles or remove (soft-deactivate) existing ones in **Research Team & Models** to tailor the institute to any domain or workflow (as long as at least 2 active researchers remain, including at least 1 non-referee author), and restore the starter team at any time with one click.
+
 1. **Dr. Emmy Noether (Formal Theorist)**
    - **Location:** Chalkboard Hall.
    - **Role:** Formal theorist. Builds rigorous mathematical frameworks, verifies continuous and discrete symmetries, enforces Noether currents, Ward identities, and asymptotic limits.
@@ -69,6 +73,18 @@ The institute is modeled around five specialized rooms and six canonical researc
    - **Location:** Scholars' Commons.
    - **Role:** Cross-stage repair scholar. Formulates effective toy models, authors symbolic repair patches for broken derivations, and bridges deadlocked debates.
 
+#### How a Profile Shapes Research Activity
+Every profile's metadata directly controls both **what the agent thinks about** and **which responsibilities it takes on** during deliberation:
+- **Role Title & Specialty Description:** The agent's `Role Title` and `Specialty` are injected into its role prompt (`You are <Name>, <Role Title>. <Specialty>`), steering the physical regime, mathematical formalism, and ansätze it proposes in Phase 1 as well as the perspective it brings to critiques, repairs, search expansions, rubric ballots, and synthesis.
+- **Team Role (`role`):** Determines phase-specific duties (with automatic role fallbacks if a specialist role is omitted):
+  - Non-referee roles (`formal_theorist`, `computational`, `phenomenologist`, `proposer`, `scholar`, `repair_scholar`) author independent Phase 1 proposals and expand search branches (UCT MCTS, Beam Search, Sequential Halving).
+  - `phenomenologist` leads Phase 1 `arXiv` literature grounding and drafts Part I (ASD-STE100 plain-English report) in Phase 5.
+  - `computational` and `repair_scholar` drive Phase 2 symbolic verification and inner self-repair patches.
+  - `referee` stays independent of proposal authorship—auditing prover logs in Phase 2, leading adversarial critiques in Phase 3, scoring search branches, and signing off in Phase 5.
+  - `formal_theorist` leads multi-generation synthesis and drafts Part II (the technical LaTeX paper) in Phase 5.
+- **PhD Roaming Scholar (`is_scholar`):** Flags an agent for cross-stage wildcard interjections—lateral ansätze, algebraic rescue patches, `SYNTHESIS_IDEA` debate interventions, and cross-derivation bridges.
+- **Call Quotas & Voting:** Every active profile—starter or custom—receives an identical hard LLM call quota `B` in `equal` mode (or a role-weighted allocation in `compute_heavy` 80/20 mode) and casts independent, non-self Phase 4 rubric ballots.
+
 ---
 
 ## 3. Team Management, Model Routing & Decorrelation
@@ -83,8 +99,9 @@ To enforce genuine adversarial rigor:
 2. Select a **Decorrelation Preset** from the dropdown:
    - **Uniform Single-Backend:** All agents share one backend (standard baseline).
    - **Frontier Decorrelated:** Distributes Google Gemini, Anthropic Claude, OpenAI o-series, and DeepSeek across roles.
+   - **Role-Tiered Reasoning (`reasoning_tiered`):** Concentrates frontier high-effort reasoning models on mathematical derivation, compute, and adversarial referee roles while assigning fast/low-cost models to summarization and utility roles.
    - **Local Ollama Multi-Family:** Distributes Qwen, DeepSeek-R1, Llama, and Mistral locally without external API dependencies.
-   - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider, model name, and reasoning effort.
+   - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider (including `openai_compatible` for OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM proxies), base URL, model name, and reasoning effort. (For private/local proxy hosts, list the hostname in `VPI_ALLOWED_LLM_HOSTS`.)
 3. **Best Practice for Red-Teaming:** Ensure **Dr. Wolfgang Pauli** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `Referee: Decorrelated` when configured properly.
 
 ### Adding Custom Researchers
@@ -125,22 +142,32 @@ Vague natural-language queries produce vague responses. For deep theoretical phy
 3. **Desired Boundary Conditions:** State asymptotic domains, boundary behaviors (e.g., $R \to \infty$, $T \to 0$, $N_c \to \infty$), or horizon conditions.
 4. **Symmetries:** Enumerate exact and broken symmetries (e.g., $\mathrm{SU}(N_c)$ gauge invariance, $\mathbb{Z}_{N_c}$ center symmetry, charge conjugation $k \leftrightarrow N_c - k$, Lorentz invariance).
 5. **Known Constraints & No-Go Theorems:** Specify known limits, positive-energy theorems, unitarity bounds, or lattice/experimental data points that the derivation must reproduce.
+6. **Default Search Strategy:** Choose the default search mode for the project (`UCT MCTS Tree`, `Beam Search`, `Sequential Halving`, or `Linear Multi-Gen`).
 
 ### Switching and Creating Projects
-- **Switch Projects:** Click **📁 Projects** in the top navigation bar and click **Open →** on any project. The UI immediately loads the newest session of that project. The selection persists in `localStorage` across page reloads.
-- **Create a New Project:** Click **📁 Projects** $\to$ **➕ New Project**, fill in the required fields, and click **Create Project**. The new project becomes active automatically.
+- **Default Projects:** Three benchmark problems are seeded out of the box (`qcd_k_string`, `black_hole_page_curve`, and `qcd_vacuum_dark_energy`).
+- **Switch Projects:** Click **📁 Projects** in the top navigation bar and click **Open →** on any project. The UI immediately loads the newest session of that project and syncs the Launch Console's Search Mode to the project's default strategy (you can still override it per run). The selection persists in `localStorage` across page reloads.
+- **Create a New Project:** Click **📁 Projects** $\to$ **➕ New Project**, fill in the required fields, select a **Default Search Strategy**, and click **Create Project**. The new project becomes active automatically.
+- **Update a Project's Default Strategy:** Admins can change any existing project's default search strategy directly from its card dropdown in the **📁 Projects** modal (`PATCH /api/projects/{project_id}`).
+- **Pin, Inspect & Remove Reference Papers (with arXiv LaTeX Extraction):** Open **📚 arXiv Library** and paste any arXiv, DOI, or publisher URL into the **Add Reference Paper by URL** bar. The server resolves the title, authors, date, and abstract automatically and pins the paper to the project (and active session). For **arXiv papers**, the backend also fetches the SSRF-guarded LaTeX e-print source in memory and extracts labeled equations, conventions, and tables to ground Phases 0–2:
+  - Click **📐 Equations** on any pinned arXiv card to inspect extracted conventions, KaTeX-rendered equations, and tables inline.
+  - Click **↻ Extract LaTeX** to trigger on-demand extraction or refresh cached equations.
+  - Click **✕ Remove** (with confirmation) to delete a citation and its cached extraction from the project/session.
 
 ---
 
 ## 5. Deliberation Engine & The Five Phases
 
-Each session runs through five sequential phases governed by an evolutionary state machine:
+Each session runs through five sequential phases governed by an evolutionary state machine. The compact horizontal workflow stepper beneath the top bar tracks progress across all five phases (numbered pending nodes, an active/pulsing node while a phase is running, `✓` on completed steps, and `!` if a phase fails):
 
 ```
-[Phase 1: Isolated Brainstorm]
+[Phase 0 (Optional): Frozen Physics Constraint Spec]
            |
            v
-[Phase 2: Formalize & Multi-Prover Verify] <---> [Inner Self-Repair Loop]
+[Phase 1: Isolated Brainstorm / Orthogonal Tracks / Optional Lemma DAG + Compute REPL]
+           |
+           v
+[Phase 2: Formalize, Multi-Prover Verify, Referee Adversarial Check & Triangulation] <---> [Inner Self-Repair Loop]
            |
            v
 [Phase 3: Adversarial Debate]
@@ -148,21 +175,30 @@ Each session runs through five sequential phases governed by an evolutionary sta
            v
 [Phase 4: Referee Gate & Rubric Vote]
            |
-           +---> [Generation g+1 Evolution / UCT Branching]
+           +---> [UCT MCTS / Beam Search / Sequential Halving / Gen g+1 Evolution]
            |
            v (On convergence or final generation)
 [Phase 5: Synthesis & Dual Publication]
 ```
 
-### Phase 1: Isolated Brainstorming & arXiv Grounding
-- **Mechanism:** Theorists search relevant arXiv literature and propose initial ansätze concurrently via `asyncio.gather`.
+### Phase 0 (Optional): Frozen Physics Constraint Spec
+- **Mechanism:** When **Phase 0 Frozen Physics Constraint Spec** (`enable_phase0_spec`) is enabled, the formal theorist compiles a frozen executable specification before any derivations begin—defining physical conventions, target variable (`RESULT_EXPR`), expected SymPy symbols/assumptions, and independent dimensional, symmetry, positivity, and limiting-case checks.
+- **Mechanical Scoring:** Every candidate proposal is evaluated against the frozen spec in the sandbox, producing a `spec_pass_rate` badge and per-check pass/fail strip on Chalkboard proposal cards, plus a full **Phase 0 Frozen Physics Constraint Spec** table at the top of the Chalkboard modal.
+
+### Phase 1: Isolated Brainstorming, arXiv Grounding & Optional Lemma DAG
+- **Mechanism:** Theorists ground against pinned arXiv literature (including extracted LaTeX equations and conventions) and propose initial ansätze concurrently via `asyncio.gather`.
 - **Isolation Guarantee:** Proposers cannot inspect each other's drafts during Phase 1. This prevents early anchoring and guarantees orthogonal formulations (e.g., Casimir scaling vs. Douglas-Shenker sine scaling).
+- **Interactive Compute Lab Scratchpad (REPL):** When `REPL Turns > 0` (`max_scratchpad_turns`, default `3`), agents can run exploratory `SymPy`, `SciPy`, and `mpmath` calculations in the sandbox and inspect stdout/stderr before committing their structured proposal JSON.
+- **Orthogonal Methodology Tracks (Triangulation):** When **Cross-Method Triangulation** (`enable_triangulation`) is enabled, Phase 1 assigns distinct methodology tracks (*Track A: Analytical / Perturbative*, *Track B: Orthogonal Formalism*, *Track C: Direct Numerical*) targeting the shared observable contract.
+- **Verified Lemma DAG (`derivation_mode="lemma_dag"`):** Instead of a single monolithic proposal, the institute decomposes the problem into a dependency-ordered DAG of verifiable lemmas sharing an immutable `ConventionRegistry`. Each downstream lemma receives only its verified upstream dependencies and prepends their verified SymPy definitions in the sandbox.
 - **Wildcard Interjections:** Roaming PhD Scholars may propose unorthodox ansätze or dualities from the Scholars' Commons.
 
-### Phase 2: Formalization and Multi-Prover Verification
+### Phase 2: Formalization, Multi-Prover Verification & Triangulation
 - **Mechanism:** Ansätze are expanded into numbered LaTeX derivation steps and compiled with executable verification scripts.
-- **Multi-Prover Pipeline:** The Compute Lab runs verification through `SymPy`, `Cadabra2`, and `Lean 4` in isolated sandboxes.
-- **Inner Self-Repair Loop:** If a verification script encounters a minor syntax, index, or normalization error, the author and repair scholars attempt an automated patch before the derivation is finalized.
+- **Multi-Prover Pipeline & Hardened Guarantees:** The Compute Lab runs verification through `SymPy`/`SciPy`/`mpmath`, `Cadabra2`, and `Lean 4` in isolated sandboxes with AST tautology/reachability checks and formula-coupling provenance.
+- **Inner Self-Repair Loop:** If a verification script fails, the author and repair scholars attempt automated patches before the derivation is finalized.
+- **Adversarial Referee Audit & Mechanical Downgrades:** Dr. Pauli inspects all verification scripts and can execute independent adversarial SymPy checks against `VERIFIED` proposals, mechanically downgrading weak or uncoupled self-checks (`SELF_VERIFIED_WEAK`).
+- **Cross-Method Triangulation (`enable_triangulation`):** Runs sandboxed pairwise symbolic and numerical agreement checks across surviving `VERIFIED` proposals from different methodology tracks. Corroborated proposals are promoted to the top trust tier **`TRIANGULATED_VERIFIED`**, the agreement matrix renders at the top of Chalkboard Hall, and any discrepancy is automatically injected as a `FATAL` critique for Phase 3 debate.
 
 ### Phase 3: Adversarial Debate & Step-Pinned Critiques
 - **Mechanism:** Competing derivations are posted to Chalkboard Hall.
@@ -171,11 +207,11 @@ Each session runs through five sequential phases governed by an evolutionary sta
 
 ### Phase 4: Referee Gate & Rubric Vote
 - **Referee Gate:** Automatically disqualifies or severely penalizes any proposal with `Verification: FAILED`. Mathematical errors cannot be overridden by popular vote.
-- **4-Axis Rubric:** Surviving proposals are scored across four criteria:
-  1. *Mathematical Correctness* (weight 0.35)
-  2. *Explanatory Depth & Generalizability* (weight 0.25)
-  3. *Observational & Experimental Testability* (weight 0.20)
-  4. *Methodological Rigor* (weight 0.20)
+- **4-Axis Rubric:** Surviving proposals are scored from `1` to `10` across four equal-weighted criteria (weight `0.25` each):
+  1. *Mathematical Consistency*
+  2. *Limiting Case Recovery*
+  3. *Empirical Compatibility*
+  4. *Falsifiability*
 - **Anti-Self Voting:** Researchers are strictly barred from voting for their own proposals.
 - **Multi-Generation Evolution:** If `Max Gens > 1`, surviving frameworks mutate and merge open critiques into Generation $g+1$.
 
@@ -201,11 +237,10 @@ Open the **Compute Lab** tile to inspect prover toolchain status, raw execution 
 ```
 
 ### Prover Capabilities
-1. **`SymPy` Sandbox (`sympy_prover.py`):**
-   - Validates natural-unit ($\hbar = c = 1$) dimensional homogeneity.
-   - Verifies asymptotic series ($1/N_c$, $1/N_c^2$, $z \to \infty$).
-   - Verifies limits, derivatives, integrals, and zeta-regularized constants.
-   - Enforces an AST whitelist blocking unauthorized OS imports or filesystem access.
+1. **`SymPy` / `SciPy` / `mpmath` Symbolic & Numerical Sandbox (`sympy_prover.py`, `sandbox.py`):**
+   - Validates natural-unit ($\hbar = c = 1$) dimensional homogeneity, asymptotic series ($1/N_c$, $1/N_c^2$, $z \to \infty$), limits, derivatives, integrals, and zeta-regularized constants.
+   - Runs numerical ODE/PDE, quadrature, eigenvalue, and high-precision `mpmath` checks alongside symbolic derivations under configurable per-prover timeouts.
+   - Enforces a strict AST whitelist and runtime audit hook blocking OS imports, filesystem access, and file-I/O submodules (`scipy.io`, `scipy.datasets`, `numpy.f2py`, `numpy.ctypeslib`, `numpy.testing`).
 2. **`Cadabra2` Field-Theory & Tensor Verifier (`cadabra_prover.py`):**
    - Canonicalizes general relativistic and gauge field tensors (`::RiemannTensor`, `::AntiSymmetric`, `::Indices`).
    - Verifies cyclic Riemann symmetries, Bianchi identities, and Jacobi commutators.
@@ -215,30 +250,53 @@ Open the **Compute Lab** tile to inspect prover toolchain status, raw execution 
    - Enforces an **Anti-Metaprogramming Soundness Gate**: strictly rejects proofs containing `sorry`, `admit`, `unsafe`, or unverified axioms.
    - Falls back to an equational symbolic chain verifier when Lean binaries are not installed locally.
 
+### Interactive Compute Lab Scratchpad (REPL) & Verification Trust Tiers
+- **Interactive Scratchpad Console:** Open **Compute Lab** to watch live exploratory `SymPy`/`SciPy`/`mpmath` REPL turns streamed as agents compute intermediate integrals, series, or numerical benchmarks before finalizing proposals (`max_scratchpad_turns`, `0–6` turns).
+- **Verification Trust Tiers (displayed on Chalkboard proposals):**
+  - `★ Triangulated Verified` (`TRIANGULATED_VERIFIED`): Verified and mechanically corroborated across $\ge 2$ orthogonal methodology tracks.
+  - `✓ Adversarially Verified` (`ADVERSARIALLY_VERIFIED`): Passed independent Referee adversarial SymPy verification.
+  - `Self Verified` (`SELF_VERIFIED`): Passed non-trivial, formula-coupled symbolic/numerical verification.
+  - `⚠ Weak Self-Check` (`SELF_VERIFIED_WEAK`): Flagged for weak/uncoupled assertions or downgraded by the Referee.
+
 ---
 
-## 7. Search Strategies: MCTS UCT vs. Linear Multi-Generation
+## 7. Search Strategies, Quotas & Advanced Physics Engine
 
-The Launch Console provides two search architectures for exploring mathematical hypotheses:
+The Launch Console provides four search architectures for exploring mathematical hypotheses (defaulted from the active project's setting, or overridden per run). All four share `BudgetGuard` quotas, tri-prover verification, `MCTSDerivationTree` checkpoints, and crash/restart resumption:
 
 ### Search Modes
-* **UCT Monte Carlo Tree Search (Recommended for Hard Problems):**
+* **UCT Monte Carlo Tree Search (`mcts` — Default for Open-Ended Exploration):**
   - Maintains a persistent derivation tree where each node holds a complete blackboard checkpoint (`BlackboardSnapshot`).
   - Balances exploitation of high-scoring derivations with exploration of under-explored branches using the Upper Confidence Bound formula:
     $$\mathrm{UCT}(v) = Q(v) + c \cdot P(v) \sqrt{\frac{\ln(N_{\text{parent}} + 1)}{N_v + 1}}$$
-  - Automatically prunes branches that fail symbolic verification.
-* **Linear Multi-Generation:**
+  - Configurable **Rollouts** (`1..30`). Automatically prunes branches that fail symbolic verification, prioritizes `spec_pass_rate` and `TRIANGULATED_VERIFIED` bonuses, and performs focused lemma-level repair when `derivation_mode="lemma_dag"` is active.
+* **Beam Search (`beam_search` — Verifier-Guided Top-$k$ Refinement):**
+  - Keeps only the top-$k$ verified contenders (configured via **Beam Width** `1..6`, default `2`) at each depth, expands sibling refinements in parallel across depths, runs full tri-prover verification + referee scoring, and prunes lower-ranked branches (`beam_search_step`, `beam_pruned`).
+  - Ideal for tight-to-medium budgets (`B = 5–50`) where deterministic refinement of the strongest verified derivations beats sparse UCT sampling.
+* **Sequential Halving (`sequential_halving` — Escalating-Fidelity Elimination):**
+  - Treats initial Phase 1–4 survivors as a tournament bracket and runs escalating-fidelity refinement rounds (starting with SymPy dimensional & asymptotic stress-testing, then deep multi-prover formalization), halving the surviving pool (`len(slots) // 2`) each round until one finalist remains (`halving_round_completed`).
+  - Ideal when you want broad initial hypothesis diversity while concentrating verification and debate budget on surviving contenders.
+* **Linear Multi-Generation (`standard`):**
   - Progresses sequentially through generations ($g = 1 \dots G$).
   - Generation $g+1$ refines and mutates the highest-scoring proposals from Generation $g$.
 
-### Setting Calculation Quotas ($B$)
-Every agent receives an identical integer call quota $B$ enforced deterministically by `BudgetGuard`:
+### Setting Calculation Quotas ($B$) & Budget Policies
+`BudgetGuard` enforces strict integer call quotas per agent:
 * **Smoke Test ($B = 5$, 30 total calls):** Quick verification that toolchains and models are operational.
 * **Deep Seminar Default ($B = 25$, 150 total calls):** Standard 1-to-2 generation deep exploration.
 * **Frontier Search ($B = 100$, 600 total calls):** Recommended for multi-generation problems requiring extensive debate and multiple symbolic repair attempts.
 * **Overnight MCTS ($B = 200$, 1,200 total calls):** Deep tree exploration across multiple rollout branches.
 
 *Note: `BudgetGuard` reserves a mandatory closing quota ($B_{\text{reserve}} = 1$) to ensure agents always have sufficient compute to complete Phase 5 publication without running out of tokens mid-synthesis.*
+
+### Advanced Physics Engine Controls (Launch Console)
+Expand **Advanced Physics Engine** in the Launch Console to enable research-grade verification and compute controls:
+* **Budget Policy (`equal` vs. `compute_heavy`):** `Equal Per-Agent` gives every researcher the same quota $B$; `Compute-Heavy (80/20)` concentrates calls on mathematical derivation, compute, and referee roles.
+* **Derivation Mode (`monolithic` vs. `lemma_dag`):** Switch from single-shot monolithic proposals to a dependency-ordered **Verified Lemma DAG** with a shared `ConventionRegistry`.
+* **REPL Turns (`0–6`, default `3`):** Number of interactive Compute Lab scratchpad turns each agent may execute before committing a proposal.
+* **Phase 0 Frozen Physics Constraint Spec:** Compiles frozen executable dimensional/symmetry/limit checks before Phase 1.
+* **Cross-Method Triangulation:** Assigns orthogonal Analytical, Formalism, and Numerical tracks and mechanically cross-checks agreement in Phase 2.
+* **Skip Part I (ASD-STE100):** Skips plain-English summary generation in Phase 5 to conserve LLM calls for mathematical work.
 
 ---
 
@@ -285,6 +343,7 @@ When Phase 5 completes, open the **Final Publication** tile. The paper is struct
 ### Part I: Plain Technical Summary (ASD-STE100)
 * Written in controlled Simplified Technical English ($\le 25$ words per sentence, active voice).
 * Outlines the physical problem, core hypotheses tested, multi-prover verification outcomes, and falsifiable experimental predictions without software jargon.
+* *(Optional)* Enable **Skip Part I (ASD-STE100)** (`skip_ste100`) under **Advanced Physics Engine** to skip Part I generation and save calls when you only need the technical LaTeX manuscript.
 
 ### Part II: Full Technical Physics Manuscript
 * Formatted in publication-ready LaTeX.
@@ -299,7 +358,7 @@ When Phase 5 completes, open the **Final Publication** tile. The paper is struct
 
 ## 10. Session Persistence and Resumption
 
-* **Automatic Persistence:** All world events, budget records, chalkboard snapshots, and MCTS checkpoints are written in real time to the database (**SQLite WAL** by default, or **PostgreSQL** in production).
+* **Automatic Persistence:** All world events, budget records, chalkboard snapshots, MCTS checkpoints, verified Lemma DAGs (`vpi_lemma_graphs`/`vpi_lemma_nodes`), and extracted arXiv LaTeX equations (`vpi_reference_extractions`) are written in real time to the database (**SQLite WAL** by default, or **PostgreSQL** in production).
 * **Crash Resilience:** If a long deliberation is interrupted, open the **Run History** modal, select the session from the list, and click **Resume**. The system rehydrates the full derivation tree and exact remaining per-agent budget quotas.
 
 ---
@@ -311,29 +370,32 @@ Follow this step-by-step checklist when running a complex physics investigation:
 ```markdown
 1. [ ] Configure Model Decorrelation:
        - Open "Research Team & Models".
-       - Select "Frontier Decorrelated" or assign disjoint model families.
+       - Select "Role-Tiered Reasoning" or "Frontier Decorrelated" (or configure Custom Per-Agent Matrix).
        - Ensure Dr. Pauli (Referee) is on an independent reasoning family.
 
-2. [ ] Formulate Project Context:
+2. [ ] Formulate Project Context & Ground Literature:
        - Open "📁 Projects" -> "➕ New Project".
        - State target observables and dimensionless parameters in the Core Question.
        - Enumerate exact gauge and spacetime symmetries in Symmetries.
        - Detail boundary conditions and known limits (e.g. large-N, zero-temperature).
+       - Choose a Default Search Strategy (or adjust it anytime from the project card).
+       - Open "📚 arXiv Library" to pin relevant arXiv papers by URL and inspect extracted LaTeX equations/conventions via "📐 Equations".
 
-3. [ ] Configure Search & Budget:
+3. [ ] Configure Search, Budget & Advanced Physics Engine:
        - Open "Launch Console".
-       - Select your new Project.
-       - Set Quota B = 50 or 100 for deep derivations.
-       - Choose "UCT MCTS Tree" search mode with 2 or 3 Max Generations.
+       - Select your new Project (Search Mode syncs to the project default automatically).
+       - Set Quota B = 25, 50, or 100 depending on depth.
+       - Choose "UCT MCTS Tree" (set Rollouts), "Beam Search" (set Beam Width), "Sequential Halving", or "Linear Multi-Gen" with 2 or 3 Max Generations.
+       - Expand "Advanced Physics Engine" to enable Phase 0 Frozen Constraint Spec, Cross-Method Triangulation, Verified Lemma DAG, Compute-Heavy (80/20) budget, REPL turns (0-6), or Skip Part I (STE-100).
 
 4. [ ] Supervise Deliberation:
        - Monitor live movements in the Spatial Map.
-       - Inspect LaTeX derivations and step critiques on the Chalkboard.
-       - Check prover logs in the Compute Lab during Phase 2.
-       - Inject Chair Directives if agents drift from boundary constraints.
+       - Inspect the Phase 0 Spec matrix, Triangulation matrix, Lemma DAG, trust-tier badges, and LaTeX derivations on the Chalkboard.
+       - Check multi-prover logs and live exploratory REPL steps in the Compute Lab.
+       - Inject Chair Directives or fork MCTS checkpoints if agents drift from boundary constraints.
 
 5. [ ] Synthesize & Export:
-       - Review Part I STE-100 summary and Part II mathematical paper in "Final Publication".
-       - Verify that all attached scripts in Appendix A passed symbolic execution.
+       - Review Part I STE-100 summary (unless skipped) and Part II mathematical paper in "Final Publication".
+       - Verify that all attached scripts in Appendix A passed symbolic/numerical execution.
        - Click "Download Markdown (.md)" for external archival and compilation.
 ```
