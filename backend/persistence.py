@@ -321,10 +321,51 @@ CREATE TABLE IF NOT EXISTS vpi_project_references (
 );
 CREATE INDEX IF NOT EXISTS idx_vpi_project_references_project ON vpi_project_references (project_id, created_at DESC);
 """
+_FALLBACK_LEMMA_GRAPH_DDL = """
+CREATE TABLE IF NOT EXISTS vpi_lemma_graphs (
+    session_id TEXT PRIMARY KEY,
+    conventions_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vpi_lemma_nodes (
+    session_id TEXT NOT NULL,
+    lemma_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    exported_expr_name TEXT NOT NULL DEFAULT '',
+    latex TEXT NOT NULL DEFAULT '',
+    sympy_code TEXT NOT NULL DEFAULT '',
+    verification_status TEXT NOT NULL DEFAULT 'PENDING',
+    trust_level TEXT NOT NULL DEFAULT 'UNVERIFIED',
+    stdout TEXT NOT NULL DEFAULT '',
+    stderr TEXT NOT NULL DEFAULT '',
+    author_id TEXT NOT NULL DEFAULT '',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, lemma_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vpi_lemma_nodes_session ON vpi_lemma_nodes (session_id);
+"""
+_FALLBACK_REFERENCE_EXTRACTIONS_DDL = """
+CREATE TABLE IF NOT EXISTS vpi_reference_extractions (
+    reference_id TEXT PRIMARY KEY,
+    arxiv_id TEXT NOT NULL,
+    source_format TEXT NOT NULL DEFAULT 'plain_tex',
+    extraction_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vpi_reference_extractions_arxiv ON vpi_reference_extractions (arxiv_id);
+"""
 _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_world_events WHERE session_id = ?",
     "DELETE FROM vpi_budget_ledger WHERE session_id = ?",
     "DELETE FROM vpi_mcts_checkpoints WHERE session_id = ?",
+    "DELETE FROM vpi_lemma_nodes WHERE session_id = ?",
+    "DELETE FROM vpi_lemma_graphs WHERE session_id = ?",
     "DELETE FROM vpi_sessions WHERE session_id = ?",
 )
 
@@ -536,6 +577,8 @@ class PersistenceStore:
             ("009_qcd_vacuum_dark_energy", _FALLBACK_QCD_VACUUM_DE_DDL),
             ("010_project_search_mode", _FALLBACK_PROJECT_SEARCH_MODE_DDL),
             ("011_project_references", _FALLBACK_PROJECT_REFERENCES_DDL),
+            ("012_lemma_graph", _FALLBACK_LEMMA_GRAPH_DDL),
+            ("013_reference_extractions", _FALLBACK_REFERENCE_EXTRACTIONS_DDL),
         ]
 
     def apply_migrations(self) -> list[str]:
@@ -1386,11 +1429,227 @@ class PersistenceStore:
         return paper.model_copy(update={"reference_id": ref_id, "user_added": True})
 
     def delete_project_reference(self, project_id: str, reference_id: str) -> bool:
-        """Remove a user-pinned reference paper from `project_id`."""
-        sql = self._q(
+        """Remove a user-pinned reference paper (and any cached extraction) from `project_id`."""
+        ref_sql = self._q(
             "DELETE FROM vpi_project_references WHERE project_id = ? AND reference_id = ?"
+        )
+        ext_sql = self._q("DELETE FROM vpi_reference_extractions WHERE reference_id = ?")
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(ref_sql, (project_id, reference_id))
+            deleted = cur.rowcount > 0
+            if deleted:
+                cur.execute(ext_sql, (reference_id,))
+            return deleted
+
+    def save_reference_extraction(self, extraction: Any) -> None:
+        """Upsert a PaperExtraction payload keyed by `reference_id`."""
+        if not extraction.reference_id:
+            return
+        now = datetime.now(UTC).isoformat()
+        sql = self._q(
+            """
+            INSERT INTO vpi_reference_extractions (
+                reference_id, arxiv_id, source_format, extraction_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (reference_id) DO UPDATE SET
+                arxiv_id = excluded.arxiv_id,
+                source_format = excluded.source_format,
+                extraction_json = excluded.extraction_json,
+                updated_at = excluded.updated_at
+            """
+        )
+        with self._connect() as conn:
+            conn.cursor().execute(
+                sql,
+                (
+                    extraction.reference_id,
+                    extraction.arxiv_id,
+                    extraction.source_format,
+                    extraction.model_dump_json(),
+                    now,
+                ),
+            )
+
+    def load_reference_extraction(self, reference_id: str) -> Any | None:
+        """Load a persisted PaperExtraction by `reference_id`, or None if absent."""
+        from .latex_extractor import PaperExtraction
+
+        sql = self._q(
+            """
+            SELECT reference_id, arxiv_id, source_format, extraction_json
+            FROM vpi_reference_extractions
+            WHERE reference_id = ?
+            """
         )
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql, (project_id, reference_id))
-            return cur.rowcount > 0
+            cur.execute(sql, (reference_id,))
+            row = cur.fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(str(row[3] or "{}"))
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        data.setdefault("reference_id", str(row[0]))
+        data.setdefault("arxiv_id", str(row[1]))
+        data.setdefault("source_format", str(row[2] or "plain_tex"))
+        return PaperExtraction.model_validate(data)
+
+    def list_project_reference_extractions(self, project_id: str) -> list[Any]:
+        """List persisted PaperExtraction records for all pinned references in `project_id`."""
+        from .latex_extractor import PaperExtraction
+
+        sql = self._q(
+            """
+            SELECT e.reference_id, e.arxiv_id, e.source_format, e.extraction_json
+            FROM vpi_reference_extractions e
+            INNER JOIN vpi_project_references r ON r.reference_id = e.reference_id
+            WHERE r.project_id = ?
+            ORDER BY r.created_at DESC, e.reference_id ASC
+            """
+        )
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, (project_id,))
+            rows = cur.fetchall()
+        results: list[PaperExtraction] = []
+        for row in rows:
+            try:
+                data = json.loads(str(row[3] or "{}"))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            data.setdefault("reference_id", str(row[0]))
+            data.setdefault("arxiv_id", str(row[1]))
+            data.setdefault("source_format", str(row[2] or "plain_tex"))
+            results.append(PaperExtraction.model_validate(data))
+        return results
+
+    # -----------------------------------------------------------------------
+    # Verified Lemma Graph Persistence (WS-4)
+    # -----------------------------------------------------------------------
+
+    def save_lemma_graph(self, graph: Any) -> None:
+        """Upsert a session's ConventionRegistry and LemmaNode rows atomically."""
+        if not graph.session_id:
+            return
+        now = datetime.now(UTC).isoformat()
+        upsert_graph_sql = self._q(
+            """
+            INSERT INTO vpi_lemma_graphs (session_id, conventions_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (session_id) DO UPDATE SET
+                conventions_json = excluded.conventions_json,
+                updated_at = excluded.updated_at
+            """
+        )
+        upsert_node_sql = self._q(
+            """
+            INSERT INTO vpi_lemma_nodes (
+                session_id, lemma_id, title, statement, depends_on_json,
+                exported_expr_name, latex, sympy_code, verification_status,
+                trust_level, stdout, stderr, author_id, attempt_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (session_id, lemma_id) DO UPDATE SET
+                title = excluded.title,
+                statement = excluded.statement,
+                depends_on_json = excluded.depends_on_json,
+                exported_expr_name = excluded.exported_expr_name,
+                latex = excluded.latex,
+                sympy_code = excluded.sympy_code,
+                verification_status = excluded.verification_status,
+                trust_level = excluded.trust_level,
+                stdout = excluded.stdout,
+                stderr = excluded.stderr,
+                author_id = excluded.author_id,
+                attempt_count = excluded.attempt_count,
+                updated_at = excluded.updated_at
+            """
+        )
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                upsert_graph_sql,
+                (graph.session_id, graph.conventions.model_dump_json(), now),
+            )
+            for node in graph.nodes.values():
+                cur.execute(
+                    upsert_node_sql,
+                    (
+                        graph.session_id,
+                        node.lemma_id,
+                        node.title,
+                        node.statement,
+                        json.dumps(list(node.depends_on), ensure_ascii=False),
+                        node.exported_expr_name,
+                        node.latex,
+                        node.sympy_code,
+                        node.verification_status,
+                        node.trust_level,
+                        node.stdout,
+                        node.stderr,
+                        node.author_id,
+                        int(node.attempt_count),
+                        now,
+                    ),
+                )
+
+    def load_lemma_graph(self, session_id: str) -> Any | None:
+        """Load a session's persisted LemmaGraph (or None if not present)."""
+        from .lemma_graph import ConventionRegistry, LemmaGraph, LemmaNode
+
+        graph_sql = self._q(
+            "SELECT conventions_json FROM vpi_lemma_graphs WHERE session_id = ?"
+        )
+        nodes_sql = self._q(
+            """
+            SELECT lemma_id, title, statement, depends_on_json, exported_expr_name,
+                   latex, sympy_code, verification_status, trust_level,
+                   stdout, stderr, author_id, attempt_count
+            FROM vpi_lemma_nodes
+            WHERE session_id = ?
+            ORDER BY lemma_id ASC
+            """
+        )
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(graph_sql, (session_id,))
+            grow = cur.fetchone()
+            if grow is None:
+                return None
+            try:
+                conv_data = json.loads(str(grow[0])) if grow[0] else {}
+            except json.JSONDecodeError:
+                conv_data = {}
+            conventions = ConventionRegistry.model_validate(conv_data)
+            cur.execute(nodes_sql, (session_id,))
+            node_rows = cur.fetchall()
+
+        nodes: dict[str, LemmaNode] = {}
+        for r in node_rows:
+            try:
+                deps = json.loads(str(r[3])) if r[3] else []
+            except json.JSONDecodeError:
+                deps = []
+            node = LemmaNode(
+                lemma_id=str(r[0]),
+                title=str(r[1]),
+                statement=str(r[2]),
+                depends_on=[str(d) for d in deps] if isinstance(deps, list) else [],
+                exported_expr_name=str(r[4] or ""),
+                latex=str(r[5] or ""),
+                sympy_code=str(r[6] or ""),
+                verification_status=r[7],
+                trust_level=r[8],
+                stdout=str(r[9] or ""),
+                stderr=str(r[10] or ""),
+                author_id=str(r[11] or ""),
+                attempt_count=int(r[12] or 0),
+            )
+            nodes[node.lemma_id] = node
+        return LemmaGraph(session_id=session_id, conventions=conventions, nodes=nodes)

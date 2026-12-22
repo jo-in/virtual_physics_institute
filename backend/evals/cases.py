@@ -471,8 +471,37 @@ def get_eval_case(case_id: str) -> EvalCase:
     return EVAL_CASES[case_id]
 
 
-def list_eval_cases(case_ids: list[str] | None = None) -> list[EvalCase]:
-    """Return requested benchmark cases in order (or all cases when `case_ids` is None)."""
-    if case_ids is None:
-        return list(EVAL_CASES.values())
-    return [get_eval_case(cid) for cid in case_ids]
+VALID_TIER_FILTERS: tuple[str, ...] = (
+    "all",
+    "foundational",
+    "hard",
+    "tier1_quals",
+    "tier2_arxiv",
+    "tier3_numeric",
+)
+
+
+def list_eval_cases(
+    case_ids: list[str] | None = None,
+    *,
+    tier: str | None = None,
+) -> list[EvalCase]:
+    """Return requested benchmark cases in order, optionally filtered by `tier`."""
+    if case_ids is not None:
+        cases = [get_eval_case(cid) for cid in case_ids]
+    else:
+        cases = list(EVAL_CASES.values())
+
+    if tier is None or tier == "all":
+        return cases
+    if tier == "hard":
+        return [c for c in cases if c.tier != "foundational"]
+    if tier not in VALID_TIER_FILTERS:
+        valid = ", ".join(VALID_TIER_FILTERS)
+        raise KeyError(f"Unknown tier filter '{tier}'. Available tiers: {valid}")
+    return [c for c in cases if c.tier == tier]
+
+
+from .cases_hard import HARD_EVAL_CASES  # noqa: E402
+
+EVAL_CASES.update(HARD_EVAL_CASES)

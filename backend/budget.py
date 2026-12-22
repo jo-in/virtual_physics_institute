@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -123,7 +123,7 @@ class BudgetRecord:
 
 
 class BudgetGuard:
-    """Enforces an identical hard LLM call cap `B` across every agent and optional USD cap."""
+    """Enforces hard per-agent LLM call caps (equal or compute-rebalanced) and optional USD cap."""
 
     def __init__(
         self,
@@ -132,6 +132,7 @@ class BudgetGuard:
         closing_reserve: int = 1,
         on_consume: Callable[[BudgetRecord], None] | None = None,
         max_usd_budget: float | None = None,
+        per_agent_max_calls: dict[str, int] | None = None,
     ) -> None:
         if max_calls_per_agent < 4:
             raise ValueError("max_calls_per_agent must be at least 4.")
@@ -141,6 +142,15 @@ class BudgetGuard:
             raise ValueError("max_usd_budget must be positive when set.")
 
         self._max_calls = max_calls_per_agent
+        self._agent_max_calls: dict[str, int] = {}
+        for aid in agent_ids:
+            cap = int(per_agent_max_calls.get(aid, max_calls_per_agent)) if per_agent_max_calls else max_calls_per_agent
+            if cap < 4:
+                raise ValueError(f"max_calls for '{aid}' must be at least 4.")
+            if closing_reserve >= cap:
+                raise ValueError(f"closing_reserve must be less than max_calls ({cap}) for '{aid}'.")
+            self._agent_max_calls[aid] = cap
+
         self._closing_reserve = closing_reserve
         self._max_usd_budget = float(max_usd_budget) if max_usd_budget is not None else None
         self._used: dict[str, int] = {aid: 0 for aid in agent_ids}
@@ -149,6 +159,10 @@ class BudgetGuard:
         self._prompt_tokens = 0
         self._completion_tokens = 0
         self._total_cost_usd = 0.0
+
+    def max_calls_for(self, agent_id: str) -> int:
+        self._validate_agent(agent_id)
+        return self._agent_max_calls[agent_id]
 
     @property
     def max_calls_per_agent(self) -> int:
@@ -180,7 +194,7 @@ class BudgetGuard:
 
     @property
     def total_session_capacity(self) -> int:
-        return self._max_calls * len(self._used)
+        return sum(self._agent_max_calls.values())
 
     @property
     def ledger(self) -> list[BudgetRecord]:
@@ -201,20 +215,22 @@ class BudgetGuard:
 
     def remaining(self, agent_id: str) -> int:
         self._validate_agent(agent_id)
-        return self._max_calls - self._used[agent_id]
+        return self._agent_max_calls[agent_id] - self._used[agent_id]
 
     def can_spend(self, agent_id: str, allow_reserve: bool = False) -> bool:
         self._validate_agent(agent_id)
         if self._max_usd_budget is not None and self._total_cost_usd >= self._max_usd_budget:
             return False
-        cap = self._max_calls if allow_reserve else (self._max_calls - self._closing_reserve)
+        agent_max = self._agent_max_calls[agent_id]
+        cap = agent_max if allow_reserve else (agent_max - self._closing_reserve)
         return self._used[agent_id] < cap
 
     def prompt_header(self, agent_id: str, generation: int) -> str:
         rem = self.remaining(agent_id)
         used = self.used(agent_id)
+        agent_max = self._agent_max_calls[agent_id]
         return (
-            f"[LLM CALL BUDGET: {used}/{self._max_calls} used | {rem} remaining | "
+            f"[LLM CALL BUDGET: {used}/{agent_max} used | {rem} remaining | "
             f"Generation {generation}]"
         )
 
@@ -222,8 +238,8 @@ class BudgetGuard:
         return {
             aid: {
                 "used": used,
-                "max": self._max_calls,
-                "remaining": self._max_calls - used,
+                "max": self._agent_max_calls[aid],
+                "remaining": self._agent_max_calls[aid] - used,
             }
             for aid, used in self._used.items()
         }
@@ -246,16 +262,17 @@ class BudgetGuard:
                 f"${self._max_usd_budget:.4f})."
             )
         current = self._used[agent_id]
+        agent_max = self._agent_max_calls[agent_id]
 
-        if current >= self._max_calls:
+        if current >= agent_max:
             raise QuotaExhaustedError(
-                f"Agent '{agent_id}' has exhausted its hard quota of {self._max_calls} LLM calls."
+                f"Agent '{agent_id}' has exhausted its hard quota of {agent_max} LLM calls."
             )
 
-        exploratory_cap = self._max_calls - self._closing_reserve
+        exploratory_cap = agent_max - self._closing_reserve
         if not allow_reserve and current >= exploratory_cap:
             raise ReserveProtectedError(
-                f"Agent '{agent_id}' reached closing reserve ({current}/{self._max_calls} used; "
+                f"Agent '{agent_id}' reached closing reserve ({current}/{agent_max} used; "
                 f"{self._closing_reserve} reserved for final voting/publication)."
             )
 
@@ -264,8 +281,8 @@ class BudgetGuard:
         record = BudgetRecord(
             agent_id=agent_id,
             call_number=new_count,
-            max_calls=self._max_calls,
-            remaining_calls=self._max_calls - new_count,
+            max_calls=agent_max,
+            remaining_calls=agent_max - new_count,
             generation=generation,
             phase=phase,
             purpose=purpose,
@@ -315,9 +332,10 @@ class BudgetGuard:
 
         for rec in records:
             self._validate_agent(rec.agent_id)
-            if self._used[rec.agent_id] + 1 > self._max_calls:
+            agent_max = self._agent_max_calls[rec.agent_id]
+            if self._used[rec.agent_id] + 1 > agent_max:
                 raise QuotaExhaustedError(
-                    f"Persisted ledger for '{rec.agent_id}' exceeds hard quota {self._max_calls}."
+                    f"Persisted ledger for '{rec.agent_id}' exceeds hard quota {agent_max}."
                 )
             self._used[rec.agent_id] = rec.call_number
             self._prompt_tokens += max(0, rec.prompt_tokens)
@@ -328,3 +346,53 @@ class BudgetGuard:
     def _validate_agent(self, agent_id: str) -> None:
         if agent_id not in self._used:
             raise KeyError(f"Unknown agent_id '{agent_id}'.")
+
+
+_COMPUTE_HEAVY_ROLE_WEIGHTS: dict[str, float] = {
+    "formal_theorist": 1.45,
+    "computational": 1.45,
+    "referee": 1.30,
+    "repair_scholar": 1.15,
+    "scholar": 1.00,
+    "proposer": 1.00,
+    "phenomenologist": 0.55,
+}
+
+
+def compute_budget_allocation(
+    agent_roles: Mapping[str, str],
+    base_budget_per_agent: int,
+    policy: str = "equal",
+) -> dict[str, int]:
+    """Compute per-agent LLM call caps preserving total session capacity `B * N`."""
+    if not agent_roles:
+        return {}
+    if policy != "compute_heavy" or base_budget_per_agent <= 4:
+        return {aid: base_budget_per_agent for aid in agent_roles}
+
+    total_capacity = base_budget_per_agent * len(agent_roles)
+    min_floor = 4
+    distributable = total_capacity - (min_floor * len(agent_roles))
+    weights = {
+        aid: _COMPUTE_HEAVY_ROLE_WEIGHTS.get(role, 1.0)
+        for aid, role in agent_roles.items()
+    }
+    weight_sum = sum(weights.values()) or 1.0
+
+    alloc: dict[str, int] = {}
+    remainders: list[tuple[float, float, str]] = []
+    used = 0
+    for aid, w in weights.items():
+        exact = distributable * (w / weight_sum)
+        whole = int(exact)
+        alloc[aid] = min_floor + whole
+        used += whole
+        remainders.append((exact - whole, w, aid))
+
+    leftover = distributable - used
+    remainders.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for idx in range(leftover):
+        _, _, aid = remainders[idx % len(remainders)]
+        alloc[aid] += 1
+
+    return alloc

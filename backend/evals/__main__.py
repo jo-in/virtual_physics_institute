@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from ..schemas import LLMConfig, LLMProviderName
-from .cases import EVAL_CASES, list_eval_cases
+from .cases import VALID_TIER_FILTERS, list_eval_cases
 from .report import render_markdown_report, write_eval_artifacts
 from .runner import DEFAULT_ARMS, DEFAULT_SWEEP_ARMS, list_eval_arms, run_evaluation
 
@@ -48,6 +48,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--cases",
         default="all",
         help="Comma-separated case IDs to run, or 'all' (default: all).",
+    )
+    parser.add_argument(
+        "--tier",
+        default="all",
+        choices=VALID_TIER_FILTERS,
+        help="Filter benchmark cases by difficulty tier (default: all).",
     )
     parser.add_argument(
         "--arms",
@@ -125,8 +131,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
     if args.list_cases:
-        for case in EVAL_CASES.values():
-            print(f"{case.case_id:<40} [{case.difficulty:<12}] {case.title} ({case.domain})")
+        for case in list_eval_cases(tier=args.tier):
+            print(
+                f"{case.case_id:<40} [{case.tier:<13} | {case.difficulty:<12}] "
+                f"{case.title} ({case.domain})"
+            )
         return 0
 
     if args.list_arms:
@@ -136,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         case_ids = None if args.cases.strip().lower() == "all" else _split_csv(args.cases)
-        cases = list_eval_cases(case_ids)
+        cases = list_eval_cases(case_ids, tier=args.tier)
         arm_names = None if args.arms.strip().lower() == "default" else _split_csv(args.arms)
         arms = list_eval_arms(arm_names)
     except KeyError as exc:

@@ -5,13 +5,17 @@ import {
   renderAgentRoster,
   renderArxivList,
   renderChalkboardPreview,
+  renderConstraintSpecPanel,
   renderLabPreview,
   renderLeaderboard,
+  renderLemmaGraphPanel,
   renderLibraryPreview,
   renderProposals,
+  renderScratchpadConsole,
   renderSeminarPreview,
   renderSympyConsole,
   renderTeamPreview,
+  renderTriangulationPanel,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
 import { renderMctsPreview, renderMctsTree } from "./mcts.js";
@@ -124,6 +128,106 @@ export async function handleWorldEvent(ev) {
       markTileUnread("library");
       appendFeedItem("arXiv Library Grounded", `Pinned ${state.papers.length} relevant preprints & symmetry bounds.`, false);
       break;
+
+    case "constraint_spec_frozen":
+      state.constraintSpec = p.constraint_spec || null;
+      renderConstraintSpecPanel();
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        "Phase 0 Frozen Physics Constraint Spec",
+        `${state.constraintSpec?.title || "Constraint spec"} (${(state.constraintSpec?.checks || []).length} checks)`,
+        false
+      );
+      updateLiveTicker(`Phase 0 Constraint Spec frozen (${(state.constraintSpec?.checks || []).length} checks)`);
+      break;
+
+    case "lemma_graph_planned":
+      state.lemmaGraph = p.lemma_graph || null;
+      renderLemmaGraphPanel();
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        "Verified Lemma DAG Planned",
+        `Decomposed problem into ${Object.keys(state.lemmaGraph?.nodes || {}).length} dependency-ordered lemmas.`,
+        false
+      );
+      break;
+
+    case "lemma_verified":
+      if (p.lemma_graph) state.lemmaGraph = p.lemma_graph;
+      renderLemmaGraphPanel();
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        `Lemma ${p.lemma?.lemma_id || ""} → ${p.lemma?.verification_status || "UPDATED"}`,
+        p.lemma?.title || "",
+        false
+      );
+      break;
+
+    case "scratchpad_executed":
+      state.scratchpadSteps.push(p);
+      if (state.scratchpadSteps.length > 40) {
+        state.scratchpadSteps = state.scratchpadSteps.slice(-40);
+      }
+      renderScratchpadConsole();
+      renderLabPreview();
+      markTileUnread("lab");
+      appendFeedItem(
+        `Compute REPL (${p.agent_name || p.agent_id} · turn ${p.turn}/${p.max_turns}) → ${p.status}`,
+        p.note || (p.stdout || p.stderr || "").slice(0, 160),
+        false
+      );
+      break;
+
+    case "adversarial_verification_completed": {
+      const target = state.proposals[p.proposal_id];
+      if (target && target.verification) {
+        if (p.proposal_status) target.verification.status = p.proposal_status;
+        if (p.trust_level) target.verification.trust_level = p.trust_level;
+        if (p.adversarial_check) target.verification.adversarial_check = p.adversarial_check;
+      }
+      renderProposals(state.winningProposalId);
+      renderSympyConsole();
+      renderChalkboardPreview();
+      markTileUnread("lab");
+      appendFeedItem(
+        `Referee Adversarial Check (${p.proposal_id}) → ${p.outcome || p.proposal_status}`,
+        `${p.referee_name || "Referee"}: ${p.rationale || ""}`,
+        false
+      );
+      break;
+    }
+
+    case "verification_audited":
+      appendFeedItem(
+        `Referee Audit (Gen ${p.generation || state.generation})`,
+        `${p.summary || ""} (${(p.fatal_flags || []).length} fatal flags, ${(p.suspicious_proposal_ids || []).length} flagged weak)`,
+        false
+      );
+      break;
+
+    case "triangulation_completed": {
+      state.triangulationSummary = p.triangulation || null;
+      const triIds = state.triangulationSummary?.triangulated_proposal_ids || [];
+      triIds.forEach((pid) => {
+        if (state.proposals[pid]?.verification?.status === "VERIFIED") {
+          state.proposals[pid].verification.trust_level = "TRIANGULATED_VERIFIED";
+        }
+      });
+      renderTriangulationPanel();
+      renderProposals(state.winningProposalId);
+      renderChalkboardPreview();
+      markTileUnread("chalkboard");
+      appendFeedItem(
+        "Cross-Method Triangulation Completed",
+        `${state.triangulationSummary?.agreement_count || 0} agreed · ${state.triangulationSummary?.disagreement_count || 0} discrepancies · Triangulated: ${triIds.join(", ") || "none"}`,
+        false
+      );
+      updateLiveTicker(`Triangulation: ${triIds.length} corroborated, ${state.triangulationSummary?.disagreement_count || 0} discrepancies`);
+      break;
+    }
 
     case "proposal_posted":
       state.proposals[p.proposal.proposal_id] = p.proposal;

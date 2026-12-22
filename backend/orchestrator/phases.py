@@ -6,6 +6,14 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
+from ..latex_extractor import format_literature_grounding_block
+from ..lemma_graph import (
+    LemmaGraph,
+    build_lemma_plan_prompt,
+    build_lemma_prove_prompt,
+    parse_lemma_plan_payload,
+    verify_lemma_node_async,
+)
 from ..mcts import compute_proposal_reward
 from ..payloads import (
     AuditPayload,
@@ -20,13 +28,19 @@ from ..payloads import (
 )
 from ..provers.coupling import apply_verification_strength
 from ..schemas import (
+    DerivationStep,
     DualFormatReport,
     PhaseId,
     Proposal,
     ProverCheckResult,
     RubricVote,
     StepCritique,
+    VerificationArtifact,
     ZoneId,
+)
+from .constraint_spec import (
+    build_phase0_spec_prompt,
+    parse_constraint_spec_payload,
 )
 from .mcts_runner import checkpoint_fallback_template
 from .prompts import (
@@ -39,6 +53,11 @@ from .prompts import (
     build_rubric_ballot_prompt,
 )
 from .report_fallback import build_custom_paper_fallback, build_custom_ste100_fallback
+from .triangulation import (
+    assign_methodology_tracks,
+    methodology_track_instruction,
+    run_triangulation_async,
+)
 
 if TYPE_CHECKING:
     from .session import DeliberationSession
@@ -67,6 +86,13 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
         if session.store and session.project_id
         else []
     )
+    if session.store and session.project_id and not session.paper_extractions:
+        session.paper_extractions = session.store.list_project_reference_extractions(
+            session.project_id
+        )
+    lit_block = format_literature_grounding_block(
+        session.paper_extractions, session.problem
+    )
     if session._arxiv_fetcher is not None:
         fetched = await session._arxiv_fetcher(session.problem, 4)
     else:
@@ -81,7 +107,82 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
     session.mcts.ensure_root(session.problem, session._blackboard_dict())
     await session._pause()
 
+    # 1b. Optional Phase 0 Frozen Physics Constraint Spec formalization
+    if (
+        session.constraint_spec is None
+        and session.enable_phase0_spec
+        and session.llm.is_live_provider
+    ):
+        spec_author_id = session.role_agent("formal_theorist", spendable=True, allow_reserve=False)
+        if spec_author_id is not None:
+            spec_author = session.agents[spec_author_id]
+            session._move_agent(
+                spec_author_id,
+                ZoneId.CHALKBOARD,
+                "Formalizing Phase 0 frozen physics constraint spec",
+                "Compiling frozen dimensional, symmetry, and limiting-case checks before brainstorming.",
+            )
+            spec_res = await session.llm.call_agent_json_ex(
+                agent_id=spec_author_id,
+                agent_Role_prompt=(
+                    f"You are {spec_author.profile.name}, {spec_author.profile.role_title}. "
+                    "Formalize an independent, executable Physics Constraint Spec."
+                ),
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose="Phase-0 Frozen Physics Constraint Spec",
+                user_prompt=build_phase0_spec_prompt(
+                    session.problem,
+                    session.directives,
+                    session.papers,
+                    literature_grounding=lit_block,
+                ),
+                fallback_payload={},
+                allow_reserve=False,
+            )
+            if spec_res.fallback_reason is None:
+                parsed_spec = parse_constraint_spec_payload(
+                    spec_res.data, authored_by=spec_author.profile.name
+                )
+                if parsed_spec is not None:
+                    session.constraint_spec = parsed_spec
+                    session._emit(
+                        "constraint_spec_frozen",
+                        {"constraint_spec": parsed_spec.model_dump()},
+                    )
+            await session._pause()
+    elif session.constraint_spec is not None:
+        session._emit(
+            "constraint_spec_frozen",
+            {"constraint_spec": session.constraint_spec.model_dump()},
+        )
+
+    # 1c. Optional WS-4 Verified Lemma DAG decomposition & topological execution
+    if session.derivation_mode == "lemma_dag" and session.llm.is_live_provider:
+        dag_prop = await _run_phase1_lemma_dag(session)
+        if dag_prop is not None:
+            session.proposals.append(dag_prop)
+            session.mcts.add_child_checkpoint(
+                node_id=f"N-{dag_prop.proposal_id}",
+                parent_node_id="root",
+                branch_label=f"{dag_prop.proposal_id}: {dag_prop.title[:56]}",
+                proposal=dag_prop,
+                author_id=dag_prop.author_id,
+                author_name=dag_prop.author_name,
+                blackboard_snapshot=session._blackboard_dict(),
+                prior_score=0.88,
+            )
+            session._emit("proposal_posted", {"proposal": dag_prop.model_dump()})
+            session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
+            await session._pause()
+            return
+
     # 2. Isolated Parallel Brainstorm
+    track_map = (
+        assign_methodology_tracks({aid: ag.profile.role for aid, ag in session.agents.items()})
+        if session.enable_triangulation
+        else {}
+    )
     templates = session._blueprint["proposals_gen1"]
     custom_proposers = [
         aid for aid, ag in session.agents.items()
@@ -151,12 +252,25 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
             )
         session._move_agent(aid, ZoneId.CHALKBOARD, "Formulating isolated ansatz", speech)
 
+        track = track_map.get(aid, "")
         user_prompt = build_phase1_proposal_prompt(
-            session.problem, session.directives, session.papers
+            session.problem,
+            session.directives,
+            session.papers,
+            max_scratchpad_turns=session.max_scratchpad_turns,
+            constraint_spec_contract=(
+                session.constraint_spec.prompt_contract()
+                if session.constraint_spec is not None
+                else ""
+            ),
+            methodology_instruction=(
+                methodology_track_instruction(track) if track else ""
+            ),
+            literature_grounding=lit_block,
         )
-        call_res = await session.llm.call_agent_json_ex(
+        call_res = await session._call_agent_with_scratchpad(
             agent_id=aid,
-            agent_Role_prompt=(
+            agent_role_prompt=(
                 f"You are {agent.profile.name}, {agent.profile.role_title}. "
                 f"{agent.profile.specialty}"
             ),
@@ -179,6 +293,8 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
             data=call_res.data,
             tpl=tpl,
         )
+        if track:
+            prop.methodology_track = track
         if is_live:
             post_speech = (
                 f"Wildcard PhD idea: introducing '{prop.title}' into Chalkboard Hall!"
@@ -238,11 +354,12 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             prop.verification.code,
             prop.verification.cadabra_code,
             prop.verification.lean4_code,
-            5.0,
+            None,
             prop.verification.repair_attempts,
             prop.verification.patched_by,
         )
         prop.verification = apply_verification_strength(result, prop.core_ansatz_latex)
+        await session._apply_constraint_spec_check(prop)
         nid = f"N-{prop.proposal_id}"
         if nid in session.mcts.nodes:
             session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
@@ -329,11 +446,12 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         str(patch_data["patched_sympy_code"]),
                         str(patch_data.get("patched_cadabra_code", prop.verification.cadabra_code)),
                         str(patch_data.get("patched_lean4_code", prop.verification.lean4_code)),
-                        5.0,
+                        None,
                         prop.verification.repair_attempts + 1,
                         repair_agent.profile.name,
                     )
                     prop.verification = apply_verification_strength(repaired, prop.core_ansatz_latex)
+                    await session._apply_constraint_spec_check(prop)
                     if nid in session.mcts.nodes:
                         session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
                     repair_agent.last_speech = (
@@ -419,11 +537,12 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         patched_code,
                         patched_cdb,
                         patched_lean,
-                        5.0,
+                        None,
                         result.repair_attempts + 1,
                         scholar_profile.name,
                     )
                     prop.verification = apply_verification_strength(repaired, prop.core_ansatz_latex)
+                    await session._apply_constraint_spec_check(prop)
                     if nid in session.mcts.nodes:
                         session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
                     session._emit(
@@ -486,6 +605,9 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             "summary": default_summary,
             "suspicious_proposal_ids": [],
         }
+        lit_block = format_literature_grounding_block(
+            session.paper_extractions, session.problem
+        )
         audit_data, _ = await session.llm.call_agent_json(
             agent_id=audit_referee_id,
             agent_Role_prompt=(
@@ -494,7 +616,10 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             phase=session.phase.value,
             generation=session.generation,
             purpose="Compute Lab Verification Audit",
-            user_prompt=build_phase2_audit_prompt(audit_digest),
+            user_prompt=build_phase2_audit_prompt(
+                audit_digest,
+                literature_grounding=lit_block,
+            ),
             fallback_payload=audit_fallback,
             allow_reserve=False,
         )
@@ -518,7 +643,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                 spec["sympy_code"],
                 "",
                 "",
-                5.0,
+                None,
                 0,
                 audit_referee.profile.name,
             )
@@ -627,6 +752,72 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                 "adversarial_outcomes": adversarial_outcomes,
                 "summary": str(audit["summary"]),
             },
+        )
+
+    # Optional WS-3 Cross-Method Triangulation across surviving VERIFIED proposals
+    if session.enable_triangulation:
+        expected_syms = (
+            list(session.constraint_spec.expected_symbols)
+            if session.constraint_spec is not None
+            else None
+        )
+        sym_assumptions = (
+            dict(session.constraint_spec.symbol_assumptions)
+            if session.constraint_spec is not None
+            else None
+        )
+        tri_summary = await run_triangulation_async(
+            active,
+            expected_symbols=expected_syms,
+            symbol_assumptions=sym_assumptions,
+        )
+        session.triangulation_summary = tri_summary
+        active_lookup = {p.proposal_id: p for p in active}
+        for pid in tri_summary.triangulated_proposal_ids:
+            tri_prop = active_lookup.get(pid)
+            if tri_prop is not None and tri_prop.verification.status == "VERIFIED":
+                tri_prop.verification.trust_level = "TRIANGULATED_VERIFIED"
+                nid = f"N-{tri_prop.proposal_id}"
+                if nid in session.mcts.nodes:
+                    session.mcts.update_node_from_proposal(
+                        nid, tri_prop, session._blackboard_dict()
+                    )
+
+        for idx, pair in enumerate(tri_summary.discrepancy_pairs, start=1):
+            err_str = (
+                f" (max_rel_error={pair.max_rel_error:.4g})"
+                if pair.max_rel_error is not None
+                else ""
+            )
+            obj_text = (
+                f"Cross-method triangulation discrepancy between {pair.proposal_a_id} "
+                f"({pair.track_a or 'track A'}) and {pair.proposal_b_id} "
+                f"({pair.track_b or 'track B'}){err_str}: {pair.detail}"
+            )
+            critique = StepCritique(
+                critique_id=f"C-TRI-G{session.generation}-{idx}",
+                generation=session.generation,
+                round_number=0,
+                reviewer_id="triangulation",
+                reviewer_name="Cross-Method Triangulation Gate",
+                is_scholar_interjection=False,
+                target_proposal_id=pair.proposal_a_id,
+                target_step_number=1,
+                severity="FATAL",
+                objection=obj_text,
+                suggested_fix_latex="",
+                rebuttal="",
+                resolved=False,
+            )
+            session.critiques.append(critique)
+            session._emit("critique_posted", {"critique": critique.model_dump()})
+            flag_text = f"[TRIANGULATION DISCREPANCY] {obj_text[:220]}"
+            if flag_text not in session.audit_flags:
+                session.audit_flags.append(flag_text)
+
+        session._emit(
+            "triangulation_completed",
+            {"triangulation": tri_summary.model_dump()},
         )
 
     session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
@@ -1233,7 +1424,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         )
 
     final_verif = await session._run_verification(
-        final_code, final_cdb, final_lean, 5.0, 0, None
+        final_code, final_cdb, final_lean, None, 0, None
     )
     apply_verification_strength(
         final_verif,
@@ -1245,9 +1436,21 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         for w in winner.verification.verification_warnings:
             if w not in final_verif.verification_warnings:
                 final_verif.verification_warnings.append(w)
+        if winner.verification.spec_checks_total > 0:
+            final_verif.spec_pass_rate = winner.verification.spec_pass_rate
+            final_verif.spec_checks_passed = winner.verification.spec_checks_passed
+            final_verif.spec_checks_total = winner.verification.spec_checks_total
+            final_verif.spec_check_results = [
+                r.model_copy(deep=True) for r in winner.verification.spec_check_results
+            ]
         if winner.verification.status == "WARNING" and final_verif.status == "VERIFIED":
             final_verif.status = "WARNING"
             final_verif.trust_level = "SELF_VERIFIED_WEAK"
+        elif (
+            winner.verification.trust_level == "TRIANGULATED_VERIFIED"
+            and final_verif.status == "VERIFIED"
+        ):
+            final_verif.trust_level = "TRIANGULATED_VERIFIED"
         elif (
             winner.verification.trust_level == "ADVERSARIALLY_VERIFIED"
             and final_verif.status == "VERIFIED"
@@ -1337,7 +1540,11 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         else session._blueprint["ste100_report"]
     )
     ste100_md = ste_fallback
-    ste_drafter = session.role_agent("phenomenologist", spendable=True, allow_reserve=True)
+    ste_drafter = (
+        None
+        if session.skip_ste100
+        else session.role_agent("phenomenologist", spendable=True, allow_reserve=True)
+    )
     if ste_drafter is not None:
         drafter_profile = session.agents[ste_drafter].profile
         session._move_agent(
@@ -1546,4 +1753,178 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "generations_completed": session.generation,
             "total_calls_used": session.budget.total_calls_used,
         },
+    )
+
+
+async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None:
+    """WS-4: Plan a ConventionRegistry + LemmaGraph DAG and prove ready lemmas in topological order."""
+    planner_id = session.role_agent("formal_theorist", spendable=True, allow_reserve=False)
+    if planner_id is None:
+        return None
+
+    planner = session.agents[planner_id]
+    session._move_agent(
+        planner_id,
+        ZoneId.CHALKBOARD,
+        "Planning Verified Lemma DAG decomposition",
+        "Decomposing problem into a dependency-ordered Lemma DAG and Convention Registry.",
+    )
+    spec_contract = (
+        session.constraint_spec.prompt_contract() if session.constraint_spec is not None else ""
+    )
+    plan_res = await session.llm.call_agent_json_ex(
+        agent_id=planner_id,
+        agent_Role_prompt=(
+            f"You are {planner.profile.name}, {planner.profile.role_title}. "
+            "Decompose the physics problem into a verified Lemma DAG."
+        ),
+        phase=session.phase.value,
+        generation=session.generation,
+        purpose="WS-4 Lemma DAG Decomposition Plan",
+        user_prompt=build_lemma_plan_prompt(
+            session.problem,
+            session.directives,
+            session.papers,
+            constraint_spec_contract=spec_contract,
+        ),
+        fallback_payload={},
+        allow_reserve=False,
+    )
+    if plan_res.fallback_reason is not None:
+        return None
+
+    graph: LemmaGraph | None = parse_lemma_plan_payload(
+        plan_res.data, session_id=session.session_id
+    )
+    if graph is None:
+        return None
+
+    session.lemma_graph = graph
+    session._emit("lemma_graph_planned", {"lemma_graph": graph.model_dump()})
+    await session._pause()
+
+    proposers = session.expander_ids()
+    order = graph.topological_order()
+    for idx, lid in enumerate(order):
+        node = graph.nodes[lid]
+        if any(graph.nodes[dep].verification_status != "VERIFIED" for dep in node.depends_on):
+            continue
+
+        spendable = [a for a in proposers if session.budget.can_spend(a, allow_reserve=False)]
+        if not spendable:
+            break
+        aid = spendable[idx % len(spendable)]
+        agent = session.agents[aid]
+        dep_ctx = graph.build_dependency_context(lid)
+
+        session._move_agent(
+            aid,
+            ZoneId.CHALKBOARD,
+            f"Proving lemma {lid}: {node.title[:48]}",
+            f"Deriving and verifying lemma {lid} using upstream verified dependencies.",
+        )
+        prove_res = await session._call_agent_with_scratchpad(
+            agent_id=aid,
+            agent_role_prompt=(
+                f"You are {agent.profile.name}, {agent.profile.role_title}. "
+                f"{agent.profile.specialty}"
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose=f"WS-4 Lemma Proof ({lid})",
+            user_prompt=build_lemma_prove_prompt(
+                session.problem,
+                node,
+                dep_ctx,
+                max_scratchpad_turns=session.max_scratchpad_turns,
+            ),
+            fallback_payload={},
+            allow_reserve=False,
+        )
+        if prove_res.fallback_reason is not None or not isinstance(prove_res.data, dict):
+            node.verification_status = "FAILED"
+            node.stderr = f"Provider fallback: {prove_res.fallback_reason}"
+            continue
+
+        node.author_id = aid
+        node.latex = str(prove_res.data.get("latex") or node.latex)
+        node.sympy_code = str(prove_res.data.get("sympy_code") or "")
+        await verify_lemma_node_async(graph, lid)
+
+        # Targeted lemma-level repair retries if initial lemma verification failed
+        for retry in range(1, session.max_repair_retries + 1):
+            if node.verification_status == "VERIFIED":
+                break
+            if not session.budget.can_spend(aid, allow_reserve=False):
+                break
+            repair_prompt = (
+                f"{build_lemma_prove_prompt(session.problem, node, dep_ctx)}\n\n"
+                f"Previous attempt failed verification:\nCode:\n{node.sympy_code}\n"
+                f"Error:\n{node.stderr}\n"
+                "Fix the lemma proof and return JSON: {latex, sympy_code, explanation}."
+            )
+            rep_res = await session.llm.call_agent_json_ex(
+                agent_id=aid,
+                agent_Role_prompt=f"You are {agent.profile.name}, {agent.profile.role_title}.",
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose=f"WS-4 Lemma Repair ({lid}, attempt {retry})",
+                user_prompt=repair_prompt,
+                fallback_payload={},
+                allow_reserve=False,
+            )
+            if rep_res.fallback_reason is not None or not isinstance(rep_res.data, dict):
+                break
+            if rep_res.data.get("latex"):
+                node.latex = str(rep_res.data["latex"])
+            if rep_res.data.get("sympy_code"):
+                node.sympy_code = str(rep_res.data["sympy_code"])
+            await verify_lemma_node_async(graph, lid)
+
+        session._emit(
+            "lemma_verified",
+            {
+                "lemma": node.model_dump(),
+                "lemma_graph": graph.model_dump(),
+            },
+        )
+        await session._pause()
+
+    verified_nodes = [
+        graph.nodes[lid] for lid in order if graph.nodes[lid].verification_status == "VERIFIED"
+    ]
+    all_nodes = [graph.nodes[lid] for lid in order]
+    steps = [
+        DerivationStep(
+            step_number=i,
+            statement=f"[{n.lemma_id}] {n.title}: {n.statement}",
+            latex=n.latex or n.statement,
+        )
+        for i, n in enumerate(verified_nodes or all_nodes, start=1)
+    ]
+    composed_code = graph.compose_final_proposal_code()
+    terminal = verified_nodes[-1] if verified_nodes else all_nodes[-1]
+    all_verified = len(verified_nodes) == len(all_nodes) and bool(all_nodes)
+
+    return Proposal(
+        proposal_id="P-DAG-1",
+        title=f"Verified Lemma DAG Derivation ({len(verified_nodes)}/{len(all_nodes)} lemmas)",
+        author_id=planner_id,
+        author_name=planner.profile.name,
+        is_wildcard_scholar=planner.profile.is_scholar,
+        generation=session.generation,
+        methodology_track="lemma_dag",
+        physical_regime=graph.conventions.units or "Verified Lemma DAG",
+        assumptions=[
+            f"{k}: {v}" for k, v in graph.conventions.conventions.items()
+        ] or ["Structured lemma DAG conventions"],
+        core_ansatz_latex=terminal.latex or terminal.statement,
+        steps=steps,
+        limiting_cases=[n.title for n in verified_nodes],
+        falsifiable_prediction=terminal.statement,
+        verification=VerificationArtifact(
+            code=composed_code,
+            status="VERIFIED" if all_verified else "PENDING",
+            trust_level="SELF_VERIFIED" if all_verified else "UNVERIFIED",
+        ),
     )

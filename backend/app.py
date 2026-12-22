@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .auth_sessions import AuthSessionStore, hash_secret
 from .budget import QuotaExhaustedError
+from .latex_extractor import LatexExtractionError, fetch_and_extract_arxiv_source
 from .llm_provider import DECORRELATION_PRESET_SPECS, close_shared_http_client
 from .logging_config import RequestCorrelationMiddleware, configure_logging
 from .metrics import (
@@ -50,8 +51,9 @@ from .orchestrator import (
     SandboxUnavailableError,
     TooManySubscribersError,
 )
+from .orchestrator.constraint_spec import PhysicsConstraintSpec
 from .orchestrator.roles import missing_required_roles
-from .paper_resolver import PaperResolutionError, resolve_paper_from_url
+from .paper_resolver import PaperResolutionError, extract_arxiv_id, resolve_paper_from_url
 from .persistence import PersistenceStore
 from .pubsub import EventPubSub, build_pubsub_from_env, get_redis_url
 from .run_limits import (
@@ -770,6 +772,21 @@ async def add_project_reference(
     if req.key_constraint:
         paper = paper.model_copy(update={"key_constraint": req.key_constraint})
     saved = await asyncio.to_thread(STORE.upsert_project_reference, project_id, paper)
+    arxiv_id = extract_arxiv_id(saved.url)
+    if arxiv_id:
+        try:
+            extraction = await fetch_and_extract_arxiv_source(
+                saved.arxiv_id or arxiv_id,
+                reference_id=saved.reference_id,
+            )
+            await asyncio.to_thread(STORE.save_reference_extraction, extraction)
+        except (LatexExtractionError, PaperResolutionError) as exc:
+            logger.info(
+                "Skipping arXiv LaTeX extraction for %s (%s): %s",
+                saved.arxiv_id or arxiv_id,
+                saved.reference_id,
+                exc,
+            )
     if req.session_id:
         try:
             session = await _get_or_restore_session_async(req.session_id, principal=principal)
@@ -779,6 +796,59 @@ async def add_project_reference(
             pass
     refs = await asyncio.to_thread(STORE.list_project_references, project_id)
     return {"ok": True, "paper": saved.model_dump(), "references": [p.model_dump() for p in refs]}
+
+
+@api.get("/api/projects/{project_id}/references/{reference_id}/extraction")
+async def get_project_reference_extraction(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    reference_id: Annotated[str, FastAPIPath(pattern=r"^[a-f0-9]{10,32}$")],
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    project = await asyncio.to_thread(STORE.get_project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
+    if not any(r.reference_id == reference_id for r in refs):
+        raise HTTPException(status_code=404, detail="Reference not found")
+    extraction = await asyncio.to_thread(STORE.load_reference_extraction, reference_id)
+    if extraction is None:
+        raise HTTPException(status_code=404, detail="Reference extraction not found")
+    return {"ok": True, "extraction": extraction.model_dump()}
+
+
+@api.post("/api/projects/{project_id}/references/{reference_id}/extract")
+async def extract_project_reference_latex(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    reference_id: Annotated[str, FastAPIPath(pattern=r"^[a-f0-9]{10,32}$")],
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    project = await asyncio.to_thread(STORE.get_project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
+    target = next((r for r in refs if r.reference_id == reference_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Reference not found")
+    arxiv_id = extract_arxiv_id(target.url)
+    if not arxiv_id:
+        raise HTTPException(
+            status_code=422,
+            detail="On-demand LaTeX extraction is only supported for arXiv reference URLs.",
+        )
+    try:
+        extraction = await fetch_and_extract_arxiv_source(
+            target.arxiv_id or arxiv_id,
+            reference_id=target.reference_id,
+        )
+    except (LatexExtractionError, PaperResolutionError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await asyncio.to_thread(STORE.save_reference_extraction, extraction)
+    return {"ok": True, "extraction": extraction.model_dump()}
 
 
 @api.delete("/api/projects/{project_id}/references/{reference_id}")
@@ -944,6 +1014,11 @@ async def create_session(
         else:
             _check_run_capacity(principal.user_id)
     publisher = EVENT_PUBSUB.publish_sync if EVENT_PUBSUB is not None else None
+    parsed_constraint_spec = (
+        PhysicsConstraintSpec.model_validate(req.constraint_spec)
+        if req.constraint_spec is not None
+        else None
+    )
     session = await asyncio.to_thread(
         DeliberationSession,
         problem=req.problem,
@@ -953,6 +1028,13 @@ async def create_session(
         search_mode=req.search_mode,
         mcts_rollouts=req.mcts_rollouts,
         beam_width=req.beam_width,
+        max_scratchpad_turns=req.max_scratchpad_turns,
+        budget_policy=req.budget_policy,
+        enable_phase0_spec=req.enable_phase0_spec,
+        constraint_spec=parsed_constraint_spec,
+        enable_triangulation=req.enable_triangulation,
+        derivation_mode=req.derivation_mode,
+        skip_ste100=req.skip_ste100,
         exploration_c=req.exploration_c,
         llm_config=req.llm_config,
         decorrelation_preset=req.decorrelation_preset,

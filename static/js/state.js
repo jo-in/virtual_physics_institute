@@ -66,6 +66,12 @@ export const state = {
   critiques: [],
   leaderboard: [],
   winningProposalId: null,
+  constraintSpec: null,
+  triangulationSummary: null,
+  lemmaGraph: null,
+  scratchpadSteps: [],
+  referenceExtractions: {},
+  openExtractions: {},
   mctsTree: { total_nodes: 0, nodes: [], best_node_id: null },
   report: null,
   phase: "idle",
@@ -382,6 +388,15 @@ export function renderLaunchPreview() {
         : "";
   const rawProv = document.getElementById("provider-select")?.value || "benchmark";
   const prov = rawProv === "openai_compatible" ? "OpenAI-Compatible" : rawProv;
+  const budgetPolicy = document.getElementById("budget-policy-select")?.value || "equal";
+  const derivMode = document.getElementById("derivation-mode-select")?.value || "monolithic";
+  const phase0On = Boolean(document.getElementById("phase0-spec-toggle")?.checked);
+  const triOn = Boolean(document.getElementById("triangulation-toggle")?.checked);
+  const featureBadges = [];
+  if (phase0On) featureBadges.push('<span class="badge">Phase 0 Spec</span>');
+  if (triOn) featureBadges.push('<span class="badge">Triangulation</span>');
+  if (derivMode === "lemma_dag") featureBadges.push('<span class="badge">Lemma DAG</span>');
+  if (budgetPolicy === "compute_heavy") featureBadges.push('<span class="badge">Compute-Heavy</span>');
   const problem = document.getElementById("problem-input")?.value.trim() || "No active project selected — switch or create one via 📁 Projects";
   el.innerHTML = `
     <div style="font-size:14px;color:var(--text-main);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -391,6 +406,7 @@ export function renderLaunchPreview() {
       <span class="badge">B = ${escapeHtml(budget)} / agent</span>
       <span class="badge">${escapeHtml(modeLabel)}${modeDetail}</span>
       <span class="badge">Backend: ${escapeHtml(prov)}</span>
+      ${featureBadges.join("")}
       <span class="badge">${state.sessionId ? `Active: ${escapeHtml(state.sessionId)}` : "Ready to launch"}</span>
     </div>
   `;

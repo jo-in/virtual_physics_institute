@@ -404,6 +404,9 @@
               <ul>
                 <li><strong>Frontier Decorrelated:</strong> Distributes Google Gemini, Anthropic Claude, OpenAI
                   o-series, and DeepSeek across roles.</li>
+                <li><strong>Role-Tiered Reasoning (<code>reasoning_tiered</code>):</strong> Concentrates frontier
+                  high-effort reasoning models on mathematical derivation, compute, and adversarial referee roles while
+                  assigning fast models to summarization.</li>
                 <li><strong>Local Ollama Multi-Family:</strong> Distributes Qwen, DeepSeek-R1, Llama, and Mistral
                   locally without external API dependencies.</li>
                 <li><strong>Custom Per-Agent Matrix:</strong> Manually configure provider (including
@@ -451,7 +454,9 @@
                 projects automatically syncs the Launch Console's Search Mode to the project default (while still
                 allowing per-run overrides), and active project selection persists across browser reloads. You can also
                 open <strong>arXiv Library</strong> to pin a reference paper by URL (arXiv, DOI, or publisher page)
-                directly to the active project.</p>
+                directly to the active project—for arXiv papers, the institute automatically extracts labeled LaTeX
+                equations, conventions, and tables (inspectable via <strong>📐 Equations</strong> or refreshed via
+                <strong>↻ Extract LaTeX</strong>) to ground Phases 0–2.</p>
             </div>
 
             <!-- 5. The Five Deliberation Phases -->
@@ -461,12 +466,20 @@
                 (<code>✓</code> on completed steps, a pulsing active node while running, and <code>!</code> if a phase
                 fails):</p>
               <ol>
-                <li><strong>Phase 1: Isolated Brainstorming &amp; arXiv Grounding:</strong> Theorists propose initial
-                  ansätze in parallel isolation to eliminate early anchoring. Wildcard scholars inject lateral ideas
-                  from Scholars' Commons.</li>
-                <li><strong>Phase 2: Formalization &amp; Multi-Prover Verification:</strong> Proposals are expanded into
-                  numbered LaTeX derivation steps and compiled with verification scripts. The Compute Lab executes
-                  isolated tests and triggers automated self-repair patches on failure.</li>
+                <li><strong>Phase 0 (Optional) — Frozen Physics Constraint Spec:</strong> Before brainstorming begins,
+                  the formal theorist compiles a frozen executable specification (conventions, target variable
+                  <code>RESULT_EXPR</code>, dimensional/symmetry/limit checks) that mechanically scores every proposal
+                  (<code>spec_pass_rate</code>).</li>
+                <li><strong>Phase 1: Isolated Brainstorming, arXiv Grounding &amp; Optional Lemma DAG:</strong>
+                  Theorists propose initial ansätze in parallel isolation (optionally assigned to orthogonal
+                  <em>Analytical</em>, <em>Formalism</em>, and <em>Direct Numerical</em> tracks for Cross-Method
+                  Triangulation, or decomposed into a dependency-ordered <em>Verified Lemma DAG</em>). Agents may run
+                  exploratory SymPy/SciPy/mpmath turns in the interactive Compute Lab REPL before committing JSON.</li>
+                <li><strong>Phase 2: Formalization, Multi-Prover Verification &amp; Triangulation:</strong> Proposals
+                  are expanded into numbered LaTeX derivation steps and verified in isolated sandboxes with automated
+                  self-repair, independent Referee adversarial checks, and optional Cross-Method Triangulation
+                  (promoting corroborated derivations to <code>TRIANGULATED_VERIFIED</code> and injecting discrepancies
+                  as <code>FATAL</code> critiques).</li>
                 <li><strong>Phase 3: Adversarial Debate &amp; Step-Pinned Critiques:</strong> Dr. Pauli and team post
                   critiques linked to exact step numbers (e.g. <code>Proposal P1 → Step 3</code>). Authors submit
                   mathematical rebuttals.</li>
@@ -476,7 +489,7 @@
                   Compatibility, Falsifiability) with self-voting strictly barred.</li>
                 <li><strong>Phase 5: Synthesis &amp; Dual Publication:</strong> The winning derivation evolves via the
                   selected search strategy (or next generation $$g+1$$) and is compiled into a dual-format final
-                  publication.</li>
+                  publication (with an optional <code>skip_ste100</code> toggle to conserve calls).</li>
               </ol>
             </div>
 
@@ -514,9 +527,12 @@
                   surviving contenders each round down to a single verified champion.</li>
                 <li><strong>Linear Multi-Generation (<code>standard</code>):</strong> Progresses sequentially through
                   generations ($$g = 1 \dots G$$), refining winning proposals without tree branching.</li>
-                <li><strong>Equal Call Quotas:</strong> Every researcher receives an identical call budget $$B$$ (UI
-                  presets 5, 25, 100, 200; API range 4–250). A mandatory closing reserve ($$B_{\text{reserve}} = 1$$)
-                  protects publication synthesis from token starvation.</li>
+                <li><strong>Equal vs. Compute-Heavy Call Quotas:</strong> In <code>equal</code> mode every researcher
+                  receives an identical call budget $$B$$ (UI presets 5, 25, 100, 200; API range 4–250). Enable
+                  <strong>Compute-Heavy 80/20</strong> (<code>compute_heavy</code>) under <em>Advanced Physics
+                    Engine</em> to concentrate budget on mathematical derivation, compute, and referee roles. A
+                  mandatory closing reserve ($$B_{\text{reserve}} = 1$$) protects publication synthesis from token
+                  starvation.</li>
               </ul>
             </div>
 
@@ -647,6 +663,45 @@
                 <input id="autorun-toggle" type="checkbox" checked />
                 Auto-run phases continuously after launch
               </label>
+              <details id="advanced-physics-controls" class="advanced-controls">
+                <summary>Advanced Physics Engine (Phase 0 Spec, Triangulation, Lemma DAG, REPL)</summary>
+                <div class="advanced-controls-body">
+                  <div class="row-inline" style="flex-wrap:wrap;">
+                    <div style="flex:1;min-width:130px;">
+                      <label for="budget-policy-select">Budget Policy</label>
+                      <select id="budget-policy-select">
+                        <option value="equal" selected>Equal Per-Agent</option>
+                        <option value="compute_heavy">Compute-Heavy (80/20)</option>
+                      </select>
+                    </div>
+                    <div style="flex:1;min-width:130px;">
+                      <label for="derivation-mode-select">Derivation Mode</label>
+                      <select id="derivation-mode-select">
+                        <option value="monolithic" selected>Monolithic</option>
+                        <option value="lemma_dag">Verified Lemma DAG</option>
+                      </select>
+                    </div>
+                    <div style="width:105px;">
+                      <label for="scratchpad-turns-input">REPL Turns</label>
+                      <input id="scratchpad-turns-input" type="number" min="0" max="6" value="3" />
+                    </div>
+                  </div>
+                  <div class="advanced-checkbox-grid">
+                    <label class="checkbox-label">
+                      <input id="phase0-spec-toggle" type="checkbox" />
+                      Phase 0 Frozen Physics Constraint Spec
+                    </label>
+                    <label class="checkbox-label">
+                      <input id="triangulation-toggle" type="checkbox" />
+                      Cross-Method Triangulation (Analytic / Formalism / Numeric)
+                    </label>
+                    <label class="checkbox-label">
+                      <input id="skip-ste100-toggle" type="checkbox" />
+                      Skip Part I (ASD-STE100) summary to save calls
+                    </label>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <div class="control-card">
@@ -861,6 +916,7 @@
                   title="Heterogeneous Multi-Model Decorrelation Mode">
                   <option value="uniform" selected>Uniform Single-Backend</option>
                   <option value="frontier_decorrelated">Frontier Decorrelated (Gemini + Claude + o3 + DeepSeek)</option>
+                  <option value="reasoning_tiered">Role-Tiered Reasoning (High-Effort Math/Referee + Fast Summarizers)</option>
                   <option value="local_ollama_ensemble">Local Ollama Multi-Family (Qwen + R1 + Llama + Mistral)</option>
                   <option value="custom_per_agent">Custom Per-Agent Model Matrix</option>
                 </select>
@@ -872,6 +928,11 @@
 
         <!-- 4. CHALKBOARD DERIVATION GRAPH MODAL -->
         <section class="modal-panel" data-modal="chalkboard">
+          <div id="chalkboard-insights" class="chalkboard-insights">
+            <div id="constraint-spec-panel" class="insight-panel hidden"></div>
+            <div id="triangulation-panel" class="insight-panel hidden"></div>
+            <div id="lemma-graph-panel" class="insight-panel hidden"></div>
+          </div>
           <div id="proposals-container" class="proposals-container">
             <div class="empty-state">
               <h3>Chalkboard Hall Standing By</h3>
@@ -919,6 +980,13 @@
             <div id="sympy-console" class="sympy-console">
               <p class="empty-hint">SymPy, Cadabra2 tensor, and Lean 4 / PhysLean verification logs will appear in Phase
                 2.</p>
+            </div>
+          </div>
+          <div class="lab-section">
+            <h3>Interactive Compute Lab Scratchpad (SymPy / SciPy / mpmath REPL)</h3>
+            <div id="scratchpad-console" class="sympy-console">
+              <p class="empty-hint">Exploratory symbolic &amp; numerical REPL steps will stream here when agents compute
+                before committing proposals.</p>
             </div>
           </div>
           <div class="lab-section">

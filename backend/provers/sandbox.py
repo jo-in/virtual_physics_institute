@@ -21,6 +21,38 @@ logger = logging.getLogger("backend.verifier")
 
 _T = TypeVar("_T")
 
+DEFAULT_SYMPY_TIMEOUT_SECONDS = 15.0
+DEFAULT_NUMERIC_TIMEOUT_SECONDS = 30.0
+DEFAULT_LEAN_TIMEOUT_SECONDS = 45.0
+
+
+def _read_timeout_env(env_var: str, default: float, *, minimum: float = 1.0, maximum: float = 120.0) -> float:
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %.1fs", env_var, raw, default)
+        return default
+    return max(minimum, min(maximum, val))
+
+
+def get_sympy_timeout_seconds() -> float:
+    """Return configured SymPy/Cadabra verification timeout (VPI_SYMPY_TIMEOUT_SECONDS, default 15s)."""
+    return _read_timeout_env("VPI_SYMPY_TIMEOUT_SECONDS", DEFAULT_SYMPY_TIMEOUT_SECONDS, maximum=120.0)
+
+
+def get_numeric_timeout_seconds() -> float:
+    """Return configured numerical scratchpad timeout (VPI_NUMERIC_TIMEOUT_SECONDS, default 30s)."""
+    return _read_timeout_env("VPI_NUMERIC_TIMEOUT_SECONDS", DEFAULT_NUMERIC_TIMEOUT_SECONDS, maximum=120.0)
+
+
+def get_lean_timeout_seconds() -> float:
+    """Return configured Lean 4 verification timeout (VPI_LEAN_TIMEOUT_SECONDS, default 45s)."""
+    return _read_timeout_env("VPI_LEAN_TIMEOUT_SECONDS", DEFAULT_LEAN_TIMEOUT_SECONDS, maximum=180.0)
+
+
 ALLOWED_MODULES = {
     "sympy",
     "math",
@@ -28,9 +60,21 @@ ALLOWED_MODULES = {
     "fractions",
     "decimal",
     "numpy",
+    "scipy",
+    "mpmath",
     "itertools",
     "functools",
 }
+
+FORBIDDEN_SUBMODULES = frozenset(
+    {
+        "scipy.io",
+        "scipy.datasets",
+        "numpy.f2py",
+        "numpy.ctypeslib",
+        "numpy.testing",
+    }
+)
 
 FORBIDDEN_BUILTINS = {
     "open",
@@ -81,6 +125,22 @@ FORBIDDEN_NAMES = {
     "memmap",
     "tofile",
     "dump",
+    "loadmat",
+    "savemat",
+    "whosmat",
+    "mmread",
+    "mmwrite",
+    "mminfo",
+    "hb_read",
+    "hb_write",
+    "wavfile",
+    "netcdf_file",
+    "arff",
+    "loadarff",
+    "fortranfile",
+    "FortranFile",
+    "readsav",
+    "datasets",
     "os",
     "sys",
     "subprocess",
@@ -177,16 +237,35 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                     raise UnsafeVerificationCodeError(
                         f"Disallowed import '{alias.name}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
                     )
+                if any(
+                    alias.name == bad or alias.name.startswith(bad + ".")
+                    for bad in FORBIDDEN_SUBMODULES
+                ):
+                    raise UnsafeVerificationCodeError(
+                        f"Disallowed submodule import '{alias.name}' (file/dataset/native I/O blocked)."
+                    )
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 raise UnsafeVerificationCodeError("Relative imports are disallowed.")
-            root = (node.module or "").split(".")[0]
+            mod_name = node.module or ""
+            root = mod_name.split(".")[0]
             if root not in ALLOWED_MODULES:
                 raise UnsafeVerificationCodeError(
                     f"Disallowed import from '{node.module}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
                 )
+            if any(
+                mod_name == bad or mod_name.startswith(bad + ".")
+                for bad in FORBIDDEN_SUBMODULES
+            ):
+                raise UnsafeVerificationCodeError(
+                    f"Disallowed submodule import from '{mod_name}' (file/dataset/native I/O blocked)."
+                )
             for alias in node.names:
-                if alias.name in FORBIDDEN_NAMES:
+                qualified = f"{mod_name}.{alias.name}" if mod_name else alias.name
+                if alias.name in FORBIDDEN_NAMES or any(
+                    qualified == bad or qualified.startswith(bad + ".")
+                    for bad in FORBIDDEN_SUBMODULES
+                ):
                     raise UnsafeVerificationCodeError(
                         f"Forbidden import '{alias.name}' (string evaluation / file / OS access)."
                     )
@@ -195,7 +274,11 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Dunder attribute access '{node.attr}' is disallowed."
                 )
-            if node.attr in FORBIDDEN_NAMES:
+            if node.attr in FORBIDDEN_NAMES or (
+                node.attr == "io"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "scipy"
+            ):
                 raise UnsafeVerificationCodeError(
                     f"Forbidden attribute '{node.attr}' (string evaluation / file / OS access)."
                 )
@@ -472,7 +555,8 @@ def _setup_sandbox():
     _blocked_events = _BLOCKED_EVENTS
     _blocked_prefixes = _BLOCKED_PREFIXES
     _write_flags = _WRITE_FLAGS
-    _allowed_roots = frozenset({"sympy", "math", "cmath", "fractions", "decimal", "numpy", "itertools", "functools"})
+    _allowed_roots = frozenset({"sympy", "math", "cmath", "fractions", "decimal", "numpy", "scipy", "mpmath", "itertools", "functools"})
+    _forbidden_submodules = frozenset({"scipy.io", "scipy.datasets", "numpy.f2py", "numpy.ctypeslib", "numpy.testing"})
     _raw_builtins = __builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__
     _orig_import = _raw_builtins.get("__import__")
 
@@ -515,6 +599,13 @@ def _setup_sandbox():
         root = name.split(".")[0]
         if root not in _allowed_roots:
             raise PermissionError(f"sandbox: import of '{name}' is blocked")
+        if any(name == bad or name.startswith(bad + ".") for bad in _forbidden_submodules):
+            raise PermissionError(f"sandbox: submodule import '{name}' is blocked")
+        if fromlist:
+            for item in fromlist:
+                qual = f"{name}.{item}"
+                if any(qual == bad or qual.startswith(bad + ".") for bad in _forbidden_submodules):
+                    raise PermissionError(f"sandbox: submodule import '{qual}' is blocked")
         return _orig_import(name, globals, locals, fromlist, level)
 
     _allowed_names = (
@@ -869,6 +960,12 @@ def _build_container_command(
         "/work",
         "-e",
         "HOME=/tmp",
+        "-e",
+        "OPENBLAS_MAIN_FREE=1",
+        "-e",
+        "OPENBLAS_NUM_THREADS=1",
+        "-e",
+        "OMP_NUM_THREADS=1",
         image,
         *inner_cmd,
     ])
@@ -930,10 +1027,12 @@ def _run_container_contained(
 def _sandbox_env(scratch: str | None = None) -> dict[str, str]:
     env = {
         "PATH": "/usr/bin:/bin",
+        "OPENBLAS_MAIN_FREE": "1",
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
     }
     if scratch is not None:
         env["HOME"] = scratch

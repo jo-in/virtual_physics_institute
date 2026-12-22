@@ -176,6 +176,28 @@ DECORRELATION_PRESET_SPECS: dict[str, dict[str, Any]] = {
             "scholar_2": LLMConfig(provider="gemini", model="gemini-2.5-flash"),
         },
     },
+    "reasoning_tiered": {
+        "label": "Role-Tiered Reasoning (High-Effort Math/Referee + Fast Summarizers)",
+        "description": "Concentrates frontier high-effort reasoning models on derivation, compute, and adversarial verification while assigning fast/low-cost models to summarization and utility roles.",
+        "assignments": {
+            "theorist": LLMConfig(
+                provider="gemini", model="gemini-2.5-pro", reasoning_effort="high"
+            ),
+            "computational": LLMConfig(
+                provider="deepseek", model="deepseek-reasoner", reasoning_effort="high"
+            ),
+            "referee": LLMConfig(
+                provider="anthropic",
+                model="claude-sonnet-4-20250514",
+                reasoning_effort="high",
+            ),
+            "scholar_1": LLMConfig(
+                provider="openai", model="o3-mini", reasoning_effort="high"
+            ),
+            "phenomenologist": LLMConfig(provider="openai", model="gpt-4o-mini"),
+            "scholar_2": LLMConfig(provider="gemini", model="gemini-2.5-flash"),
+        },
+    },
     "local_ollama_ensemble": {
         "label": "Local Multi-Family Ollama Ensemble (Qwen + DeepSeek-R1 + Llama + Mistral)",
         "description": "Zero-cloud-key ensemble assigning distinct open-weights architectures across roles via local Ollama.",

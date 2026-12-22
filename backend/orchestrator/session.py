@@ -9,12 +9,20 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ..budget import BudgetGuard, BudgetRecord
-from ..llm_provider import BudgetedLLMClient
+from ..budget import BudgetGuard, BudgetRecord, compute_budget_allocation
+from ..latex_extractor import PaperExtraction
+from ..lemma_graph import LemmaGraph
+from ..llm_provider import BudgetedLLMClient, LLMCallResult
 from ..logging_config import bind_session_id
 from ..mcts import MCTSDerivationTree
 from ..payloads import ProposalPayload, coerce_payload, coerce_steps
 from ..persistence import PersistenceStore, Row
+from ..provers.scratchpad import (
+    ScratchpadStepResult,
+    format_scratchpad_transcript,
+    is_compute_action,
+    run_compute_step_async,
+)
 from ..scenarios import (
     get_benchmark_blueprint,
     get_custom_problem_scaffold,
@@ -25,7 +33,9 @@ from ..schemas import (
     AgentProfile,
     AgentRuntimeState,
     ArxivPaper,
+    BudgetPolicy,
     DecorrelationPresetName,
+    DerivationMode,
     DerivationStep,
     DualFormatReport,
     LLMConfig,
@@ -36,6 +46,7 @@ from ..schemas import (
     RubricVote,
     SearchMode,
     StepCritique,
+    TriangulationSummary,
     VerificationArtifact,
     WorldEvent,
     ZoneId,
@@ -43,6 +54,10 @@ from ..schemas import (
 )
 from ..security import server_key_allowed_for
 from ..verifier import run_verification_suite_async
+from .constraint_spec import (
+    PhysicsConstraintSpec,
+    evaluate_proposal_against_spec_async,
+)
 from .mcts_runner import (
     checkpoint_fallback_template,
     execute_single_mcts_rollout,
@@ -109,6 +124,13 @@ class DeliberationSession:
         agent_llm_overrides: dict[str, LLMConfig] | None = None,
         pace_seconds: float = 0.18,
         max_repair_retries: int = 2,
+        max_scratchpad_turns: int = 3,
+        budget_policy: BudgetPolicy = "equal",
+        enable_phase0_spec: bool = False,
+        constraint_spec: PhysicsConstraintSpec | None = None,
+        enable_triangulation: bool = False,
+        derivation_mode: DerivationMode = "monolithic",
+        skip_ste100: bool = False,
         store: PersistenceStore | None = None,
         session_id: str | None = None,
         persist_initial: bool = True,
@@ -119,6 +141,7 @@ class DeliberationSession:
         roster: list[AgentProfile] | None = None,
         event_publisher: Callable[[str, WorldEvent], None] | None = None,
         arxiv_fetcher: Callable[[str, int], Awaitable[list[ArxivPaper]]] | None = None,
+        paper_extractions: list[PaperExtraction] | None = None,
     ) -> None:
         self.session_id = session_id or uuid.uuid4().hex[:10]
         self.owner_id = owner_id
@@ -134,6 +157,19 @@ class DeliberationSession:
         self.exploration_c = exploration_c
         self.pace_seconds = pace_seconds
         self.max_repair_retries = max(0, max_repair_retries)
+        self.max_scratchpad_turns = max(0, min(6, max_scratchpad_turns))
+        self.budget_policy: BudgetPolicy = budget_policy
+        self.enable_phase0_spec = bool(enable_phase0_spec)
+        self.constraint_spec: PhysicsConstraintSpec | None = (
+            constraint_spec.model_copy(deep=True) if constraint_spec is not None else None
+        )
+        if self.constraint_spec is not None:
+            self.constraint_spec.frozen = True
+        self.enable_triangulation = bool(enable_triangulation)
+        self.derivation_mode: DerivationMode = derivation_mode
+        self.triangulation_summary: TriangulationSummary | None = None
+        self.lemma_graph: LemmaGraph | None = None
+        self.skip_ste100 = bool(skip_ste100)
         self.llm_config = llm_config or LLMConfig()
         self.decorrelation_preset: DecorrelationPresetName = decorrelation_preset
         client_supplied_key = bool(self.llm_config.api_key) or any(
@@ -160,11 +196,18 @@ class DeliberationSession:
         if not active_roster:
             active_roster = DEFAULT_ROSTER
 
+        role_map = {prof.agent_id: prof.role for prof in active_roster}
+        per_agent_caps = compute_budget_allocation(
+            role_map,
+            budget_per_agent,
+            policy=self.budget_policy,
+        )
+
         self.agents: dict[str, AgentRuntimeState] = {
             prof.agent_id: AgentRuntimeState(
                 profile=prof,
                 current_zone=prof.home_zone,
-                max_calls=budget_per_agent,
+                max_calls=per_agent_caps.get(prof.agent_id, budget_per_agent),
             )
             for prof in active_roster
         }
@@ -183,6 +226,7 @@ class DeliberationSession:
             closing_reserve=1,
             on_consume=self._on_budget_consumed,
             max_usd_budget=max_usd_budget,
+            per_agent_max_calls=per_agent_caps,
         )
         self.llm = BudgetedLLMClient(
             config=self.llm_config,
@@ -207,6 +251,7 @@ class DeliberationSession:
 
         self.directives: list[str] = []
         self.papers: list[ArxivPaper] = []
+        self.paper_extractions: list[PaperExtraction] = list(paper_extractions or [])
         self.proposals: list[Proposal] = []
         self.critiques: list[StepCritique] = []
         self.audit_flags: list[str] = []
@@ -284,6 +329,17 @@ class DeliberationSession:
             roster=restored_roster or None,
             pace_seconds=pace_seconds,
             max_repair_retries=int(cfg_blob.get("max_repair_retries", 2)),
+            max_scratchpad_turns=int(cfg_blob.get("max_scratchpad_turns", 3)),
+            budget_policy=cfg_blob.get("budget_policy", "equal"),
+            enable_phase0_spec=bool(cfg_blob.get("enable_phase0_spec", False)),
+            constraint_spec=(
+                PhysicsConstraintSpec.model_validate(st["constraint_spec"])
+                if st.get("constraint_spec")
+                else None
+            ),
+            enable_triangulation=bool(cfg_blob.get("enable_triangulation", False)),
+            derivation_mode=cfg_blob.get("derivation_mode", "monolithic"),
+            skip_ste100=bool(cfg_blob.get("skip_ste100", False)),
             store=store,
             session_id=rec["session_id"],
             persist_initial=False,
@@ -305,6 +361,15 @@ class DeliberationSession:
         session.proposals = [Proposal(**p) for p in st.get("proposals", [])]
         session.critiques = [StepCritique(**c) for c in st.get("critiques", [])]
         session.audit_flags = list(st.get("audit_flags", []))
+        if st.get("triangulation_summary"):
+            session.triangulation_summary = TriangulationSummary.model_validate(
+                st["triangulation_summary"]
+            )
+        persisted_graph = store.load_lemma_graph(session_id)
+        if persisted_graph is not None:
+            session.lemma_graph = persisted_graph
+        elif st.get("lemma_graph"):
+            session.lemma_graph = LemmaGraph.model_validate(st["lemma_graph"])
         session.votes = [RubricVote(**v) for v in st.get("votes", [])]
         session.winning_proposal_id = st.get("winning_proposal_id")
         session.failure_reason = st.get("failure_reason")
@@ -329,7 +394,7 @@ class DeliberationSession:
         session.budget.restore_from_ledger(ledger_records)
         for aid, ag in session.agents.items():
             ag.calls_used = session.budget.used(aid)
-            ag.max_calls = session.budget.max_calls_per_agent
+            ag.max_calls = session.budget.max_calls_for(aid)
 
         session.events = store.load_events(session_id)
         saved_nodes = store.load_mcts_nodes(session_id)
@@ -436,6 +501,23 @@ class DeliberationSession:
             "mcts_rollouts": self.mcts_rollouts,
             "mcts_rollouts_completed": self.mcts_rollouts_completed,
             "beam_width": self.beam_width,
+            "max_scratchpad_turns": self.max_scratchpad_turns,
+            "budget_policy": self.budget_policy,
+            "enable_phase0_spec": self.enable_phase0_spec,
+            "constraint_spec": (
+                self.constraint_spec.model_dump() if self.constraint_spec is not None else None
+            ),
+            "enable_triangulation": self.enable_triangulation,
+            "derivation_mode": self.derivation_mode,
+            "triangulation_summary": (
+                self.triangulation_summary.model_dump()
+                if self.triangulation_summary is not None
+                else None
+            ),
+            "lemma_graph": (
+                self.lemma_graph.model_dump() if self.lemma_graph is not None else None
+            ),
+            "skip_ste100": self.skip_ste100,
             "active_node_id": self.active_node_id,
             "converged": self.converged,
             "budget_per_agent": self.budget.max_calls_per_agent,
@@ -448,6 +530,7 @@ class DeliberationSession:
             "agents": [a.model_dump() for a in self.agents.values()],
             "directives": self.directives,
             "papers": [p.model_dump() for p in self.papers],
+            "paper_extractions_count": len(self.paper_extractions),
             "proposals": [p.model_dump() for p in self.proposals],
             "critiques": [c.model_dump() for c in self.critiques],
             "audit_flags": self.audit_flags,
@@ -775,12 +858,179 @@ class DeliberationSession:
             num = 7.5
         return round(min(10.0, max(1.0, num)), 2)
 
+    async def _call_agent_with_scratchpad(
+        self,
+        *,
+        agent_id: str,
+        agent_role_prompt: str,
+        phase: str,
+        generation: int,
+        purpose: str,
+        user_prompt: str,
+        fallback_payload: dict[str, Any],
+        allow_reserve: bool = False,
+    ) -> LLMCallResult:
+        """Invoke an agent with optional multi-turn Compute Lab scratchpad (REPL) execution."""
+        if self.max_scratchpad_turns <= 0 or not self.llm.is_live_for_agent(agent_id):
+            return await self.llm.call_agent_json_ex(
+                agent_id=agent_id,
+                agent_Role_prompt=agent_role_prompt,
+                phase=phase,
+                generation=generation,
+                purpose=purpose,
+                user_prompt=user_prompt,
+                fallback_payload=fallback_payload,
+                allow_reserve=allow_reserve,
+            )
+
+        steps: list[ScratchpadStepResult] = []
+        agent = self.agents[agent_id]
+        last_res: LLMCallResult | None = None
+
+        for turn in range(self.max_scratchpad_turns + 1):
+            if turn == 0:
+                turn_prompt = user_prompt
+                turn_purpose = purpose
+            else:
+                transcript = format_scratchpad_transcript(steps)
+                remaining_turns = self.max_scratchpad_turns - turn
+                if remaining_turns <= 0:
+                    tail = (
+                        "\nScratchpad turn limit reached. Return your final proposal JSON now "
+                        '(do not return {"action": "compute"}).'
+                    )
+                else:
+                    tail = (
+                        f"\nYou have {remaining_turns} scratchpad compute turn(s) remaining, "
+                        "or you may return your final proposal JSON now."
+                    )
+                turn_prompt = f"{user_prompt}\n\n{transcript}{tail}"
+                turn_purpose = f"{purpose} (after scratchpad turn {turn})"
+
+            res = await self.llm.call_agent_json_ex(
+                agent_id=agent_id,
+                agent_Role_prompt=agent_role_prompt,
+                phase=phase,
+                generation=generation,
+                purpose=turn_purpose,
+                user_prompt=turn_prompt,
+                fallback_payload=fallback_payload,
+                allow_reserve=allow_reserve,
+            )
+            last_res = res
+
+            if res.fallback_reason is not None or not is_compute_action(res.data):
+                return res
+            if turn >= self.max_scratchpad_turns:
+                return res
+            if not self.budget.can_spend(agent_id, allow_reserve=allow_reserve):
+                return res
+
+            code = str(res.data["code"])
+            note = str(res.data.get("note", "")).strip()[:200]
+            self._move_agent(
+                agent_id,
+                ZoneId.COMPUTE_LAB,
+                f"Compute scratchpad turn {turn + 1}/{self.max_scratchpad_turns}",
+                note or f"Running exploratory SymPy/SciPy/mpmath computation (turn {turn + 1}).",
+            )
+            chk = await run_compute_step_async(code)
+            step = ScratchpadStepResult(
+                turn=turn + 1,
+                note=note,
+                code=code,
+                status=chk.status,
+                stdout=chk.stdout,
+                stderr=chk.stderr,
+                duration_ms=chk.duration_ms,
+            )
+            steps.append(step)
+            self._emit(
+                "scratchpad_executed",
+                {
+                    "agent_id": agent_id,
+                    "agent_name": agent.profile.name,
+                    "turn": step.turn,
+                    "max_turns": self.max_scratchpad_turns,
+                    "note": step.note,
+                    "code": step.code,
+                    "status": step.status,
+                    "stdout": step.stdout,
+                    "stderr": step.stderr,
+                    "duration_ms": step.duration_ms,
+                },
+            )
+            await self._pause()
+
+        if last_res is None:
+            raise RuntimeError("Scratchpad loop exited without an LLM call result.")
+        return last_res
+
+    async def _apply_constraint_spec_check(self, prop: Proposal) -> None:
+        """Evaluate `prop` mechanically against the frozen Phase 0 PhysicsConstraintSpec, if any."""
+        if (
+            self.constraint_spec is None
+            or not self.constraint_spec.checks
+            or prop.verification.status == "UNAVAILABLE"
+        ):
+            return
+
+        outcome = await evaluate_proposal_against_spec_async(
+            self.constraint_spec,
+            prop.verification.code,
+        )
+        prop.verification.spec_pass_rate = outcome.spec_pass_rate
+        prop.verification.spec_checks_passed = outcome.checks_passed
+        prop.verification.spec_checks_total = outcome.checks_total
+        prop.verification.spec_check_results = list(outcome.results)
+
+        if not outcome.required_all_passed and prop.verification.status in ("VERIFIED", "WARNING"):
+            failed_names = [r.name for r in outcome.results if r.required and not r.passed]
+            prop.verification.status = "FAILED"
+            prop.verification.trust_level = "UNVERIFIED"
+            note = (
+                f"[FROZEN CONSTRAINT SPEC FAILED] {prop.proposal_id} failed required check(s): "
+                f"{', '.join(failed_names)} ({outcome.checks_passed}/{outcome.checks_total})"
+            )
+            prop.verification.stderr = (
+                f"{prop.verification.stderr}\n{note}".strip()
+                if prop.verification.stderr
+                else note
+            )
+            if note not in self.audit_flags:
+                self.audit_flags.append(note)
+        elif outcome.checks_passed < outcome.checks_total and prop.verification.status == "VERIFIED":
+            prop.verification.status = "WARNING"
+            prop.verification.trust_level = "SELF_VERIFIED_WEAK"
+            warn_msg = (
+                f"Passed {outcome.checks_passed}/{outcome.checks_total} frozen constraint spec checks."
+            )
+            if warn_msg not in prop.verification.verification_warnings:
+                prop.verification.verification_warnings.append(warn_msg)
+
+        nid = f"N-{prop.proposal_id}"
+        if nid in self.mcts.nodes:
+            self.mcts.update_node_from_proposal(nid, prop, self._blackboard_dict())
+
+        self._emit(
+            "constraint_spec_evaluated",
+            {
+                "proposal_id": prop.proposal_id,
+                "spec_pass_rate": outcome.spec_pass_rate,
+                "checks_passed": outcome.checks_passed,
+                "checks_total": outcome.checks_total,
+                "required_all_passed": outcome.required_all_passed,
+                "proposal_status": prop.verification.status,
+                "results": [r.model_dump() for r in outcome.results],
+            },
+        )
+
     async def _run_verification(
         self,
         sympy_code: str,
         cadabra_code: str = "",
         lean4_code: str = "",
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float | None = None,
         repair_attempts: int = 0,
         patched_by: str | None = None,
     ) -> VerificationArtifact:
@@ -819,6 +1069,12 @@ class DeliberationSession:
                 for aid, cfg in self.llm.agent_configs.items()
             },
             "max_repair_retries": self.max_repair_retries,
+            "max_scratchpad_turns": self.max_scratchpad_turns,
+            "budget_policy": self.budget_policy,
+            "enable_phase0_spec": self.enable_phase0_spec,
+            "enable_triangulation": self.enable_triangulation,
+            "derivation_mode": self.derivation_mode,
+            "skip_ste100": self.skip_ste100,
             "beam_width": self.beam_width,
             "max_usd_budget": self.budget.max_usd_budget,
             "requires_client_api_key": self._requires_client_api_key,
@@ -830,9 +1086,21 @@ class DeliberationSession:
             "active_node_id": self.active_node_id,
             "directives": self.directives,
             "papers": [p.model_dump() for p in self.papers],
+            "paper_extractions_count": len(self.paper_extractions),
             "proposals": [p.model_dump() for p in self.proposals],
             "critiques": [c.model_dump() for c in self.critiques],
             "audit_flags": self.audit_flags,
+            "constraint_spec": (
+                self.constraint_spec.model_dump() if self.constraint_spec is not None else None
+            ),
+            "triangulation_summary": (
+                self.triangulation_summary.model_dump()
+                if self.triangulation_summary is not None
+                else None
+            ),
+            "lemma_graph": (
+                self.lemma_graph.model_dump() if self.lemma_graph is not None else None
+            ),
             "votes": [v.model_dump() for v in self.votes],
             "winning_proposal_id": self.winning_proposal_id,
             "failure_reason": self.failure_reason,
@@ -914,6 +1182,8 @@ class DeliberationSession:
                 ledger_rows=ledger_rows,
                 node_rows=node_rows,
             )
+            if self.lemma_graph is not None:
+                self.store.save_lemma_graph(self.lemma_graph)
         except Exception:
             self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
             raise
@@ -933,6 +1203,8 @@ class DeliberationSession:
                     ledger_rows=ledger_rows,
                     node_rows=node_rows,
                 )
+                if self.lemma_graph is not None:
+                    await asyncio.to_thread(self.store.save_lemma_graph, self.lemma_graph)
             except Exception:
                 self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
                 raise

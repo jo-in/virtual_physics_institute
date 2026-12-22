@@ -40,6 +40,9 @@ export function renderChalkboardPreview() {
   const failed = list.filter((p) => p.verification?.status === "FAILED").length;
   const nProp = list.length;
   const nCrit = state.critiques.length;
+  const triCount = state.triangulationSummary?.triangulated_proposal_ids?.length || 0;
+  const lemmaNodes = state.lemmaGraph ? Object.values(state.lemmaGraph.nodes || {}) : [];
+  const lemmaVerified = lemmaNodes.filter((n) => n.verification_status === "VERIFIED").length;
   el.innerHTML = `
     <div class="preview-row">
       <span class="badge">${nProp} ${nProp === 1 ? "proposal" : "proposals"}</span>
@@ -47,6 +50,9 @@ export function renderChalkboardPreview() {
       ${warning ? `<span class="status-pill status-WARNING">${warning} warning</span>` : ""}
       ${unavailable ? `<span class="status-pill status-UNAVAILABLE">${unavailable} unavailable</span>` : ""}
       ${failed ? `<span class="status-pill status-FAILED">${failed} failed</span>` : ""}
+      ${state.constraintSpec ? '<span class="spec-badge">Phase 0 Spec</span>' : ""}
+      ${triCount ? `<span class="trust-badge trust-TRIANGULATED_VERIFIED">★ ${triCount} triangulated</span>` : ""}
+      ${lemmaNodes.length ? `<span class="badge">DAG ${lemmaVerified}/${lemmaNodes.length}</span>` : ""}
       ${state.winningProposalId ? `<span class="badge">🏆 ${escapeHtml(state.winningProposalId)}</span>` : ""}
     </div>
     <div class="subtitle">${nCrit} step-pinned ${nCrit === 1 ? "critique" : "critiques"}</div>
@@ -92,14 +98,20 @@ export function renderLabPreview() {
   const verified = list.filter((p) => p.verification?.status === "VERIFIED").length;
   const unavailable = list.filter((p) => p.verification?.status === "UNAVAILABLE").length;
   const failed = list.filter((p) => p.verification?.status === "FAILED").length;
+  const replCount = state.scratchpadSteps.length;
   let subtitle = "Verification runs in Phase 2";
   if (list.length) {
     subtitle = `${verified}/${list.length} verified`;
     if (unavailable) subtitle += ` · ${unavailable} unavailable`;
     if (failed) subtitle += ` · ${failed} failed`;
+  } else if (replCount) {
+    subtitle = `${replCount} exploratory REPL ${replCount === 1 ? "turn" : "turns"}`;
   }
   el.innerHTML = `
-    <div class="preview-row">${pills}</div>
+    <div class="preview-row">
+      ${pills}
+      ${replCount ? `<span class="badge">REPL ×${replCount}</span>` : ""}
+    </div>
     <div class="subtitle">${subtitle}</div>
   `;
 }
@@ -313,6 +325,67 @@ export function renderAgentRoster() {
   });
 }
 
+function isArxivReference(p) {
+  if (!p || !p.reference_id) return false;
+  if (/arxiv\.org\//i.test(p.url || "")) return true;
+  return Boolean(p.arxiv_id && !/^(doi:|ref:|https?:)/i.test(p.arxiv_id));
+}
+
+function renderExtractionDrawer(refId) {
+  if (!refId || !state.openExtractions[refId]) return "";
+  const entry = state.referenceExtractions[refId];
+  if (entry === "loading") {
+    return '<div class="extraction-drawer"><span class="subtitle">Loading extracted LaTeX equations &amp; conventions…</span></div>';
+  }
+  if (!entry) {
+    return `<div class="extraction-drawer"><span class="subtitle">No cached LaTeX extraction found for this paper yet. Click <strong>↻ Extract LaTeX</strong> to fetch and parse its arXiv source.</span></div>`;
+  }
+  const conventions = Array.isArray(entry.conventions) ? entry.conventions : [];
+  const equations = Array.isArray(entry.equations) ? entry.equations : [];
+  const tables = Array.isArray(entry.tables) ? entry.tables : [];
+  const eqHtml = equations.length
+    ? equations
+        .slice(0, 12)
+        .map(
+          (eq) => `
+          <div class="extraction-eq-item math-target">
+            <div style="font-size:11px;color:var(--text-muted);margin-bottom:3px;">
+              <strong>${escapeHtml(eq.label || eq.equation_id)}</strong>
+              ${eq.section ? ` · ${escapeHtml(eq.section)}` : ""}
+            </div>
+            <div>$$${escapeHtml(eq.latex)}$$</div>
+            ${eq.context ? `<div class="subtitle" style="margin-top:3px;">${escapeHtml(eq.context)}</div>` : ""}
+          </div>`
+        )
+        .join("")
+    : '<div class="subtitle">No display equations extracted.</div>';
+  const convHtml = conventions.length
+    ? `<div class="extraction-section"><strong>Conventions (${conventions.length}):</strong><ul style="margin:4px 0 0 16px;">${conventions
+        .slice(0, 6)
+        .map((c) => `<li>${escapeHtml(c)}</li>`)
+        .join("")}</ul></div>`
+    : "";
+  const tblHtml = tables.length
+    ? `<div class="extraction-section"><strong>Tables (${tables.length}):</strong> ${tables
+        .slice(0, 4)
+        .map((t) => `<span class="badge">${escapeHtml(t.label || t.table_id)}${t.caption ? `: ${escapeHtml(t.caption.slice(0, 60))}` : ""}</span>`)
+        .join(" ")}</div>`
+    : "";
+  return `
+    <div class="extraction-drawer">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>Extracted arXiv LaTeX Grounding</strong>
+        <span class="badge">${escapeHtml(entry.source_format || "tex")} · ${equations.length} eqs · ${conventions.length} conventions</span>
+      </div>
+      ${convHtml}
+      <div class="extraction-section">
+        <strong>Equations${equations.length > 12 ? ` (showing 12 of ${equations.length})` : ""}:</strong>
+        ${eqHtml}
+      </div>
+      ${tblHtml}
+    </div>`;
+}
+
 export function renderArxivList() {
   const el = document.getElementById("arxiv-list");
   if (!el) return;
@@ -330,6 +403,16 @@ export function renderArxivList() {
       const authorsText = Array.isArray(p.authors) && p.authors.length ? p.authors.join(", ") : "";
       const metaLine = [authorsText, p.published].filter(Boolean).join(" · ");
       const canRemove = Boolean(p.reference_id || state.sessionId);
+      const canExtract = isArxivReference(p);
+      const isOpen = Boolean(p.reference_id && state.openExtractions[p.reference_id]);
+      const extractBtns = canExtract
+        ? `<button type="button" class="btn btn-ghost btn-sm"
+            data-inspect-extraction="${escapeHtml(p.reference_id)}"
+            title="Inspect extracted LaTeX equations and conventions">${isOpen ? "▾ Hide Equations" : "📐 Equations"}</button>
+           <button type="button" class="btn btn-ghost btn-sm"
+            data-extract-latex="${escapeHtml(p.reference_id)}"
+            title="Fetch and extract LaTeX equations from arXiv source">↻ Extract LaTeX</button>`
+        : "";
       const removeBtn = canRemove
         ? `<button type="button" class="btn btn-ghost btn-sm"
             data-remove-paper="1"
@@ -347,13 +430,20 @@ export function renderArxivList() {
             <strong>${escapeHtml(p.title)}</strong>
             ${p.user_added ? '<span class="badge badge-scholar" style="margin-left:6px;">Pinned</span>' : ""}
           </div>
-          ${removeBtn}
+          <div class="arxiv-item-actions">
+            ${extractBtns}
+            ${removeBtn}
+          </div>
         </div>
         ${metaLine ? `<div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${escapeHtml(metaLine)}</div>` : ""}
         <div style="color:var(--text-muted);margin-top:4px;">Constraint: ${escapeHtml(p.key_constraint || p.summary)}</div>
+        ${canExtract ? renderExtractionDrawer(p.reference_id) : ""}
       </div>`;
     })
     .join("");
+  if (state.activeModal === "library") {
+    typesetMath(el);
+  }
 }
 
 export function renderProverToolchains(provers) {
@@ -388,6 +478,226 @@ export function renderProverPills(verif) {
   return `<span class="status-pill status-${verif.status}">Suite: ${verif.status}</span>`;
 }
 
+function formatTrustLevel(level) {
+  const labels = {
+    TRIANGULATED_VERIFIED: "★ Triangulated Verified",
+    ADVERSARIALLY_VERIFIED: "✓ Adversarially Verified",
+    SELF_VERIFIED: "Self Verified",
+    SELF_VERIFIED_WEAK: "⚠ Weak Self-Check",
+    UNVERIFIED: "Unverified",
+  };
+  return labels[level] || level || "Unverified";
+}
+
+function formatMethodologyTrack(track) {
+  const labels = {
+    analytical_perturbative: "Track A: Analytical",
+    orthogonal_formalism: "Track B: Formalism",
+    direct_numerical: "Track C: Numerical",
+  };
+  return labels[track] || track || "";
+}
+
+export function renderConstraintSpecPanel() {
+  const el = document.getElementById("constraint-spec-panel");
+  if (!el) return;
+  const spec = state.constraintSpec;
+  if (!spec) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  const conventions = Object.entries(spec.conventions || {});
+  const symbols = Array.isArray(spec.expected_symbols) ? spec.expected_symbols : [];
+  const assumptions = spec.symbol_assumptions || {};
+  const checks = Array.isArray(spec.checks) ? spec.checks : [];
+
+  el.innerHTML = `
+    <div class="insight-head">
+      <h4>🔒 Phase 0 Frozen Physics Constraint Spec${spec.title ? `: ${escapeHtml(spec.title)}` : ""}</h4>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${spec.authored_by ? `<span class="badge">Author: ${escapeHtml(spec.authored_by)}</span>` : ""}
+        <span class="spec-badge">Target: <code>${escapeHtml(spec.target_variable || "RESULT_EXPR")}</code></span>
+        <span class="badge">${checks.length} frozen ${checks.length === 1 ? "check" : "checks"}</span>
+      </div>
+    </div>
+    ${spec.target_quantity ? `<div style="margin-bottom:4px;"><strong>Target Quantity:</strong> ${escapeHtml(spec.target_quantity)}</div>` : ""}
+    ${
+      symbols.length
+        ? `<div style="margin-bottom:4px;"><strong>Expected Symbols:</strong> ${symbols
+            .map((s) => `<code>${escapeHtml(s)}</code> (${escapeHtml(assumptions[s] || "real=True")})`)
+            .join(", ")}</div>`
+        : ""
+    }
+    ${
+      conventions.length
+        ? `<div style="margin-bottom:6px;"><strong>Conventions:</strong> ${conventions
+            .map(([k, v]) => `<span class="badge">${escapeHtml(k)}: ${escapeHtml(v)}</span>`)
+            .join(" ")}</div>`
+        : ""
+    }
+    ${
+      checks.length
+        ? `<table class="insight-table">
+            <thead><tr><th>Category</th><th>Check</th><th>Requirement</th><th>Description</th></tr></thead>
+            <tbody>
+              ${checks
+                .map(
+                  (c) => `<tr>
+                    <td><span class="badge">${escapeHtml(c.category)}</span></td>
+                    <td><strong>${escapeHtml(c.name)}</strong></td>
+                    <td>${c.required ? "Required" : "Optional"}</td>
+                    <td>${escapeHtml(c.description || "")}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>`
+        : ""
+    }
+  `;
+}
+
+export function renderTriangulationPanel() {
+  const el = document.getElementById("triangulation-panel");
+  if (!el) return;
+  const tri = state.triangulationSummary;
+  if (!tri) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  const triIds = Array.isArray(tri.triangulated_proposal_ids) ? tri.triangulated_proposal_ids : [];
+  const pairs = Array.isArray(tri.pairs) ? tri.pairs : [];
+
+  el.innerHTML = `
+    <div class="insight-head">
+      <h4>🔺 Cross-Method Triangulation Matrix</h4>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <span class="status-pill status-VERIFIED">${tri.agreement_count || 0} agreed</span>
+        ${tri.disagreement_count ? `<span class="status-pill status-FAILED">${tri.disagreement_count} discrepancies</span>` : ""}
+        ${triIds.map((id) => `<span class="trust-badge trust-TRIANGULATED_VERIFIED">★ ${escapeHtml(id)}</span>`).join("")}
+      </div>
+    </div>
+    ${
+      pairs.length
+        ? `<table class="insight-table">
+            <thead><tr><th>Proposal A</th><th>Proposal B</th><th>Method</th><th>Outcome</th><th>Detail</th></tr></thead>
+            <tbody>
+              ${pairs
+                .map((pair) => {
+                  const errText =
+                    pair.max_rel_error !== null && pair.max_rel_error !== undefined
+                      ? ` (rel err ${Number(pair.max_rel_error).toExponential(2)})`
+                      : "";
+                  const pill = pair.agreed
+                    ? '<span class="status-pill status-VERIFIED">AGREED</span>'
+                    : pair.method === "skipped"
+                      ? '<span class="badge">SKIPPED</span>'
+                      : '<span class="status-pill status-FAILED">DISCREPANCY</span>';
+                  return `<tr>
+                    <td><strong>${escapeHtml(pair.proposal_a_id)}</strong> ${pair.track_a ? `<span class="subtitle">(${escapeHtml(formatMethodologyTrack(pair.track_a))})</span>` : ""}</td>
+                    <td><strong>${escapeHtml(pair.proposal_b_id)}</strong> ${pair.track_b ? `<span class="subtitle">(${escapeHtml(formatMethodologyTrack(pair.track_b))})</span>` : ""}</td>
+                    <td><code>${escapeHtml(pair.method)}</code></td>
+                    <td>${pill}</td>
+                    <td>${escapeHtml((pair.detail || "") + errText)}</td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>`
+        : '<div class="subtitle">No eligible orthogonal proposal pairs to compare yet.</div>'
+    }
+  `;
+}
+
+export function renderLemmaGraphPanel() {
+  const el = document.getElementById("lemma-graph-panel");
+  if (!el) return;
+  const graph = state.lemmaGraph;
+  if (!graph || !graph.nodes || !Object.keys(graph.nodes).length) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  const nodes = Object.values(graph.nodes);
+  const verifiedCount = nodes.filter((n) => n.verification_status === "VERIFIED").length;
+  const conv = graph.conventions || {};
+  const convPairs = Object.entries(conv.conventions || {});
+  const symPairs = Object.entries(conv.symbol_definitions || {});
+
+  el.innerHTML = `
+    <div class="insight-head">
+      <h4>🧩 Verified Lemma DAG &amp; Convention Registry</h4>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <span class="status-pill status-VERIFIED">${verifiedCount}/${nodes.length} lemmas verified</span>
+        ${conv.metric_signature ? `<span class="badge">Metric: ${escapeHtml(conv.metric_signature)}</span>` : ""}
+        ${conv.units ? `<span class="badge">Units: ${escapeHtml(conv.units)}</span>` : ""}
+      </div>
+    </div>
+    ${
+      convPairs.length || symPairs.length
+        ? `<div class="subtitle" style="margin-bottom:6px;">
+            ${convPairs.map(([k, v]) => `<span><strong>${escapeHtml(k)}:</strong> ${escapeHtml(v)}</span>`).join(" · ")}
+            ${symPairs.length ? ` · <strong>Symbols:</strong> ${symPairs.map(([k, v]) => `<code>${escapeHtml(k)}</code> (${escapeHtml(v)})`).join(", ")}` : ""}
+          </div>`
+        : ""
+    }
+    <div class="lemma-grid">
+      ${nodes
+        .map((n) => {
+          const deps = Array.isArray(n.depends_on) && n.depends_on.length
+            ? `Depends on: ${n.depends_on.map((d) => `<code>${escapeHtml(d)}</code>`).join(", ")}`
+            : "Root lemma";
+          return `
+          <div class="lemma-card math-target">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <strong>[${escapeHtml(n.lemma_id)}] ${escapeHtml(n.title)}</strong>
+              <span class="status-pill status-${escapeHtml(n.verification_status || "PENDING")}">${escapeHtml(n.verification_status || "PENDING")}</span>
+            </div>
+            <div class="subtitle">${deps}${n.exported_expr_name ? ` · Exports <code>${escapeHtml(n.exported_expr_name)}</code>` : ""}</div>
+            <div>${escapeHtml(n.statement)}</div>
+            ${n.latex ? `<div style="overflow-x:auto;">$$${escapeHtml(n.latex)}$$</div>` : ""}
+            ${n.stderr && n.verification_status === "FAILED" ? `<div class="subtitle" style="color:var(--failed);">${escapeHtml(n.stderr.slice(0, 180))}</div>` : ""}
+          </div>`;
+        })
+        .join("")}
+    </div>
+  `;
+  if (state.activeModal === "chalkboard") {
+    typesetMath(el);
+  }
+}
+
+export function renderScratchpadConsole() {
+  const el = document.getElementById("scratchpad-console");
+  if (!el) return;
+  const steps = state.scratchpadSteps || [];
+  if (!steps.length) {
+    el.innerHTML =
+      '<p class="empty-hint">Exploratory symbolic &amp; numerical REPL steps will stream here when agents compute before committing proposals.</p>';
+    return;
+  }
+  el.innerHTML = steps
+    .slice()
+    .reverse()
+    .map(
+      (s) => `
+      <div style="margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:4px;">
+          <span><strong>${escapeHtml(s.agent_name || s.agent_id || "Agent")}</strong> · Turn ${escapeHtml(s.turn)}/${escapeHtml(s.max_turns || 3)} (${Math.round(Number(s.duration_ms || 0))} ms)</span>
+          <span class="status-pill status-${escapeHtml(s.status || "VERIFIED")}">${escapeHtml(s.status || "OK")}</span>
+        </div>
+        ${s.note ? `<div class="subtitle" style="margin-bottom:4px;">${escapeHtml(s.note)}</div>` : ""}
+        <pre class="code-block">${escapeHtml(s.code || "")}\n# --- Output ---\n${escapeHtml(s.stdout || s.stderr || "(no output)")}</pre>
+      </div>`
+    )
+    .join("");
+}
+
 export function renderProposals(winnerId = null) {
   const list = Object.values(state.proposals);
   const container = document.getElementById("proposals-container");
@@ -402,6 +712,44 @@ export function renderProposals(winnerId = null) {
       const patchNote = p.verification.patched_by
         ? `<span class="badge badge-scholar">★ Patched by ${escapeHtml(p.verification.patched_by)}</span>`
         : "";
+      const trust = p.verification?.trust_level || "UNVERIFIED";
+      const trustBadge =
+        trust && trust !== "UNVERIFIED"
+          ? `<span class="trust-badge trust-${escapeHtml(trust)}">${escapeHtml(formatTrustLevel(trust))}</span>`
+          : "";
+      const specTotal = Number(p.verification?.spec_checks_total || 0);
+      const specPassed = Number(p.verification?.spec_checks_passed || 0);
+      const specRate = p.verification?.spec_pass_rate;
+      const specBadge =
+        specTotal > 0
+          ? `<span class="spec-badge">Spec: ${specPassed}/${specTotal}${specRate !== null && specRate !== undefined ? ` (${Math.round(specRate * 100)}%)` : ""}</span>`
+          : "";
+      const trackBadge = p.methodology_track
+        ? `<span class="track-badge">${escapeHtml(formatMethodologyTrack(p.methodology_track))}</span>`
+        : "";
+      const advCheck = p.verification?.adversarial_check;
+      const advBadge = advCheck
+        ? `<span class="status-pill status-${escapeHtml(advCheck.status)}" title="Independent Referee adversarial SymPy check">Referee Check: ${escapeHtml(advCheck.status)}</span>`
+        : "";
+      const warnings = Array.isArray(p.verification?.verification_warnings)
+        ? p.verification.verification_warnings
+        : [];
+      const warningsHtml = warnings.length
+        ? `<div class="verification-warnings"><strong>Verification Warnings:</strong><ul>${warnings
+            .map((w) => `<li>${escapeHtml(w)}</li>`)
+            .join("")}</ul></div>`
+        : "";
+      const specResults = Array.isArray(p.verification?.spec_check_results)
+        ? p.verification.spec_check_results
+        : [];
+      const specStripHtml = specResults.length
+        ? `<div class="spec-checks-strip">${specResults
+            .map(
+              (r) =>
+                `<span class="status-pill status-${r.passed ? "VERIFIED" : "FAILED"}" title="${escapeHtml(r.stderr || r.stdout || r.category || "")}">${r.passed ? "✓" : "✕"} ${escapeHtml(r.name)}</span>`
+            )
+            .join("")}</div>`
+        : "";
 
       return `
       <article class="proposal-card ${isWinner ? "winner" : ""} ${p.pruned ? "pruned" : ""}">
@@ -411,15 +759,22 @@ export function renderProposals(winnerId = null) {
             <div style="font-size:12px;color:var(--text-muted);">
               Author: <strong>${escapeHtml(p.author_name)}</strong>
               ${p.is_wildcard_scholar ? '<span class="badge badge-scholar">★ PhD Wildcard</span>' : ""}
+              ${trackBadge}
               ${patchNote}
               · Regime: ${escapeHtml(p.physical_regime)}
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
             ${p.average_score ? `<span class="badge">Score: ${p.average_score}/10</span>` : ""}
+            ${trustBadge}
+            ${specBadge}
+            ${advBadge}
             ${renderProverPills(p.verification)}
           </div>
         </div>
+
+        ${specStripHtml}
+        ${warningsHtml}
 
         <div class="ansatz-box math-target">$$${escapeHtml(p.core_ansatz_latex)}$$</div>
 

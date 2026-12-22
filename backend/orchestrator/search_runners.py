@@ -23,10 +23,19 @@ _STATUS_RANK: dict[str, int] = {
 }
 
 
-def _proposal_search_rank(prop: Proposal) -> tuple[int, float, float]:
-    """Best-first ordering: prover verification status, then rubric score, then normalized reward."""
+def _proposal_search_rank(prop: Proposal) -> tuple[int, float, float, float]:
+    """Best-first ordering: verification status, frozen spec pass rate, rubric score, then reward."""
+    spec_score = (
+        prop.verification.spec_pass_rate
+        if (
+            prop.verification.spec_checks_total > 0
+            and prop.verification.spec_pass_rate is not None
+        )
+        else 1.0
+    )
     return (
         _STATUS_RANK.get(prop.verification.status, 0),
+        spec_score,
         prop.average_score,
         compute_proposal_reward(prop),
     )
@@ -74,9 +83,9 @@ async def _expand_and_verify_candidate(
         fallback_tpl = checkpoint_fallback_template(
             session, parent_node, default_title=fallback_title
         )
-        res = await session.llm.call_agent_json_ex(
+        res = await session._call_agent_with_scratchpad(
             agent_id=author_id,
-            agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+            agent_role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
             phase=session.phase.value,
             generation=session.generation,
             purpose=purpose,
@@ -122,11 +131,13 @@ async def _expand_and_verify_candidate(
         child_prop.verification.code,
         child_prop.verification.cadabra_code,
         child_prop.verification.lean4_code,
-        5.0,
+        None,
         0,
         None,
     )
     child_prop.verification = verif
+    await session._apply_constraint_spec_check(child_prop)
+    verif = child_prop.verification
 
     if verif.status == "VERIFIED":
         child_prop.average_score = await _score_verified_branch(
@@ -231,6 +242,11 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
                 for sib in active_beam
                 if sib.proposal_id != parent_prop.proposal_id
             ]
+            spec_contract = (
+                session.constraint_spec.prompt_contract()
+                if session.constraint_spec is not None
+                else ""
+            )
             prompt = build_beam_expansion_prompt(
                 parent_prop.proposal_id,
                 parent_prop.title,
@@ -238,6 +254,8 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
                 beam_width,
                 bb_json,
                 sibling_summaries,
+                max_scratchpad_turns=session.max_scratchpad_turns,
+                constraint_spec_contract=spec_contract,
             )
             referee_id = session.role_agent("referee")
             referee_live = referee_id is not None and session.llm.is_live_for_agent(referee_id)
@@ -345,12 +363,19 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 (parent_node.blackboard_snapshot if parent_node else None)
                 or session._blackboard_dict()
             )
+            spec_contract = (
+                session.constraint_spec.prompt_contract()
+                if session.constraint_spec is not None
+                else ""
+            )
             prompt = build_halving_refinement_prompt(
                 contender.proposal_id,
                 contender.title,
                 round_num,
                 keep,
                 bb_json,
+                max_scratchpad_turns=session.max_scratchpad_turns,
+                constraint_spec_contract=spec_contract,
             )
             referee_id = session.role_agent("referee")
             referee_live = referee_id is not None and session.llm.is_live_for_agent(referee_id)

@@ -1,7 +1,7 @@
 """Evaluation and ablation harness for Virtual Physics Institute."""
 
 from .baseline import run_single_model_baseline
-from .cases import EVAL_CASES, get_eval_case, list_eval_cases
+from .cases import EVAL_CASES, HARD_EVAL_CASES, VALID_TIER_FILTERS, get_eval_case, list_eval_cases
 from .grader import (
     build_oracle_script,
     evaluate_criteria,
@@ -39,6 +39,8 @@ __all__ = [
     "DEFAULT_ARMS",
     "DEFAULT_SWEEP_ARMS",
     "EVAL_CASES",
+    "HARD_EVAL_CASES",
+    "VALID_TIER_FILTERS",
     "EvalArm",
     "EvalCase",
     "EvalCriterion",

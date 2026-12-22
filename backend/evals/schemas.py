@@ -7,11 +7,18 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from ..schemas import DecorrelationPresetName, LLMConfig, SearchMode
+from ..schemas import (
+    BudgetPolicy,
+    DecorrelationPresetName,
+    DerivationMode,
+    LLMConfig,
+    SearchMode,
+)
 
 SymbolicOracleStatus = Literal["PASSED", "FAILED", "MISSING_CONTRACT", "SKIPPED"]
 ArmMode = Literal["baseline", "vpi"]
 EvalDifficulty = Literal["foundational", "intermediate", "frontier"]
+EvalTier = Literal["foundational", "tier1_quals", "tier2_arxiv", "tier3_numeric"]
 
 
 class EvalCriterion(BaseModel):
@@ -32,6 +39,7 @@ class EvalCase(BaseModel):
     title: str
     domain: str
     difficulty: EvalDifficulty
+    tier: EvalTier = "foundational"
     problem: str
     target_quantity: str
     expected_symbols: list[str]
@@ -41,13 +49,17 @@ class EvalCase(BaseModel):
 
     def full_problem_prompt(self) -> str:
         """Return the problem statement paired with the unambiguous RESULT_EXPR contract."""
-        syms = ", ".join(self.expected_symbols)
+        if self.expected_symbols:
+            syms = ", ".join(self.expected_symbols)
+            sym_clause = f"using SymPy symbol(s): {syms}"
+        else:
+            sym_clause = "as a numeric value (float, complex, or SymPy numeric expression)"
         return (
             f"{self.problem}\n\n"
-            f"Evaluation Output Contract: In your `sympy_code`, assign the final symbolic "
-            f"expression for {self.target_quantity} to a top-level variable named `RESULT_EXPR` "
-            f"using SymPy symbol(s): {syms}. Include at least one meaningful `assert` checking "
-            f"a physical limit, symmetry, or identity."
+            f"Evaluation Output Contract: In your `sympy_code`, assign the final result "
+            f"for {self.target_quantity} to a top-level variable named `RESULT_EXPR` "
+            f"{sym_clause}. Include at least one meaningful `assert` checking "
+            f"a physical limit, symmetry, or numerical identity."
         )
 
 
@@ -109,6 +121,12 @@ class EvalArm(BaseModel):
     max_generations: int = 1
     budget_per_agent: int = 12
     max_repair_retries: int = 2
+    max_scratchpad_turns: int = 3
+    enable_phase0_spec: bool = False
+    budget_policy: BudgetPolicy = "equal"
+    enable_triangulation: bool = False
+    derivation_mode: DerivationMode = "monolithic"
+    skip_ste100: bool = False
     agent_llm_overrides: dict[str, LLMConfig] = Field(default_factory=dict)
 
 

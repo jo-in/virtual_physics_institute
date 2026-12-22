@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from ..lemma_graph import build_lemma_prove_prompt, verify_lemma_node_async
 from ..logging_config import bind_session_id
 from ..mcts import compute_proposal_reward
 from ..payloads import MCTSScorePayload, coerce_payload
@@ -165,6 +166,15 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
     if not available:
         return None
 
+    # Focused WS-4 lemma-level repair rollout when running in lemma_dag mode with a failing lemma.
+    if (
+        session.derivation_mode == "lemma_dag"
+        and session.lemma_graph is not None
+        and session.lemma_graph.failing_lemmas()
+        and session.llm.is_live_provider
+    ):
+        return await _execute_lemma_repair_rollout(session, available)
+
     # 1. SELECT via UCT
     selected = session.mcts.select_promising_node()
     session.active_node_id = selected.node_id
@@ -195,16 +205,23 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
     )
 
     checkpoint_bb = json.dumps(selected.blackboard_snapshot or session._blackboard_dict())
+    spec_contract = (
+        session.constraint_spec.prompt_contract() if session.constraint_spec is not None else ""
+    )
     expansion_prompt = build_mcts_expansion_prompt(
-        selected.node_id, selected.branch_label, checkpoint_bb
+        selected.node_id,
+        selected.branch_label,
+        checkpoint_bb,
+        max_scratchpad_turns=session.max_scratchpad_turns,
+        constraint_spec_contract=spec_contract,
     )
     if not session.is_preset_scenario and author_live:
         fallback_tpl = checkpoint_fallback_template(
             session, selected, default_title=f"MCTS Branch #{r_idx} from {selected.node_id}"
         )
-        exp_res = await session.llm.call_agent_json_ex(
+        exp_res = await session._call_agent_with_scratchpad(
             agent_id=author_id,
-            agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+            agent_role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
             phase=session.phase.value,
             generation=session.generation,
             purpose=f"MCTS Rollout #{r_idx} Expansion from {selected.node_id}",
@@ -258,11 +275,13 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         child_prop.verification.code,
         child_prop.verification.cadabra_code,
         child_prop.verification.lean4_code,
-        5.0,
+        None,
         0,
         None,
     )
     child_prop.verification = verif
+    await session._apply_constraint_spec_check(child_prop)
+    verif = child_prop.verification
     session.mcts_rollouts_completed += 1
 
     if verif.status == "VERIFIED":
@@ -375,15 +394,22 @@ async def fork_from_checkpoint(
                     f"Forking new branch {pid} from {parent_node_id}: {directive_note}",
                 )
 
+                spec_contract = (
+                    session.constraint_spec.prompt_contract()
+                    if session.constraint_spec is not None
+                    else ""
+                )
                 fork_prompt = build_mcts_fork_prompt(
                     parent_node_id,
                     json.dumps(parent.blackboard_snapshot),
                     directive_note,
+                    max_scratchpad_turns=session.max_scratchpad_turns,
+                    constraint_spec_contract=spec_contract,
                 )
                 if not session.is_preset_scenario and author_live:
-                    fork_res = await session.llm.call_agent_json_ex(
+                    fork_res = await session._call_agent_with_scratchpad(
                         agent_id=author_id,
-                        agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+                        agent_role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
                         phase=session.phase.value,
                         generation=session.generation,
                         purpose=f"Manual Checkpoint Fork from {parent_node_id}",
@@ -427,11 +453,13 @@ async def fork_from_checkpoint(
                     fork_prop.verification.code,
                     fork_prop.verification.cadabra_code,
                     fork_prop.verification.lean4_code,
-                    5.0,
+                    None,
                     0,
                     None,
                 )
                 fork_prop.verification = verif
+                await session._apply_constraint_spec_check(fork_prop)
+                verif = fork_prop.verification
                 if verif.status == "VERIFIED":
                     fork_prop.average_score = await _score_verified_branch(
                         session,
@@ -489,3 +517,140 @@ async def fork_from_checkpoint(
                 return node
             finally:
                 await session._flush_persistence()
+
+
+async def _execute_lemma_repair_rollout(
+    session: DeliberationSession,
+    available: list[str],
+) -> MCTSNodeCheckpoint | None:
+    """WS-4: Focused lemma-level MCTS repair targeting the first failing ready lemma."""
+    graph = session.lemma_graph
+    if graph is None:
+        return None
+    failing = graph.failing_lemmas()
+    if not failing:
+        return None
+
+    target_node = failing[0]
+    lid = target_node.lemma_id
+    r_idx = session.mcts_rollouts_completed + 1
+    pid = f"P-MCTS-{r_idx}"
+    nid = f"N-{pid}"
+    author_id = available[session.mcts_rollouts_completed % len(available)]
+    author = session.agents[author_id]
+
+    session._move_agent(
+        author_id,
+        ZoneId.CHALKBOARD,
+        f"MCTS Lemma Repair #{r_idx} targeting {lid}",
+        f"Repairing failing lemma {lid} using its bounded dependency context.",
+    )
+    dep_ctx = graph.build_dependency_context(lid)
+    prompt = (
+        f"{build_lemma_prove_prompt(session.problem, target_node, dep_ctx, max_scratchpad_turns=session.max_scratchpad_turns)}\n\n"
+        f"Prior failed lemma attempt:\nCode:\n{target_node.sympy_code}\nError:\n{target_node.stderr}\n"
+        "Return JSON: {latex, sympy_code, explanation}."
+    )
+    res = await session._call_agent_with_scratchpad(
+        agent_id=author_id,
+        agent_role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+        phase=session.phase.value,
+        generation=session.generation,
+        purpose=f"MCTS Lemma Repair #{r_idx} ({lid})",
+        user_prompt=prompt,
+        fallback_payload={},
+        allow_reserve=False,
+    )
+    if res.fallback_reason is not None or not isinstance(res.data, dict):
+        return None
+
+    target_node.author_id = author_id
+    if res.data.get("latex"):
+        target_node.latex = str(res.data["latex"])
+    if res.data.get("sympy_code"):
+        target_node.sympy_code = str(res.data["sympy_code"])
+
+    await verify_lemma_node_async(graph, lid)
+    session._emit(
+        "lemma_verified",
+        {"lemma": target_node.model_dump(), "lemma_graph": graph.model_dump()},
+    )
+
+    composed_code = graph.compose_final_proposal_code()
+    verif = await session._run_verification(composed_code, "", "", None, 0, None)
+    from ..schemas import DerivationStep, Proposal
+
+    order = graph.topological_order()
+    verified_nodes = [
+        graph.nodes[k] for k in order if graph.nodes[k].verification_status == "VERIFIED"
+    ]
+    steps = [
+        DerivationStep(
+            step_number=i,
+            statement=f"[{n.lemma_id}] {n.title}: {n.statement}",
+            latex=n.latex or n.statement,
+        )
+        for i, n in enumerate(verified_nodes or [target_node], start=1)
+    ]
+    child_prop = Proposal(
+        proposal_id=pid,
+        title=f"MCTS Lemma-Repaired DAG ({lid} rescued)",
+        author_id=author_id,
+        author_name=author.profile.name,
+        is_wildcard_scholar=author.profile.is_scholar,
+        generation=session.generation,
+        methodology_track="lemma_dag",
+        physical_regime=graph.conventions.units or "Verified Lemma DAG",
+        assumptions=[f"{k}: {v}" for k, v in graph.conventions.conventions.items()],
+        core_ansatz_latex=(verified_nodes[-1].latex if verified_nodes else target_node.latex),
+        steps=steps,
+        limiting_cases=[n.title for n in verified_nodes],
+        falsifiable_prediction=(verified_nodes[-1].statement if verified_nodes else target_node.statement),
+        verification=verif,
+        pruned=(verif.status == "FAILED"),
+    )
+    await session._apply_constraint_spec_check(child_prop)
+    if child_prop.verification.status == "VERIFIED":
+        child_prop.average_score = await _score_verified_branch(
+            session,
+            child_prop,
+            child_prop.verification,
+            default_score=8.8,
+            purpose=f"MCTS Lemma Repair #{r_idx} Scoring",
+            min_remaining=1,
+        )
+
+    session.proposals.append(child_prop)
+    session.mcts_rollouts_completed += 1
+    parent_nid = "N-P-DAG-1" if "N-P-DAG-1" in session.mcts.nodes else "root"
+    node = session.mcts.add_child_checkpoint(
+        node_id=nid,
+        parent_node_id=parent_nid,
+        branch_label=f"{pid}: Rescued {lid}",
+        proposal=child_prop,
+        author_id=author_id,
+        author_name=author.profile.name,
+        blackboard_snapshot=session._blackboard_dict(),
+        prior_score=0.92,
+    )
+    reward = compute_proposal_reward(child_prop)
+    path = session.mcts.backpropagate(nid, reward)
+    session._backpropagated_proposals.add(pid)
+    session.active_node_id = nid
+    best = session.mcts.best_verified_node()
+    if best and best.proposal_id:
+        session.winning_proposal_id = best.proposal_id
+
+    session._emit("proposal_posted", {"proposal": child_prop.model_dump()})
+    session._emit(
+        "mcts_tree_updated",
+        {
+            "rollout": r_idx,
+            "new_node_id": nid,
+            "reward": reward,
+            "backprop_path": path,
+            "tree": session.mcts.summary_dict(),
+        },
+    )
+    await session._flush_persistence()
+    return node

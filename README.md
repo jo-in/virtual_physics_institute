@@ -12,7 +12,7 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 3. **Strict Equal Per-Agent Call Quota (`BudgetGuard`) & USD Ceilings:**
    - Every agent receives the exact same hard call quota `B` (API range `4..250`, default `B = 25`; UI tiers `B = 5, 25, 100, 200`; `150` total calls on the default 6-agent roster). Attempts past `B` raise `QuotaExhaustedError` and are hard-blocked, alongside server-enforced USD cost ceilings (`VPI_DEFAULT_MAX_USD_BUDGET`, `VPI_MAX_USD_BUDGET`).
 4. **Heterogeneous Multi-LLM Routing & Decorrelation Presets:**
-   - Supports `benchmark` (keyless local simulator), `gemini`, `anthropic`, `openai`, `deepseek`, `ollama`, and `openai_compatible` (any OpenAI-compatible proxy such as OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM via `base_url`), with per-agent model overrides and decorrelation presets (`uniform`, `frontier_decorrelated`, `local_ollama_ensemble`, `custom_per_agent`).
+   - Supports `benchmark` (keyless local simulator), `gemini`, `anthropic`, `openai`, `deepseek`, `ollama`, and `openai_compatible` (any OpenAI-compatible proxy such as OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM via `base_url`), with per-agent model overrides and decorrelation presets (`uniform`, `frontier_decorrelated`, `reasoning_tiered`, `local_ollama_ensemble`, `custom_per_agent`).
 5. **Multi-Prover Verification Suite & Inner Self-Repair Loop:**
    - Runs **SymPy** (dimensional, asymptotic, and symbolic identity checks), **Cadabra2** (native binary or SymPy tensor bridge), and **Lean 4 / PhysLean** (native `lake`/`lean` or SymPy equational kernel fallback), with PhD scholar self-repair, bounded verification concurrency (`VPI_MAX_CONCURRENT_VERIFICATIONS`, default `4`), and an optional native toolchain installer (`scripts/setup_native_provers.sh`).
 6. **Blackboard State Compression & Persistent Event Store:**
@@ -115,18 +115,19 @@ End-to-end runs verify the same canned benchmark derivations repeatedly, so the 
 
 ## Evaluation & Ablation Harness
 
-`backend/evals/` provides a ground-truth physics benchmark suite (`6` curated cases with independent sandboxed SymPy oracles), single-model baselines (`baseline_single`, `baseline_retry`), and an ablation runner across VPI search modes (`vpi_standard`, `vpi_mcts`, `vpi_beam`, `vpi_halving`) and multi-model decorrelation presets (`vpi_mcts_decorrelated`, `vpi_mcts_ollama_ensemble`). It reports independent ground-truth pass rate, self-verification false positives (`internal_verified and not ground_truth_passed`), fallback rate, token/USD spend, and passes per dollar.
+`backend/evals/` provides a 15-case ground-truth physics benchmark ladder (`6` foundational + `9` hard cases across `tier1_quals`, `tier2_arxiv`, and `tier3_numeric` with independent sandboxed SymPy/SciPy/mpmath oracles), single-model baselines (`baseline_single`, `baseline_retry`), and an ablation runner across VPI search modes (`vpi_standard`, `vpi_mcts`, `vpi_mcts_no_repl`, `vpi_beam`, `vpi_halving`, `vpi_phase0_compute_heavy`, `vpi_phase_b_full`, `vpi_lemma_dag`, `vpi_phase_c_full`) and multi-model decorrelation presets (`vpi_mcts_decorrelated`, `vpi_mcts_ollama_ensemble`). It reports independent ground-truth pass rate, self-verification false positives (`internal_verified and not ground_truth_passed`), fallback rate, token/USD spend, and passes per dollar.
 
 ```bash
 .venv/bin/python -m backend.evals --list-cases
+.venv/bin/python -m backend.evals --list-cases --tier hard
 .venv/bin/python -m backend.evals --list-arms
 
 # Synthetic dry-run smoke check (no API keys; marked DRY-RUN in report)
 .venv/bin/python -m backend.evals --cases casimir_plates_3d --arms baseline_single
 
-# Live multi-arm ablation sweep writing eval_results.json and eval_summary.md
+# Live multi-arm ablation sweep on hard tiers writing eval_results.json and eval_summary.md
 .venv/bin/python -m backend.evals \
   --provider openai --model gpt-4o \
-  --cases all --arms default \
+  --tier hard --arms baseline_single,baseline_retry,vpi_mcts,vpi_phase0_compute_heavy \
   --max-usd-per-run 1.00 --output-dir eval_out/
 ```

@@ -46,7 +46,7 @@ DEFAULT_ARMS: dict[str, EvalArm] = {
     ),
     "vpi_mcts": EvalArm(
         name="vpi_mcts",
-        description="Full 5-phase VPI deliberation with UCT MCTS search (2 rollouts, uniform backend).",
+        description="Full 5-phase VPI deliberation with UCT MCTS search (2 rollouts, uniform backend, REPL enabled).",
         mode="vpi",
         search_mode="mcts",
         decorrelation_preset="uniform",
@@ -54,6 +54,19 @@ DEFAULT_ARMS: dict[str, EvalArm] = {
         max_generations=1,
         budget_per_agent=12,
         max_repair_retries=2,
+        max_scratchpad_turns=3,
+    ),
+    "vpi_mcts_no_repl": EvalArm(
+        name="vpi_mcts_no_repl",
+        description="Full 5-phase VPI + UCT MCTS without interactive Compute Lab scratchpad turns (REPL ablation).",
+        mode="vpi",
+        search_mode="mcts",
+        decorrelation_preset="uniform",
+        mcts_rollouts=2,
+        max_generations=1,
+        budget_per_agent=12,
+        max_repair_retries=2,
+        max_scratchpad_turns=0,
     ),
     "vpi_beam": EvalArm(
         name="vpi_beam",
@@ -97,6 +110,80 @@ DEFAULT_ARMS: dict[str, EvalArm] = {
         max_generations=1,
         budget_per_agent=12,
         max_repair_retries=2,
+    ),
+    "vpi_phase0_compute_heavy": EvalArm(
+        name="vpi_phase0_compute_heavy",
+        description=(
+            "Phase A full stack: Phase 0 frozen constraint spec + Compute Lab REPL "
+            "+ compute-heavy budget rebalancing + UCT MCTS (skip_ste100=True)."
+        ),
+        mode="vpi",
+        search_mode="mcts",
+        decorrelation_preset="uniform",
+        mcts_rollouts=2,
+        max_generations=1,
+        budget_per_agent=12,
+        max_repair_retries=2,
+        max_scratchpad_turns=3,
+        enable_phase0_spec=True,
+        budget_policy="compute_heavy",
+        skip_ste100=True,
+    ),
+    "vpi_phase_b_full": EvalArm(
+        name="vpi_phase_b_full",
+        description=(
+            "Phase B full stack: Phase 0 frozen spec + Cross-Method Triangulation "
+            "+ Compute Lab REPL + compute-heavy budget + UCT MCTS."
+        ),
+        mode="vpi",
+        search_mode="mcts",
+        decorrelation_preset="uniform",
+        mcts_rollouts=2,
+        max_generations=1,
+        budget_per_agent=12,
+        max_repair_retries=2,
+        max_scratchpad_turns=3,
+        enable_phase0_spec=True,
+        budget_policy="compute_heavy",
+        enable_triangulation=True,
+        skip_ste100=True,
+    ),
+    "vpi_lemma_dag": EvalArm(
+        name="vpi_lemma_dag",
+        description=(
+            "WS-4 Verified Lemma DAG decomposition + focused lemma-level MCTS repair "
+            "+ Compute Lab REPL + compute-heavy budget."
+        ),
+        mode="vpi",
+        search_mode="mcts",
+        decorrelation_preset="uniform",
+        mcts_rollouts=2,
+        max_generations=1,
+        budget_per_agent=12,
+        max_repair_retries=2,
+        max_scratchpad_turns=3,
+        budget_policy="compute_heavy",
+        derivation_mode="lemma_dag",
+        skip_ste100=True,
+    ),
+    "vpi_phase_c_full": EvalArm(
+        name="vpi_phase_c_full",
+        description=(
+            "Phase C full stack: role-tiered frontier reasoning preset + Phase 0 frozen spec "
+            "+ Cross-Method Triangulation + Compute Lab REPL + compute-heavy budget + UCT MCTS."
+        ),
+        mode="vpi",
+        search_mode="mcts",
+        decorrelation_preset="reasoning_tiered",
+        mcts_rollouts=2,
+        max_generations=1,
+        budget_per_agent=12,
+        max_repair_retries=2,
+        max_scratchpad_turns=3,
+        enable_phase0_spec=True,
+        budget_policy="compute_heavy",
+        enable_triangulation=True,
+        skip_ste100=True,
     ),
 }
 
@@ -196,6 +283,12 @@ async def run_vpi_arm(
         agent_llm_overrides=arm.agent_llm_overrides or None,
         pace_seconds=0.0,
         max_repair_retries=arm.max_repair_retries,
+        max_scratchpad_turns=arm.max_scratchpad_turns,
+        budget_policy=arm.budget_policy,
+        enable_phase0_spec=arm.enable_phase0_spec,
+        enable_triangulation=arm.enable_triangulation,
+        derivation_mode=arm.derivation_mode,
+        skip_ste100=arm.skip_ste100,
         store=None,
         persist_initial=False,
         max_usd_budget=max_usd_budget,

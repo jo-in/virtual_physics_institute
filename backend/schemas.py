@@ -35,6 +35,22 @@ VerificationTrustLevel = Literal[
     "SELF_VERIFIED_WEAK",
     "SELF_VERIFIED",
     "ADVERSARIALLY_VERIFIED",
+    "TRIANGULATED_VERIFIED",
+]
+MethodologyTrack = Literal[
+    "analytical_perturbative",
+    "orthogonal_formalism",
+    "direct_numerical",
+    "wildcard_synthesis",
+]
+DerivationMode = Literal["monolithic", "lemma_dag"]
+BudgetPolicy = Literal["equal", "compute_heavy"]
+SpecCheckCategory = Literal[
+    "dimensional",
+    "symmetry",
+    "limit",
+    "positivity_causality",
+    "empirical_bound",
 ]
 ProverKind = Literal["sympy", "cadabra2", "lean4"]
 LLMProviderName = Literal[
@@ -49,6 +65,7 @@ LLMProviderName = Literal[
 DecorrelationPresetName = Literal[
     "uniform",
     "frontier_decorrelated",
+    "reasoning_tiered",
     "local_ollama_ensemble",
     "custom_per_agent",
 ]
@@ -266,6 +283,18 @@ class ProverCheckResult(BaseModel):
     duration_ms: float = 0.0
 
 
+class SpecCheckResult(BaseModel):
+    """Outcome of a single frozen Phase 0 PhysicsConstraintSpec check."""
+
+    name: str
+    category: SpecCheckCategory = "limit"
+    required: bool = True
+    passed: bool
+    status: VerificationStatus = "PENDING"
+    detail: str = ""
+    duration_ms: float = 0.0
+
+
 class VerificationArtifact(BaseModel):
     code: str
     cadabra_code: str = ""
@@ -274,6 +303,10 @@ class VerificationArtifact(BaseModel):
     trust_level: VerificationTrustLevel = "UNVERIFIED"
     verification_warnings: list[str] = Field(default_factory=list)
     adversarial_check: ProverCheckResult | None = None
+    spec_pass_rate: float | None = None
+    spec_checks_passed: int = 0
+    spec_checks_total: int = 0
+    spec_check_results: list[SpecCheckResult] = Field(default_factory=list)
     stdout: str = ""
     stderr: str = ""
     duration_ms: float = 0.0
@@ -289,6 +322,7 @@ class Proposal(BaseModel):
     author_name: str
     is_wildcard_scholar: bool = False
     generation: int = 1
+    methodology_track: str = ""
     physical_regime: str
     assumptions: list[str]
     core_ansatz_latex: str
@@ -299,6 +333,30 @@ class Proposal(BaseModel):
     pruned: bool = False
     referee_gate_penalty: float = 0.0
     average_score: float = 0.0
+
+
+class TriangulationPairResult(BaseModel):
+    """Cross-method agreement check outcome between two proposals from distinct methodologies."""
+
+    proposal_a_id: str
+    proposal_b_id: str
+    track_a: str = ""
+    track_b: str = ""
+    method: Literal["symbolic", "numeric", "skipped"]
+    agreed: bool
+    max_rel_error: float | None = None
+    detail: str = ""
+    duration_ms: float = 0.0
+
+
+class TriangulationSummary(BaseModel):
+    """Aggregated cross-method triangulation results across surviving proposals."""
+
+    triangulated_proposal_ids: list[str] = Field(default_factory=list)
+    discrepancy_pairs: list[TriangulationPairResult] = Field(default_factory=list)
+    pairs: list[TriangulationPairResult] = Field(default_factory=list)
+    agreement_count: int = 0
+    disagreement_count: int = 0
 
 
 class StepCritique(BaseModel):
@@ -462,6 +520,20 @@ class DualFormatReport(BaseModel):
         if self.final_verification.verification_warnings:
             warn_list = "; ".join(self.final_verification.verification_warnings)
             appendix_blocks.append(f"> **Verification Warnings:** {warn_list}\n")
+        if self.final_verification.spec_checks_total > 0:
+            rate = (
+                self.final_verification.spec_pass_rate
+                if self.final_verification.spec_pass_rate is not None
+                else (
+                    self.final_verification.spec_checks_passed
+                    / self.final_verification.spec_checks_total
+                )
+            )
+            appendix_blocks.append(
+                f"> **Frozen Physics Constraint Spec:** "
+                f"{self.final_verification.spec_checks_passed}/"
+                f"{self.final_verification.spec_checks_total} ({rate * 100:.1f}%)\n"
+            )
         if self.final_verification.checks:
             for chk in self.final_verification.checks:
                 lang = "lean" if chk.prover == "lean4" else "python"
@@ -556,6 +628,13 @@ class CreateSessionRequest(BaseModel):
     search_mode: SearchMode = "mcts"
     mcts_rollouts: int = Field(default=4, ge=1, le=30)
     beam_width: int = Field(default=2, ge=1, le=6)
+    max_scratchpad_turns: int = Field(default=3, ge=0, le=6)
+    budget_policy: BudgetPolicy = "equal"
+    enable_phase0_spec: bool = False
+    constraint_spec: dict[str, Any] | None = None
+    enable_triangulation: bool = False
+    derivation_mode: DerivationMode = "monolithic"
+    skip_ste100: bool = False
     exploration_c: float = Field(default=1.14, ge=0.1, le=5.0)
     auto_run: bool = True
     max_usd_budget: float | None = Field(default=None, gt=0.0, le=1000.0)

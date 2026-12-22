@@ -13,13 +13,17 @@ import {
   renderAgentRoster,
   renderArxivList,
   renderChalkboardPreview,
+  renderConstraintSpecPanel,
   renderLabPreview,
+  renderLemmaGraphPanel,
   renderLibraryPreview,
   renderProposals,
   renderProverToolchains,
+  renderScratchpadConsole,
   renderSeminarPreview,
   renderSympyConsole,
   renderTeamPreview,
+  renderTriangulationPanel,
   updateDecorrelationMetricBadge,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
@@ -202,7 +206,10 @@ function openModal(tileId, opts = {}) {
   }
 
   if (tileId === "chalkboard") {
+    typesetMath(document.getElementById("chalkboard-insights"));
     typesetMath(document.getElementById("proposals-container"));
+  } else if (tileId === "library") {
+    typesetMath(document.getElementById("arxiv-list"));
   } else if (tileId === "report") {
     typesetMath(document.getElementById("report-container"));
   } else if (tileId === "help") {
@@ -309,6 +316,17 @@ function bindControls() {
   }
   if (mctsRolloutsInput) mctsRolloutsInput.addEventListener("input", renderLaunchPreview);
   if (beamWidthInput) beamWidthInput.addEventListener("input", renderLaunchPreview);
+  [
+    "budget-policy-select",
+    "derivation-mode-select",
+    "scratchpad-turns-input",
+    "phase0-spec-toggle",
+    "triangulation-toggle",
+    "skip-ste100-toggle",
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", renderLaunchPreview);
+  });
   syncSearchModeParamControls();
 
   const projectsListEl = document.getElementById("projects-list");
@@ -386,6 +404,16 @@ function bindControls() {
   const arxivListEl = document.getElementById("arxiv-list");
   if (arxivListEl) {
     arxivListEl.addEventListener("click", (e) => {
+      const inspectBtn = e.target.closest("[data-inspect-extraction]");
+      if (inspectBtn) {
+        inspectReferenceExtraction(inspectBtn.dataset.inspectExtraction);
+        return;
+      }
+      const extractBtn = e.target.closest("[data-extract-latex]");
+      if (extractBtn) {
+        extractReferenceLatex(extractBtn.dataset.extractLatex, extractBtn);
+        return;
+      }
       const btn = e.target.closest("[data-remove-paper]");
       if (btn) removeLibraryPaper(btn.dataset);
     });
@@ -565,6 +593,13 @@ async function startNewSession() {
   const searchMode = document.getElementById("search-mode-select").value || "mcts";
   const mctsRollouts = Math.max(1, Math.min(30, parseInt(document.getElementById("mcts-rollouts-input").value || "3", 10)));
   const beamWidth = Math.max(1, Math.min(6, parseInt(document.getElementById("beam-width-input")?.value || "2", 10)));
+  const budgetPolicy = document.getElementById("budget-policy-select")?.value || "equal";
+  const derivationMode = document.getElementById("derivation-mode-select")?.value || "monolithic";
+  const rawScratchTurns = parseInt(document.getElementById("scratchpad-turns-input")?.value ?? "3", 10);
+  const maxScratchpadTurns = Math.max(0, Math.min(6, Number.isNaN(rawScratchTurns) ? 3 : rawScratchTurns));
+  const enablePhase0Spec = Boolean(document.getElementById("phase0-spec-toggle")?.checked);
+  const enableTriangulation = Boolean(document.getElementById("triangulation-toggle")?.checked);
+  const skipSte100 = Boolean(document.getElementById("skip-ste100-toggle")?.checked);
   const autoRun = document.getElementById("autorun-toggle").checked;
   const provider = document.getElementById("provider-select").value;
   const model = document.getElementById("model-input").value.trim();
@@ -587,6 +622,12 @@ async function startNewSession() {
       search_mode: searchMode,
       mcts_rollouts: mctsRollouts,
       beam_width: beamWidth,
+      budget_policy: budgetPolicy,
+      derivation_mode: derivationMode,
+      max_scratchpad_turns: maxScratchpadTurns,
+      enable_phase0_spec: enablePhase0Spec,
+      enable_triangulation: enableTriangulation,
+      skip_ste100: skipSte100,
       auto_run: autoRun,
       llm_config: { provider, model, base_url: baseUrl, api_key: apiKey },
       decorrelation_preset: decorrelationPreset,
@@ -625,11 +666,20 @@ function resetSessionUI(budgetPerAgent) {
   state.critiques = [];
   state.leaderboard = [];
   state.winningProposalId = null;
+  state.constraintSpec = null;
+  state.triangulationSummary = null;
+  state.lemmaGraph = null;
+  state.scratchpadSteps = [];
   state.mctsTree = { total_nodes: 0, nodes: [], best_node_id: null };
   state.report = null;
   state.totalCallsUsed = 0;
   state.totalCapacity = budgetPerAgent * agentCount;
   updatePhaseStepper("idle", { running: false, failedPhase: null });
+
+  renderConstraintSpecPanel();
+  renderTriangulationPanel();
+  renderLemmaGraphPanel();
+  renderScratchpadConsole();
 
   document.getElementById("event-feed").innerHTML = "";
   document.getElementById("event-counter").textContent = "0 events";
@@ -724,6 +774,10 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
     state.proposals[p.proposal_id] = p;
   });
   state.winningProposalId = snap.winning_proposal_id || null;
+  state.constraintSpec = snap.constraint_spec || null;
+  state.triangulationSummary = snap.triangulation_summary || null;
+  state.lemmaGraph = snap.lemma_graph || null;
+  state.scratchpadSteps = [];
   state.mctsTree = snap.mcts_tree || { total_nodes: 0, nodes: [], best_node_id: null };
   state.report = snap.report || null;
 
@@ -734,6 +788,18 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   if (modeSel && snap.search_mode) modeSel.value = snap.search_mode;
   const beamIn = document.getElementById("beam-width-input");
   if (beamIn && snap.beam_width) beamIn.value = String(snap.beam_width);
+  const bpSel = document.getElementById("budget-policy-select");
+  if (bpSel && snap.budget_policy) bpSel.value = snap.budget_policy;
+  const dmSel = document.getElementById("derivation-mode-select");
+  if (dmSel && snap.derivation_mode) dmSel.value = snap.derivation_mode;
+  const spIn = document.getElementById("scratchpad-turns-input");
+  if (spIn && snap.max_scratchpad_turns !== undefined) spIn.value = String(snap.max_scratchpad_turns);
+  const p0El = document.getElementById("phase0-spec-toggle");
+  if (p0El && snap.enable_phase0_spec !== undefined) p0El.checked = Boolean(snap.enable_phase0_spec);
+  const triEl = document.getElementById("triangulation-toggle");
+  if (triEl && snap.enable_triangulation !== undefined) triEl.checked = Boolean(snap.enable_triangulation);
+  const steEl = document.getElementById("skip-ste100-toggle");
+  if (steEl && snap.skip_ste100 !== undefined) steEl.checked = Boolean(snap.skip_ste100);
   syncSearchModeParamControls();
   updatePhaseStepper(snap.phase, {
     running: Boolean(autoRun && snap.phase !== "completed" && snap.phase !== "idle" && !snap.failure_reason),
@@ -748,8 +814,12 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   renderSpatialAvatars();
   renderAgentRoster();
   renderArxivList();
+  renderConstraintSpecPanel();
+  renderTriangulationPanel();
+  renderLemmaGraphPanel();
   renderProposals(snap.winning_proposal_id);
   renderSympyConsole();
+  renderScratchpadConsole();
   renderMctsTree();
   if (state.report) {
     renderFinalReport();
@@ -991,6 +1061,8 @@ function closeNewProjectForm() {
 }
 
 async function loadProjectReferences(projectId, seq) {
+  state.referenceExtractions = {};
+  state.openExtractions = {};
   if (!projectId) {
     state.projectReferences = [];
     renderArxivList();
@@ -1006,6 +1078,68 @@ async function loadProjectReferences(projectId, seq) {
     renderArxivList();
     renderLibraryPreview();
   } catch (_) {}
+}
+
+async function inspectReferenceExtraction(referenceId) {
+  const projectId = state.activeProjectId;
+  if (!projectId || !referenceId) return;
+  const nextOpen = !state.openExtractions[referenceId];
+  state.openExtractions[referenceId] = nextOpen;
+  if (!nextOpen) {
+    renderArxivList();
+    return;
+  }
+  if (!(referenceId in state.referenceExtractions)) {
+    state.referenceExtractions[referenceId] = "loading";
+    renderArxivList();
+    try {
+      const resp = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(referenceId)}/extraction`
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        state.referenceExtractions[referenceId] = data.extraction || null;
+      } else {
+        state.referenceExtractions[referenceId] = null;
+      }
+    } catch (_) {
+      state.referenceExtractions[referenceId] = null;
+    }
+  }
+  renderArxivList();
+}
+
+async function extractReferenceLatex(referenceId, btn) {
+  const projectId = state.activeProjectId;
+  if (!projectId || !referenceId) return;
+  if (btn) btn.disabled = true;
+  setAddPaperStatus("Extracting arXiv LaTeX equations & conventions…", false);
+  try {
+    const resp = await fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(referenceId)}/extract`,
+      { method: "POST" }
+    );
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      setAddPaperStatus(`LaTeX extraction failed: ${detail}`, true);
+      return;
+    }
+    const data = await resp.json();
+    state.referenceExtractions[referenceId] = data.extraction || null;
+    state.openExtractions[referenceId] = true;
+    const eqCount = data.extraction?.equations?.length || 0;
+    const convCount = data.extraction?.conventions?.length || 0;
+    setAddPaperStatus(`Extracted ${eqCount} equations and ${convCount} conventions from arXiv LaTeX.`, false);
+    renderArxivList();
+  } catch (_) {
+    setAddPaperStatus("LaTeX extraction failed: network error.", true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function setAddPaperStatus(message, isError = false) {

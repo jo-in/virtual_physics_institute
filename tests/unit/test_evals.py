@@ -32,13 +32,14 @@ from backend.schemas import LLMConfig
 
 @pytest.mark.unit
 def test_eval_cases_registry_is_well_formed_and_ast_valid() -> None:
-    assert len(EVAL_CASES) == 6
+    assert len(EVAL_CASES) == 15
     seen_ids: set[str] = set()
     for cid, case in EVAL_CASES.items():
         assert case.case_id == cid
         assert cid not in seen_ids
         seen_ids.add(cid)
-        assert case.expected_symbols
+        if case.tier != "tier3_numeric":
+            assert case.expected_symbols
         assert "RESULT_EXPR" in case.full_problem_prompt()
         validate_verification_ast(case.oracle_sympy_code, require_assertion=True)
         smoke_code = str(case.smoke_payload.get("sympy_code") or "")
@@ -49,6 +50,9 @@ def test_eval_cases_registry_is_well_formed_and_ast_valid() -> None:
         get_eval_case("nonexistent_case")
 
     assert len(list_eval_cases(["casimir_plates_3d", "yang_mills_beta_1loop"])) == 2
+    assert len(list_eval_cases(tier="foundational")) == 6
+    assert len(list_eval_cases(tier="hard")) == 9
+    assert len(list_eval_cases(tier="tier3_numeric")) == 3
 
 
 @pytest.mark.unit

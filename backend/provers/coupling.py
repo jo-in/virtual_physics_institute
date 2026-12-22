@@ -57,6 +57,29 @@ _SYMBOLIC_PRIMITIVES = frozenset(
         "mgamma",
         "TensorHead",
         "tensor_indices",
+        "quad",
+        "dblquad",
+        "solve_ivp",
+        "solve_bvp",
+        "brentq",
+        "root_scalar",
+        "fsolve",
+        "minimize",
+        "eigh",
+        "eigvalsh",
+        "eig",
+        "svd",
+        "mpf",
+        "mpc",
+        "findroot",
+        "nint",
+        "nsum",
+        "jv",
+        "yv",
+        "iv",
+        "kv",
+        "sph_harm",
+        "erf",
     }
 )
 
@@ -66,6 +89,8 @@ _IGNORED_CODE_NAMES = frozenset(
         "sympy",
         "np",
         "numpy",
+        "scipy",
+        "mpmath",
         "math",
         "cmath",
         "fractions",
@@ -378,7 +403,9 @@ def apply_verification_strength(
             artifact.verification_warnings.append(w)
 
     if artifact.status == "VERIFIED":
-        if (
+        if artifact.trust_level == "TRIANGULATED_VERIFIED":
+            artifact.trust_level = "TRIANGULATED_VERIFIED"
+        elif (
             artifact.adversarial_check is not None
             and artifact.adversarial_check.status == "VERIFIED"
         ):
