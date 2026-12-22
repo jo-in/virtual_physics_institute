@@ -212,8 +212,6 @@ function openModal(tileId, opts = {}) {
     typesetMath(document.getElementById("arxiv-list"));
   } else if (tileId === "report") {
     typesetMath(document.getElementById("report-container"));
-  } else if (tileId === "help") {
-    typesetMath(document.getElementById("help-content-container"));
   } else if (tileId === "lab") {
     refreshCompressedBlackboard();
   } else if (tileId === "sessions") {

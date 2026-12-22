@@ -336,10 +336,17 @@
                   tool-gated deliberation phases.</li>
                 <li><strong>Isolated Multi-Model Brainstorming:</strong> Theorists propose initial models in parallel
                   isolation to guarantee diversity.</li>
-                <li><strong>Tri-Prover Verification Suite (SymPy + Cadabra2 + Lean 4):</strong> Equations are tested in
-                  isolated sandboxes with automated algebraic repair loops.</li>
-                <li><strong>Heterogeneous Model Decorrelation:</strong> Eliminates shared pretraining blind spots across
-                  research roles and red-teaming referees.</li>
+                <li><strong>Tri-Prover Verification Suite (SymPy / SciPy / mpmath + Cadabra2 + Lean 4) &amp; Compute
+                    REPL:</strong> Equations and numerical checks execute in isolated sandboxes with exploratory REPL
+                  scratchpad turns and automated algebraic self-repair.</li>
+                <li><strong>Phase 0 Frozen Specs, Cross-Method Triangulation &amp; Verified Lemma DAGs:</strong>
+                  Mechanically score derivations against frozen physics specs, corroborate orthogonal methodologies
+                  (<code>TRIANGULATED_VERIFIED</code>), and decompose multi-stage proofs into verified lemma graphs.</li>
+                <li><strong>Deep arXiv LaTeX Extraction:</strong> Automatically parses labeled equations, conventions,
+                  and tables from pinned arXiv papers to ground Phases 0–2.</li>
+                <li><strong>Heterogeneous Model Decorrelation &amp; Role-Tiered Reasoning:</strong> Eliminates shared
+                  pretraining blind spots across research roles and concentrates frontier reasoning models on math,
+                  compute, and refereeing.</li>
                 <li><strong>Referee Gate &amp; Rubric Scoring:</strong> Mathematically disproven proposals are
                   disqualified prior to anti-self peer review.</li>
                 <li><strong>Pluggable Search Strategies &amp; Checkpoint Forking:</strong> Explore solution spaces with
@@ -389,8 +396,9 @@
                 <li><strong>PhD Roaming Scholar (<code>is_scholar</code>):</strong> Enables cross-stage wildcard
                   interjections (lateral ansätze, algebraic rescue patches, <code>SYNTHESIS_IDEA</code> critiques, and
                   cross-derivation bridges).</li>
-                <li><strong>Equal Quota &amp; Voting:</strong> Every active profile—starter or custom—receives the same
-                  call quota $$B$$ and casts independent, non-self Phase 4 rubric ballots.</li>
+                <li><strong>Call Quotas &amp; Voting:</strong> Every active profile—starter or custom—receives an equal
+                  call quota B (or role-weighted allocation in <em>Compute-Heavy 80/20</em> mode) and casts
+                  independent, non-self Phase 4 rubric ballots.</li>
               </ul>
             </div>
 
@@ -438,10 +446,10 @@
               <ul>
                 <li><strong>Core Question:</strong> Specify the exact target observable, scaling behavior, or
                   generalized extremization condition with dimensionless ratios.</li>
-                <li><strong>Desired Boundary Conditions:</strong> State asymptotic domains and limits (e.g. $$R \to
-                  \infty$$, $$T \to 0$$, $$N_c \to \infty$$).</li>
-                <li><strong>Symmetries:</strong> Enumerate exact and broken symmetries ($$\mathrm{SU}(N_c)$$ gauge
-                  invariance, $$\mathbb{Z}_{N_c}$$ center symmetry, charge conjugation $$k \leftrightarrow N_c - k$$,
+                <li><strong>Desired Boundary Conditions:</strong> State asymptotic domains and limits (e.g. R →
+                  ∞, T → 0, N<sub>c</sub> → ∞).</li>
+                <li><strong>Symmetries:</strong> Enumerate exact and broken symmetries (SU(N<sub>c</sub>) gauge
+                  invariance, Z(N<sub>c</sub>) center symmetry, charge conjugation k ↔ N<sub>c</sub> − k,
                   Lorentz invariance).</li>
                 <li><strong>Known Constraints &amp; No-Go Theorems:</strong> Specify known limits, positive-energy
                   theorems, unitarity bounds, or lattice/experimental data points that the derivation must respect.</li>
@@ -454,9 +462,10 @@
                 projects automatically syncs the Launch Console's Search Mode to the project default (while still
                 allowing per-run overrides), and active project selection persists across browser reloads. You can also
                 open <strong>arXiv Library</strong> to pin a reference paper by URL (arXiv, DOI, or publisher page)
-                directly to the active project—for arXiv papers, the institute automatically extracts labeled LaTeX
-                equations, conventions, and tables (inspectable via <strong>📐 Equations</strong> or refreshed via
-                <strong>↻ Extract LaTeX</strong>) to ground Phases 0–2.</p>
+                directly to the active project or remove citations via <strong>✕ Remove</strong>—for arXiv papers, the
+                institute automatically extracts labeled LaTeX equations, conventions, and tables (inspectable via
+                <strong>📐 Equations</strong> or refreshed via <strong>↻ Extract LaTeX</strong>) to ground Phases
+                0–2.</p>
             </div>
 
             <!-- 5. The Five Deliberation Phases -->
@@ -488,51 +497,64 @@
                   equal-weighted axes (0.25 each: Mathematical Consistency, Limiting Case Recovery, Empirical
                   Compatibility, Falsifiability) with self-voting strictly barred.</li>
                 <li><strong>Phase 5: Synthesis &amp; Dual Publication:</strong> The winning derivation evolves via the
-                  selected search strategy (or next generation $$g+1$$) and is compiled into a dual-format final
+                  selected search strategy (or next generation g + 1) and is compiled into a dual-format final
                   publication (with an optional <code>skip_ste100</code> toggle to conserve calls).</li>
               </ol>
             </div>
 
             <!-- 6. Multi-Prover Verification in Compute Lab -->
             <div class="guide-card">
-              <h3>6. Multi-Prover Verification in the Compute Lab</h3>
-              <p>Open the <strong>Compute Lab</strong> tile to inspect real-time verification logs across three
-                specialized provers:</p>
+              <h3>6. Multi-Prover Verification, Compute REPL &amp; Trust Tiers</h3>
+              <p>Open the <strong>Compute Lab</strong> tile to inspect real-time verification logs and exploratory
+                scratchpad calculations across three specialized provers:</p>
               <ul>
-                <li><strong>SymPy Sandbox:</strong> Verifies natural-unit ($$\hbar = c = 1$$) dimensional homogeneity,
-                  asymptotic series ($$1/N_c$$, $$1/N_c^2$$), differential extrema, and regularized limits under strict
-                  AST sandboxing.</li>
+                <li><strong>SymPy / SciPy / mpmath Sandbox:</strong> Verifies natural-unit (ℏ = c = 1)
+                  dimensional homogeneity, asymptotic series (1/N<sub>c</sub>, 1/N<sub>c</sub><sup>2</sup>), differential extrema, regularized
+                  limits, and numerical ODE/eigenvalue/quadrature checks under strict AST &amp; audit-hook sandboxing
+                  (blocking <code>scipy.io</code>/<code>scipy.datasets</code>).</li>
+                <li><strong>Interactive Compute Lab Scratchpad (REPL):</strong> Lets agents execute up to 0–6
+                  exploratory symbolic/numerical turns (streamed live in Compute Lab) before committing proposals.</li>
                 <li><strong>Cadabra2 Tensor Verifier:</strong> Canonicalizes general relativistic and gauge field
                   tensors, verifies cyclic Riemann/Bianchi identities, Yang-Mills Jacobi commutators, and 4D Dirac
                   spinor Fierz rearrangements.</li>
                 <li><strong>Lean 4 / PhysLean Verifier:</strong> Enforces formal axiomatic proofs with an
                   Anti-Metaprogramming Soundness Gate blocking <code>sorry</code>, <code>admit</code>, or unsafe axioms
                   (falling back to equational symbolic checking when Lean binaries are absent).</li>
+                <li><strong>Verification Trust Tiers &amp; Referee Checks:</strong> Chalkboard cards surface
+                  <code>★ Triangulated Verified</code> (corroborated across orthogonal methods),
+                  <code>✓ Adversarially Verified</code> (passed independent Referee SymPy checks),
+                  <code>Self Verified</code>, and <code>⚠ Weak Self-Check</code> (mechanically downgraded).</li>
               </ul>
             </div>
 
-            <!-- 7. Search Strategies & Equal Call Quotas -->
+            <!-- 7. Search Strategies, Budgets & Advanced Physics Engine -->
             <div class="guide-card">
-              <h3>7. Search Strategies &amp; Equal Budget (B)</h3>
+              <h3>7. Search Strategies, Budgets &amp; Advanced Physics Engine</h3>
               <ul>
                 <li><strong>UCT Monte Carlo Tree Search (<code>mcts</code>):</strong> Maintains a checkpointed
-                  derivation tree and balances exploitation with exploration via $$\mathrm{UCT}(v) = Q(v) + c \cdot P(v)
-                  \sqrt{\frac{\ln(N_{\text{parent}} + 1)}{N_v + 1}}$$ with configurable <strong>Rollouts</strong>
-                  (1–30). Prunes verified-failed branches automatically.</li>
-                <li><strong>Beam Search (<code>beam_search</code>):</strong> Verifier-guided top-$$k$$ refinement across
+                  derivation tree and balances exploitation with exploration via
+                  <code>UCT(v) = Q(v) + c · P(v) · √(ln(N_parent + 1) / (N_v + 1))</code> with configurable
+                  <strong>Rollouts</strong> (1–30). Prunes verified-failed branches automatically and runs lemma-level
+                  repair in <code>lemma_dag</code> mode.</li>
+                <li><strong>Beam Search (<code>beam_search</code>):</strong> Verifier-guided top-k refinement across
                   depths using configurable <strong>Beam Width</strong> (1–6, default 2), expanding surviving siblings
                   and pruning lower-ranked branches.</li>
                 <li><strong>Sequential Halving (<code>sequential_halving</code>):</strong> Runs escalating-fidelity
                   refinement rounds (SymPy dimensional stress-test → deep multi-prover formalization) and halves
                   surviving contenders each round down to a single verified champion.</li>
                 <li><strong>Linear Multi-Generation (<code>standard</code>):</strong> Progresses sequentially through
-                  generations ($$g = 1 \dots G$$), refining winning proposals without tree branching.</li>
+                  generations (g = 1 … G), refining winning proposals without tree branching.</li>
                 <li><strong>Equal vs. Compute-Heavy Call Quotas:</strong> In <code>equal</code> mode every researcher
-                  receives an identical call budget $$B$$ (UI presets 5, 25, 100, 200; API range 4–250). Enable
+                  receives an identical call budget B (UI presets 5, 25, 100, 200; API range 4–250). Enable
                   <strong>Compute-Heavy 80/20</strong> (<code>compute_heavy</code>) under <em>Advanced Physics
                     Engine</em> to concentrate budget on mathematical derivation, compute, and referee roles. A
-                  mandatory closing reserve ($$B_{\text{reserve}} = 1$$) protects publication synthesis from token
+                  mandatory closing reserve (B<sub>reserve</sub> = 1) protects publication synthesis from token
                   starvation.</li>
+                <li><strong>Advanced Physics Engine Controls:</strong> Expand <em>Advanced Physics Engine</em> in the
+                  Launch Console to configure <strong>Budget Policy</strong>, <strong>Derivation Mode</strong>
+                  (Monolithic vs. Verified Lemma DAG), <strong>REPL Turns</strong> (0–6), <strong>Phase 0 Frozen
+                    Physics Constraint Spec</strong>, <strong>Cross-Method Triangulation</strong>, and <strong>Skip
+                    Part I (ASD-STE100)</strong>.</li>
               </ul>
             </div>
 
@@ -559,8 +581,9 @@
               </p>
               <ul>
                 <li><strong>Part I: Plain Technical Summary (ASD-STE100):</strong> Clear, controlled technical English
-                  ($$\le 25$$ words/sentence) explaining the problem, competing models, verification outcomes, and
-                  testable predictions.</li>
+                  (≤ 25 words/sentence) explaining the problem, competing models, verification outcomes, and
+                  testable predictions (can be skipped via <code>skip_ste100</code> under <em>Advanced Physics
+                    Engine</em> to conserve calls).</li>
                 <li><strong>Part II: Full Technical Physics Manuscript:</strong> Rigorous LaTeX paper with complete
                   derivations, symmetry proofs, literature citations, and <strong>Appendix A: Executable Verification
                     Scripts</strong>.</li>
@@ -571,28 +594,33 @@
             <!-- 10. Persistence & Resumption -->
             <div class="guide-card">
               <h3>10. Persistence &amp; Session Resumption</h3>
-              <p>All events, blackboard snapshots, budget ledgers, and MCTS checkpoints are continuously recorded in the
-                event store (<strong>SQLite WAL</strong> or <strong>PostgreSQL</strong>). Open <strong>Run
-                  History</strong> to review past runs, inspect derivation trees, or click <strong>Resume</strong> to
-                continue an interrupted deliberation.</p>
+              <p>All events, blackboard snapshots, budget ledgers, MCTS checkpoints, verified Lemma DAGs, and extracted
+                arXiv LaTeX equations are continuously recorded in the event store (<strong>SQLite WAL</strong> or
+                <strong>PostgreSQL</strong>). Open <strong>Run History</strong> to review past runs, inspect derivation
+                trees, or click <strong>Resume</strong> to continue an interrupted deliberation.</p>
             </div>
 
             <!-- 11. End-to-End Advanced Research Walkthrough -->
             <div class="guide-card">
               <h3>11. End-to-End Advanced Research Walkthrough</h3>
               <ol>
-                <li><strong>Configure Models:</strong> Open <em>Research Team &amp; Models</em> → select <em>Frontier
-                    Decorrelated</em> (ensure Dr. Pauli is on an independent model family).</li>
-                <li><strong>Formulate Project:</strong> Open <em>📁 Projects</em> → <em>➕ New Project</em> → fill in
-                  target observables, boundary limits, exact symmetries, and a <em>Default Search Strategy</em>.</li>
-                <li><strong>Configure Run:</strong> Open <em>Launch Console</em> → review your active project (Search
-                  Mode syncs automatically) → set $$B = 25$$, $$50$$, or $$100$$ → choose <em>UCT MCTS Tree</em> (with
-                  Rollouts), <em>Beam Search</em> (with Beam Width), <em>Sequential Halving</em>, or <em>Linear
-                    Multi-Gen</em> with 2 or 3 Max Generations.</li>
-                <li><strong>Supervise Deliberation:</strong> Monitor live spatial avatars, LaTeX equations on the
-                  Chalkboard, and prover logs in the Compute Lab. Inject directives or fork branches if needed.</li>
-                <li><strong>Inspect &amp; Export:</strong> Read Part I (STE-100) and Part II (LaTeX), verify prover
-                  appendices, and export via <em>Download Markdown (.md)</em>.</li>
+                <li><strong>Configure Models:</strong> Open <em>Research Team &amp; Models</em> → select <em>Role-Tiered
+                    Reasoning</em> or <em>Frontier Decorrelated</em> (ensure Dr. Pauli is on an independent model
+                  family).</li>
+                <li><strong>Formulate Project &amp; Ground Literature:</strong> Open <em>📁 Projects</em> → <em>➕ New
+                    Project</em> → fill in target observables, boundary limits, exact symmetries, and a <em>Default
+                    Search Strategy</em>. Optionally pin key arXiv papers in <em>📚 arXiv Library</em> and inspect
+                  extracted equations via <em>📐 Equations</em>.</li>
+                <li><strong>Configure Run &amp; Advanced Engine:</strong> Open <em>Launch Console</em> → review your
+                  active project (Search Mode syncs automatically) → set B = 25, 50, or 100 → choose
+                  <em>UCT MCTS Tree</em>, <em>Beam Search</em>, <em>Sequential Halving</em>, or <em>Linear
+                    Multi-Gen</em> → expand <em>Advanced Physics Engine</em> to toggle Phase 0 Constraint Spec,
+                  Cross-Method Triangulation, Verified Lemma DAG, Compute-Heavy (80/20), or REPL turns.</li>
+                <li><strong>Supervise Deliberation:</strong> Monitor live spatial avatars, inspect Phase 0 Spec /
+                  Triangulation / Lemma DAG panels and trust-tier badges on the Chalkboard, and check prover + REPL logs
+                  in the Compute Lab. Inject directives or fork branches if needed.</li>
+                <li><strong>Inspect &amp; Export:</strong> Read Part I (STE-100, unless skipped) and Part II (LaTeX),
+                  verify prover appendices, and export via <em>Download Markdown (.md)</em>.</li>
               </ol>
             </div>
           </div>
@@ -760,21 +788,21 @@
           <div class="map-modal-layout">
             <div class="floorplan-wrapper">
               <svg id="institute-svg" viewBox="0 0 500 418" class="floorplan-svg">
-                <line x1="211" y1="84" x2="289" y2="84" class="corridor-line" />
-                <line x1="211" y1="334" x2="289" y2="334" class="corridor-line" />
-                <line x1="113.5" y1="152" x2="113.5" y2="266" class="corridor-line" />
-                <line x1="386.5" y1="152" x2="386.5" y2="266" class="corridor-line" />
+                <line x1="192" y1="77" x2="308" y2="77" class="corridor-line" />
+                <line x1="192" y1="341" x2="308" y2="341" class="corridor-line" />
+                <line x1="104" y1="138" x2="104" y2="280" class="corridor-line" />
+                <line x1="396" y1="138" x2="396" y2="280" class="corridor-line" />
 
                 <g class="room-box" id="room-library">
-                  <rect x="16" y="16" width="195" height="136" rx="12" class="room-rect" />
-                  <text x="28" y="41" class="room-title">📚 arXiv Library</text>
-                  <text x="28" y="58" class="room-sub">Literature &amp; PDG Bounds</text>
+                  <rect x="16" y="16" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="28" y="40" class="room-title">📚 arXiv Library</text>
+                  <text x="28" y="56" class="room-sub">Literature &amp; PDG Bounds</text>
                 </g>
 
                 <g class="room-box" id="room-chalkboard">
-                  <rect x="289" y="16" width="195" height="136" rx="12" class="room-rect" />
-                  <text x="301" y="41" class="room-title">∑ Chalkboard Hall</text>
-                  <text x="301" y="58" class="room-sub">Ansätze &amp; LaTeX Derivations</text>
+                  <rect x="308" y="16" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="320" y="40" class="room-title">∑ Chalkboard Hall</text>
+                  <text x="320" y="56" class="room-sub">Ansätze &amp; LaTeX Derivations</text>
                 </g>
 
                 <g class="room-box" id="room-scholars_commons">
@@ -784,15 +812,15 @@
                 </g>
 
                 <g class="room-box" id="room-compute_lab">
-                  <rect x="16" y="266" width="195" height="136" rx="12" class="room-rect" />
-                  <text x="28" y="291" class="room-title">⚙️ Compute Lab</text>
-                  <text x="28" y="308" class="room-sub">SymPy · Cadabra2 · Lean 4</text>
+                  <rect x="16" y="280" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="28" y="304" class="room-title">⚙️ Compute Lab</text>
+                  <text x="28" y="320" class="room-sub">SymPy · Cadabra2 · Lean 4</text>
                 </g>
 
                 <g class="room-box" id="room-podium">
-                  <rect x="289" y="266" width="195" height="136" rx="12" class="room-rect" />
-                  <text x="301" y="291" class="room-title">⚖️ Seminar Podium</text>
-                  <text x="301" y="308" class="room-sub">Referee Gate &amp; Rubric Vote</text>
+                  <rect x="308" y="280" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="320" y="304" class="room-title">⚖️ Seminar Podium</text>
+                  <text x="320" y="320" class="room-sub">Referee Gate &amp; Rubric Vote</text>
                 </g>
 
                 <g id="avatar-layer"></g>
