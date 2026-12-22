@@ -14,7 +14,10 @@ Typical commands:
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
+import tempfile
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +25,14 @@ import pytest
 
 # A developer's local .env must never influence test runs (set before `backend` is imported).
 os.environ["VPI_DISABLE_DOTENV"] = "1"
+
+# Under pytest-xdist, give each worker its own isolated default SQLite database before `backend.app`
+# instantiates its module-level `PersistenceStore()`, preventing concurrent SQLite lock contention.
+_xdist_worker = os.environ.get("PYTEST_XDIST_WORKER")
+if _xdist_worker and not os.environ.get("VPI_DATABASE_URL") and not os.environ.get("DATABASE_URL"):
+    _worker_dir = tempfile.mkdtemp(prefix=f"vpi_pytest_{_xdist_worker}_")
+    atexit.register(shutil.rmtree, _worker_dir, ignore_errors=True)
+    os.environ["VPI_DATABASE_URL"] = f"sqlite:///{_worker_dir}/vpi_sessions.db"
 
 from backend import verifier  # noqa: E402
 from backend.schemas import VerificationArtifact  # noqa: E402
