@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import ssl
@@ -29,7 +30,7 @@ ALLOWED_ENGINES: frozenset[str] = frozenset(
         "cadabra2-sympy-tensor-bridge",
         "lean4-soundness-gate",
         "lean4-native",
-        "physlean-lake",
+        "lean4-lake-physlean",
         "lean4-equational-kernel",
     }
 )
@@ -55,9 +56,27 @@ def _get_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context(cafile=ca_bundle)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
+    if bool(client_cert) != bool(client_key):
+        raise RuntimeError(
+            "Both VPI_VERIFIER_CLIENT_CERT and VPI_VERIFIER_CLIENT_KEY must be set together for mTLS."
+        )
     if client_cert and client_key:
         ctx.load_cert_chain(client_cert, client_key)
     return ctx
+
+
+def _read_bounded_json(resp: httpx.Response, max_bytes: int = MAX_RESPONSE_BYTES) -> dict[str, Any] | None:
+    """Read streamed response body up to `max_bytes` and parse a JSON object."""
+    raw = bytearray()
+    for chunk in resp.iter_bytes():
+        raw.extend(chunk)
+        if len(raw) > max_bytes:
+            return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _get_client() -> httpx.Client:
@@ -114,8 +133,10 @@ def check_remote_sandbox_health() -> bool:
     client = _get_client()
     ok = False
     try:
-        resp = client.get(url, timeout=httpx.Timeout(2.0))
-        ok = resp.status_code == 200
+        with client.stream("GET", url, timeout=httpx.Timeout(2.0)) as resp:
+            if resp.status_code == 200:
+                payload = _read_bounded_json(resp)
+                ok = payload is not None and payload.get("status") == "ok"
     except Exception as exc:
         logger.debug("Sandbox health check failed: %s", exc)
         ok = False
@@ -150,31 +171,33 @@ def fetch_remote_toolchains(ttl_seconds: float = 30.0) -> dict[str, dict[str, An
     client = _get_client()
 
     try:
-        resp = client.get(url, headers=headers, timeout=httpx.Timeout(2.0))
-        if resp.status_code == 200:
-            data = resp.json()
-            raw = data.get("toolchains") if "toolchains" in data else data.get("provers", data)
-            toolchains: dict[str, dict[str, Any]] = {}
-            if isinstance(raw, dict):
-                for k, v in raw.items():
-                    if isinstance(v, dict):
-                        tc = dict(v)
-                        tc.pop("executable", None)
-                        tc["isolation"] = "remote-container"
-                        toolchains[str(k)] = tc
-            elif isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, dict):
-                        name = item.get("prover") or item.get("name") or "unknown"
-                        tc = dict(item)
-                        tc.pop("executable", None)
-                        tc["isolation"] = "remote-container"
-                        toolchains[str(name)] = tc
-            if toolchains:
-                with _TOOLCHAIN_LOCK:
-                    _TOOLCHAIN_CACHE = toolchains
-                    _TOOLCHAIN_CACHE_TIME = time.perf_counter()
-                return {k: dict(v) for k, v in toolchains.items()}
+        with client.stream("GET", url, headers=headers, timeout=httpx.Timeout(2.0)) as resp:
+            if resp.status_code == 200:
+                data = _read_bounded_json(resp)
+                if data is None:
+                    return fallback
+                raw = data.get("toolchains") if "toolchains" in data else data.get("provers", data)
+                toolchains: dict[str, dict[str, Any]] = {}
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(v, dict):
+                            tc = dict(v)
+                            tc.pop("executable", None)
+                            tc["isolation"] = "remote-container"
+                            toolchains[str(k)] = tc
+                elif isinstance(raw, list):
+                    for item in raw:
+                        if isinstance(item, dict):
+                            name = item.get("prover") or item.get("name") or "unknown"
+                            tc = dict(item)
+                            tc.pop("executable", None)
+                            tc["isolation"] = "remote-container"
+                            toolchains[str(name)] = tc
+                if toolchains:
+                    with _TOOLCHAIN_LOCK:
+                        _TOOLCHAIN_CACHE = toolchains
+                        _TOOLCHAIN_CACHE_TIME = time.perf_counter()
+                    return {k: dict(v) for k, v in toolchains.items()}
     except Exception as exc:
         logger.debug("Failed to fetch remote toolchains: %s", exc)
 
@@ -254,10 +277,28 @@ def run_remote_verification(
                     last_error_reason = f"Authentication failure ({resp.status_code})"
                     break
 
+                if resp.status_code == 400:
+                    err_body = _read_bounded_json(resp) or {}
+                    err_msg = str(err_body.get("error") or "Invalid verification request (400)")[:3000]
+                    return ProverCheckResult(
+                        prover=prover,
+                        code=code,
+                        status="FAILED",
+                        engine_used=f"{prover}-sandbox",
+                        stderr=err_msg,
+                        duration_ms=0.0,
+                    )
+
                 if resp.status_code == 413:
                     logger.warning("Remote sandbox payload too large (413)")
-                    last_error_reason = "Verification payload too large (413)"
-                    break
+                    return ProverCheckResult(
+                        prover=prover,
+                        code=code,
+                        status="FAILED",
+                        engine_used=f"{prover}-sandbox",
+                        stderr="Verification payload too large (413).",
+                        duration_ms=0.0,
+                    )
 
                 if resp.status_code != 200:
                     last_error_reason = f"HTTP {resp.status_code} from sandbox"
@@ -279,6 +320,11 @@ def run_remote_verification(
                         last_error_reason = "Malformed JSON response from sandbox"
                         break
 
+                    if not isinstance(data, dict):
+                        logger.warning("Remote sandbox returned non-object JSON payload")
+                        last_error_reason = "Malformed JSON response from sandbox"
+                        break
+
                     status = data.get("status")
                     if status not in {"VERIFIED", "WARNING", "FAILED"}:
                         logger.warning(
@@ -290,7 +336,8 @@ def run_remote_verification(
                     stdout = str(data.get("stdout", ""))[:3000]
                     stderr = str(data.get("stderr", ""))[:3000]
                     try:
-                        duration_ms = max(0.0, round(float(data.get("duration_ms", 0.0)), 2))
+                        raw_dur = float(data.get("duration_ms", 0.0))
+                        duration_ms = max(0.0, round(raw_dur, 2)) if math.isfinite(raw_dur) else 0.0
                     except (ValueError, TypeError):
                         duration_ms = 0.0
 
@@ -313,8 +360,14 @@ def run_remote_verification(
 
         except httpx.ReadTimeout:
             logger.warning("Remote sandbox read timeout for %s check (no retry)", prover)
-            last_error_reason = f"Verification timed out after {timeout_seconds:.1f}s"
-            break
+            return ProverCheckResult(
+                prover=prover,
+                code=code,
+                status="FAILED",
+                engine_used=f"{prover}-sandbox",
+                stderr=f"Verification timed out after {timeout_seconds:.1f}s.",
+                duration_ms=round(timeout_seconds * 1000.0, 2),
+            )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             last_error_reason = f"Connection failed: {exc.__class__.__name__}"
             if attempt < len(backoffs):

@@ -24,12 +24,17 @@ from .sandbox import (
 # Besides unsound tactics, deny Lean metaprogramming / IO entry points: `elab`, `run_cmd`, `#eval`,
 # `initialize`, `IO.*`, `System.*`, `Lean.*` can execute arbitrary code at elaboration time.
 _LEAN_CHEAT_TOKENS = re.compile(
-    r"\b(sorry|admit|axiom|unsafe|implemented_by|extern|native_decide|ofReduceBool|"
-    r"elab|elab_rules|run_cmd|run_elab|run_meta|initialize|builtin_initialize|macro_rules|"
-    r"syntax|declare_syntax_cat)\b"
+    r"\b(sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
+    r"ofReduceBool|ofReduceNat|trustCompiler|set_option|"
+    r"elab|elab_rules|run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
+    r"macro|macro_rules|notation|syntax|declare_syntax_cat)\b"
     r"|#eval|#exec|#print\s+axioms\b"
+    r"|«|»"
     r"|\bIO\s*\.|\bSystem\s*\.|\bLean\s*\.|\bopen\s+(?:IO|System|Lean)\b"
 )
+_LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
+_LEAN_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
 _LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
 
 _GREEK_TO_ASCII = {
@@ -78,6 +83,17 @@ def _strip_lean_comments(lean_code: str) -> str:
                     out.append("\n")
                 i += 1
             continue
+
+        # Check for Lean char literal ('a', '\n', '\'') without swallowing primed identifiers like x'
+        if lean_code[i] == "'" and (i == 0 or not (lean_code[i - 1].isalnum() or lean_code[i - 1] in "_'")):
+            if i + 2 < n and lean_code[i + 1] != "\\" and lean_code[i + 2] == "'":
+                out.append(lean_code[i : i + 3])
+                i += 3
+                continue
+            if i + 3 < n and lean_code[i + 1] == "\\" and lean_code[i + 3] == "'":
+                out.append(lean_code[i : i + 4])
+                i += 4
+                continue
 
         # Check for string literal
         if lean_code[i] == '"':
@@ -199,6 +215,7 @@ def _transpile_lean4_theorems_to_sympy_kernel(stripped_lean: str) -> str:
         lhs_raw, rhs_raw = goal_part.split("=", 1)
 
         var_names: list[str] = []
+        var_types: dict[str, str] = {}
         positive_vars: set[str] = set()
         substitutions: list[tuple[str, str]] = []
 
@@ -212,8 +229,7 @@ def _transpile_lean4_theorems_to_sympy_kernel(stripped_lean: str) -> str:
                     v = _GREEK_TO_ASCII.get(raw_v.strip(), raw_v.strip())
                     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v) and v not in var_names:
                         var_names.append(v)
-                        if type_clean in {"ℕ", "Nat"}:
-                            positive_vars.add(v)
+                        var_types[v] = type_clean
             else:
                 m_pos = re.match(r"^([A-Za-z_ηγσΔαβλμνρ][A-Za-z0-9_']*)\s*>\s*(\d+)", type_clean)
                 if m_pos:
@@ -226,14 +242,23 @@ def _transpile_lean4_theorems_to_sympy_kernel(stripped_lean: str) -> str:
                         substitutions.append((hl, _lean_expr_to_sympy(h_rhs)))
 
         for v in var_names:
-            flags = "real=True, positive=True" if v in positive_vars else "real=True"
-            py_lines.append(f"{v} = sp.Symbol('{v}', {flags})")
+            vtype = var_types.get(v, "Real")
+            if vtype in {"ℂ", "Complex"}:
+                flags = "complex=True"
+            elif vtype in {"ℕ", "Nat"}:
+                flags = "integer=True, positive=True" if v in positive_vars else "integer=True, nonnegative=True"
+            elif vtype in {"ℤ", "Int"}:
+                flags = "integer=True, positive=True" if v in positive_vars else "integer=True, real=True"
+            else:
+                flags = "real=True, positive=True" if v in positive_vars else "real=True"
+            py_lines.append(f"{v} = sp.Symbol({v!r}, {flags})")
 
         for hl, hr in substitutions:
             py_lines.append(f"{hl} = {hr}")
 
-        if "calc" in proof_body:
-            calc_text = proof_body.split("calc", 1)[1]
+        thm_repr = repr(thm_name)
+        if re.search(r"\bcalc\b", proof_body):
+            calc_text = re.split(r"\bcalc\b", proof_body, maxsplit=1)[1]
             calc_steps: list[str] = []
             for raw_cl in calc_text.splitlines():
                 cl = raw_cl.strip()
@@ -255,7 +280,7 @@ def _transpile_lean4_theorems_to_sympy_kernel(stripped_lean: str) -> str:
                     py_lines.append(
                         f"_c_diff_{idx}_{s_idx} = sp.simplify(sp.trigsimp(({e1}) - ({e2})))\n"
                         f"assert _c_diff_{idx}_{s_idx} == 0, "
-                        f"f'Lean 4 calc step {s_idx+1} failed in {thm_name}: {{_c_diff_{idx}_{s_idx}}} != 0'"
+                        f"f'Lean 4 calc step {s_idx+1} failed in ' + {thm_repr} + f': {{_c_diff_{idx}_{s_idx}}} != 0'"
                     )
 
         lhs_py = _lean_expr_to_sympy(lhs_raw)
@@ -263,8 +288,8 @@ def _transpile_lean4_theorems_to_sympy_kernel(stripped_lean: str) -> str:
         py_lines.append(
             f"_goal_diff_{idx} = sp.simplify(sp.trigsimp(({lhs_py}) - ({rhs_py})))\n"
             f"assert _goal_diff_{idx} == 0, "
-            f"f'Lean 4 theorem {thm_name} goal unprovable/false: residual {{_goal_diff_{idx}}} != 0'\n"
-            f"print('Lean 4 / PhysLean theorem {thm_name}: symbolic identity check passed "
+            f"f'Lean 4 theorem ' + {thm_repr} + f' goal unprovable/false: residual {{_goal_diff_{idx}}} != 0'\n"
+            f"print('Lean 4 / PhysLean theorem ' + {thm_repr} + ': symbolic identity check passed "
             f"(SymPy equational kernel; NOT a Lean proof)')"
         )
 
@@ -314,6 +339,10 @@ def run_lean4_verification(
                 for ln in stripped.splitlines()
                 if not ln.strip().startswith(("import PhysLean", "import Mathlib"))
             )
+        declared_theorems = _LEAN_DECL_NAME_RE.findall(code_to_run)
+        axiom_checks = "\n".join(f"#print axioms {thm}" for thm in declared_theorems)
+        if axiom_checks:
+            code_to_run = f"{code_to_run.rstrip()}\n\n{axiom_checks}\n"
         with tempfile.TemporaryDirectory(prefix="vpi-lean-") as scratch:
             lean_path = Path(scratch) / "Check.lean"
             lean_path.write_text(code_to_run)
@@ -329,12 +358,32 @@ def run_lean4_verification(
                     timeout_seconds=timeout_seconds,
                     cwd=cwd,
                     memory_bytes=_NATIVE_LEAN_MEMORY_BYTES,
+                    home_dir=scratch,
+                    readonly_workdir=has_physlean_project,
                 )
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 engine_label = "lean4-lake-physlean" if has_physlean_project else "lean4-native"
                 out = (proc.stdout or "").strip()
                 err = (proc.stderr or "").strip()
                 if proc.returncode == 0:
+                    bad_axioms: list[str] = []
+                    for line in out.splitlines():
+                        m = _LEAN_AXIOMS_LINE_RE.match(line.strip())
+                        if m:
+                            used = [a.strip() for a in m.group(2).split(",") if a.strip()]
+                            for ax in used:
+                                if ax not in _LEAN_STANDARD_AXIOMS:
+                                    bad_axioms.append(f"{m.group(1)} uses disallowed axiom '{ax}'")
+                    if bad_axioms:
+                        return ProverCheckResult(
+                            prover="lean4",
+                            engine_used=engine_label,
+                            code=lean_code,
+                            status="FAILED",
+                            stdout=out[:3000],
+                            stderr="Lean 4 Soundness Rejection: " + "; ".join(bad_axioms),
+                            duration_ms=round(elapsed_ms, 2),
+                        )
                     return ProverCheckResult(
                         prover="lean4",
                         engine_used=engine_label,
@@ -344,16 +393,15 @@ def run_lean4_verification(
                         stderr=err[:3000],
                         duration_ms=round(elapsed_ms, 2),
                     )
-                if "unknown identifier 'Real'" not in out and "unknown package" not in err:
-                    return ProverCheckResult(
-                        prover="lean4",
-                        engine_used=engine_label,
-                        code=lean_code,
-                        status="FAILED",
-                        stdout=out[:3000],
-                        stderr=(err or out)[:3000],
-                        duration_ms=round(elapsed_ms, 2),
-                    )
+                return ProverCheckResult(
+                    prover="lean4",
+                    engine_used=engine_label,
+                    code=lean_code,
+                    status="FAILED",
+                    stdout=out[:3000],
+                    stderr=(err or out)[:3000],
+                    duration_ms=round(elapsed_ms, 2),
+                )
             except subprocess.TimeoutExpired:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 return ProverCheckResult(
@@ -374,6 +422,17 @@ def run_lean4_verification(
                     status="FAILED",
                     stdout="",
                     stderr="Lean 4 output exceeded 64 KiB limit.",
+                    duration_ms=round(elapsed_ms, 2),
+                )
+            except RuntimeError as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return ProverCheckResult(
+                    prover="lean4",
+                    engine_used="lean4-native",
+                    code=lean_code,
+                    status="FAILED",
+                    stdout="",
+                    stderr=f"Lean 4 Sandbox Error: {exc}",
                     duration_ms=round(elapsed_ms, 2),
                 )
 

@@ -39,6 +39,7 @@ from ..payloads import (
     TECHNICAL_PAPER_JSON_SCHEMA,
     AuditPayload,
     BridgePayload,
+    CompSignoffPayload,
     CritiquePayload,
     RebuttalPayload,
     RepairPatchPayload,
@@ -252,7 +253,18 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
     ]
     template_aids = {t["author_id"] for t in templates}
     all_draft_targets: list[dict[str, Any]] = [t for t in templates if t["author_id"] in session.agents]
-    p_counter = len(all_draft_targets) + 1
+    used_ids = {p.proposal_id for p in session.proposals} | {
+        str(t.get("proposal_id", "")) for t in all_draft_targets if t.get("proposal_id")
+    }
+
+    def _next_pid() -> str:
+        n = 1
+        while f"P{n}" in used_ids:
+            n += 1
+        pid = f"P{n}"
+        used_ids.add(pid)
+        return pid
+
     def _fallback_draft_target(proposal_id: str, aid: str, ag_prof: Any) -> dict[str, Any]:
         return {
             "proposal_id": proposal_id,
@@ -281,17 +293,15 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
     for aid in custom_proposers:
         if aid not in template_aids:
             all_draft_targets.append(
-                _fallback_draft_target(f"P{p_counter}", aid, session.agents[aid].profile)
+                _fallback_draft_target(_next_pid(), aid, session.agents[aid].profile)
             )
-            p_counter += 1
 
     if not all_draft_targets:
         for aid, ag in session.agents.items():
             if ag.profile.role != "referee":
                 all_draft_targets.append(
-                    _fallback_draft_target(f"P{p_counter}", aid, ag.profile)
+                    _fallback_draft_target(_next_pid(), aid, ag.profile)
                 )
-                p_counter += 1
 
     async def _draft_one(tpl: dict[str, Any]) -> Proposal | None:
         aid = tpl["author_id"]
@@ -410,6 +420,8 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
     active = [p for p in session.proposals if not p.pruned and p.generation == session.generation]
 
     for prop in active:
+        if prop.verification.status == "VERIFIED" and prop.verification.checks:
+            continue
         session._move_agent(
             prop.author_id,
             ZoneId.COMPUTE_LAB,
@@ -1326,7 +1338,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         nid = f"N-{prop.proposal_id}"
         if nid in session.mcts.nodes:
             session.mcts.update_node_from_proposal(nid, prop, bb_now)
-            if prop.proposal_id not in session._backpropagated_proposals or p_votes:
+            if prop.proposal_id not in session._backpropagated_proposals:
                 session.mcts.backpropagate(nid, compute_proposal_reward(prop))
                 session._backpropagated_proposals.add(prop.proposal_id)
 
@@ -1702,18 +1714,20 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             comp_agent.status_text = f"Sign-off failed ({comp_call.fallback_reason})"
             session._check_live_llm_breaker("Phase 5 verification sign-off")
         else:
-            comp_data = comp_call.data
-            comp_summary = (
-                str(comp_data.get("summary", "")).strip()
-                or str(comp_fallback["summary"])
+            comp_data = coerce_payload(
+                comp_call.data,
+                CompSignoffPayload,
+                comp_fallback,
+                context="phase5_comp_signoff",
             )
+            comp_summary = str(comp_data["summary"])
             comp_agent.last_speech = comp_summary
             session._emit(
                 "final_verification_signed_off",
                 {
                     "subject": appendix_subject,
                     "status": final_verif.status,
-                    "verified": bool(comp_data.get("verified", comp_fallback["verified"])),
+                    "verified": bool(comp_data["verified"]),
                     "summary": comp_summary,
                 },
             )

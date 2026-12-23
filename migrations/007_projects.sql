@@ -44,7 +44,8 @@ VALUES
         1,
         '2026-01-01T00:00:01+00:00',
         '2026-01-01T00:00:01+00:00'
-    );
+    )
+ON CONFLICT (project_id) DO NOTHING;
 
 -- Back-fill existing sessions: runs of a seeded preset with the unchanged problem text join that project.
 UPDATE vpi_sessions
@@ -70,6 +71,7 @@ SELECT
     0,
     '2026-01-01T00:00:02+00:00',
     '2026-01-01T00:00:02+00:00'
-WHERE EXISTS (SELECT 1 FROM vpi_sessions WHERE project_id = '');
+WHERE EXISTS (SELECT 1 FROM vpi_sessions WHERE project_id = '')
+ON CONFLICT (project_id) DO NOTHING;
 
 UPDATE vpi_sessions SET project_id = 'legacy' WHERE project_id = '';

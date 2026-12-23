@@ -40,8 +40,9 @@ class _FallbackRegistry:
         self._histograms: dict[str, tuple[str, tuple[str, ...], dict[tuple[str, ...], list[Any]]]] = {}
 
     def register_gauge(self, name: str, help_text: str, labelnames: tuple[str, ...] = ()) -> None:
-        self._gauges[name] = (help_text, {})
-        self._gauge_labels[name] = labelnames
+        with self._lock:
+            self._gauges[name] = (help_text, {})
+            self._gauge_labels[name] = labelnames
 
     def register_counter(self, name: str, help_text: str, labelnames: tuple[str, ...] = ()) -> None:
         self._counters[name] = (help_text, labelnames, defaultdict(float))
@@ -228,8 +229,36 @@ def record_llm_call(provider: str, status: str, duration_seconds: float) -> None
         _FB.observe_histogram("vpi_llm_latency_seconds", dur, (provider,))
 
 
+def _normalize_fallback_reason(reason: str) -> str:
+    """Map free-form LLM failure reasons to a bounded low-cardinality Prometheus label enum."""
+    low = (reason or "").strip().lower()
+    if not low:
+        return "other"
+    if any(k in low for k in ("401", "403", "unauthorized", "forbidden", "invalid api key", "auth")):
+        return "auth_error"
+    if "429" in low or "rate" in low or "quota" in low:
+        return "rate_limited"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    if any(k in low for k in ("500", "502", "503", "504", "overloaded", "server error")):
+        return "server_error"
+    if "truncat" in low or "max_tokens" in low or "finish_reason=length" in low:
+        return "truncated"
+    if "control char" in low or "control-char" in low:
+        return "control_char"
+    if any(k in low for k in ("json", "parse", "decode", "empty", "null")):
+        return "parse_error"
+    if "missing" in low and ("key" in low or "base_url" in low):
+        return "missing_key"
+    if "unsafe" in low or "ssrf" in low or "base_url" in low:
+        return "unsafe_endpoint"
+    if any(k in low for k in ("connect", "network", "protocol", "readerror", "dns")):
+        return "network_error"
+    return "other"
+
+
 def record_llm_fallback(provider: str, reason: str) -> None:
-    short_reason = (reason or "unknown")[:64]
+    short_reason = _normalize_fallback_reason(reason)
     if _HAS_PROMETHEUS:
         _C_LLM_FALLBACKS.labels(provider=provider, reason=short_reason).inc()
     else:

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,7 +23,15 @@ session_id_var: ContextVar[str | None] = ContextVar("vpi_session_id", default=No
 _VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SENSITIVE_EXTRA_KEYS = ("api_key", "token", "secret", "password", "authorization")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_BASIC_RE = re.compile(r"(Basic\s+)[A-Za-z0-9+/=]{8,}", re.IGNORECASE)
 _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}")
+_AIZA_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")
+_DSN_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:)[^@\s/]+(@)")
+_JSON_SECRET_RE = re.compile(
+    r'("(?:api_key|token|secret|password|authorization)"\s*:\s*")[^"]+(")',
+    re.IGNORECASE,
+)
 _KV_SECRET_RE = re.compile(
     r"((?:api_key|key|token|secret|password)=)[^\s&\"']+", re.IGNORECASE
 )
@@ -61,10 +70,31 @@ def bind_session_id(session_id: str) -> Iterator[None]:
 
 
 def redact_text(text: str) -> str:
-    """Scrub API keys, Bearer tokens, and query-param secrets from log strings."""
+    """Scrub API keys, Bearer/Basic/JWT tokens, DSN passwords, JSON secrets, and query-param secrets."""
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _BASIC_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _SK_KEY_RE.sub("sk-[REDACTED]", cleaned)
+    cleaned = _AIZA_KEY_RE.sub("AIza[REDACTED]", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
+    cleaned = _DSN_CRED_RE.sub(r"\1[REDACTED]\2", cleaned)
+    cleaned = _JSON_SECRET_RE.sub(r"\1[REDACTED]\2", cleaned)
     return _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+
+
+class _RedactingFilter(logging.Filter):
+    """Filter scrubbing secrets from record messages and extras before propagation/formatting."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_text(record.msg)
+        for key in list(record.__dict__.keys()):
+            if key in _STANDARD_RECORD_ATTRS:
+                continue
+            if any(marker in key.lower() for marker in _SENSITIVE_EXTRA_KEYS):
+                record.__dict__[key] = "[REDACTED]"
+            elif isinstance(record.__dict__[key], str):
+                record.__dict__[key] = redact_text(record.__dict__[key])
+        return True
 
 
 def _extract_safe_extras(record: logging.LogRecord) -> dict[str, Any]:
@@ -115,7 +145,11 @@ class TextLogFormatter(logging.Formatter):
         if sess_id:
             ctx_parts.append(f"sess={sess_id}")
         ctx = f" [{' '.join(ctx_parts)}]" if ctx_parts else ""
-        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {redact_text(record.getMessage())}"
+        extras = _extract_safe_extras(record)
+        extra_str = ""
+        if extras:
+            extra_str = " | " + " ".join(f"{k}={v}" for k, v in extras.items())
+        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {redact_text(record.getMessage())}{extra_str}"
         if record.exc_info:
             line += "\n" + redact_text(self.formatException(record.exc_info))
         return line
@@ -137,10 +171,15 @@ def _resolved_log_level() -> int:
 
 
 def configure_logging(*, force: bool = False) -> logging.Logger:
-    """Configure the `backend` logger hierarchy while leaving pytest caplog propagation intact."""
+    """Configure the `backend` logger hierarchy with redaction and duplicate-log prevention."""
     pkg_logger = logging.getLogger("backend")
     pkg_logger.setLevel(_resolved_log_level())
-    pkg_logger.propagate = True
+    # Keep propagation enabled under pytest so caplog captures records; disable outside pytest to
+    # avoid duplicate unredacted lines when uvicorn/root handlers are also attached.
+    pkg_logger.propagate = "pytest" in sys.modules
+
+    if not any(isinstance(f, _RedactingFilter) for f in pkg_logger.filters):
+        pkg_logger.addFilter(_RedactingFilter())
 
     if pkg_logger.handlers and not force:
         return pkg_logger

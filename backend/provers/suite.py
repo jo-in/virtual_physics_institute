@@ -115,9 +115,9 @@ def run_verification_suite(
     checks: list[ProverCheckResult] = [
         run_sympy_check(sympy_code, timeout_seconds=sympy_timeout)
     ]
-    if cadabra_code and cadabra_code.strip():
+    if checks[-1].status != "UNAVAILABLE" and cadabra_code and cadabra_code.strip():
         checks.append(run_cadabra_verification(cadabra_code, timeout_seconds=sympy_timeout))
-    if lean4_code and lean4_code.strip():
+    if checks[-1].status != "UNAVAILABLE" and lean4_code and lean4_code.strip():
         checks.append(run_lean4_verification(lean4_code, timeout_seconds=lean_timeout))
 
     for chk in checks:

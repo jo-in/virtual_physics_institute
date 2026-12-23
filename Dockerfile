@@ -20,7 +20,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VPI_LOG_FORMAT=json \
     PATH="/app/.venv/bin:$PATH"
 
-RUN groupadd -r vpi && useradd -r -g vpi -m vpi
+# Shared UID/GID 65532 aligns with vpi-sandbox so 0640 mounted secret files are readable by both.
+RUN groupadd -r -g 65532 vpi && useradd -r -u 65532 -g 65532 -m vpi
 
 WORKDIR /app
 

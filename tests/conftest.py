@@ -99,8 +99,11 @@ def _cache_orchestrator_verification(monkeypatch: pytest.MonkeyPatch) -> None:
 def _reset_in_memory_rate_limiters() -> None:
     """Prevent in-memory per-IP rate-limiter buckets from leaking across tests in a worker."""
     sec = sys.modules.get("backend.security")
-    if sec is not None and hasattr(sec, "SESSION_CREATION_LIMITER"):
-        sec.SESSION_CREATION_LIMITER._events.clear()
+    if sec is not None:
+        for attr in ("SESSION_CREATION_LIMITER", "BEARER_AUTH_FAILURE_LIMITER"):
+            limiter = getattr(sec, attr, None)
+            if limiter is not None:
+                limiter._events.clear()
     app_mod = sys.modules.get("backend.app")
     if app_mod is not None:
         for attr in ("_LOGIN_LIMITER", "_OIDC_LIMITER"):

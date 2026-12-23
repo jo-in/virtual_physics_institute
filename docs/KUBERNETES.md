@@ -67,7 +67,7 @@ tested here.
 ## 3. Verification Sandbox on a Cluster
 
 In Kubernetes and OpenShift environments, verification isolation is achieved by deploying the dedicated `vpi-sandbox`
-service (`deploy/k8s/vpi-sandbox.yaml`) and configuring `VPI_VERIFIER_MODE=remote` and `VPI_VERIFIER_URL=http://vpi-sandbox:8091`.
+service (`deploy/k8s/vpi-sandbox.yaml`) and configuring `VPI_VERIFIER_MODE=remote` and `VPI_VERIFIER_URL=https://vpi-sandbox.vpi.svc.cluster.local:8091`.
 
 The `vpi-sandbox` pod runs with minimal privileges:
 * Non-root UID/GID `65532:65532`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`, read-only root filesystem;
@@ -117,7 +117,10 @@ data:
   VPI_COOKIE_SECURE: "true"
   # Address range of the router / ingress pods (see section 6). Example only.
   VPI_FORWARDED_ALLOW_IPS: "10.128.0.0/14"
-  VPI_VERIFIER_MODE: "subprocess"
+  VPI_VERIFIER_MODE: "remote"
+  VPI_VERIFIER_URL: "https://vpi-sandbox.vpi.svc.cluster.local:8091"
+  VPI_SANDBOX_AUTH_TOKEN_FILE: "/var/run/vpi/sandbox/token"
+  VPI_VERIFIER_CA_BUNDLE: "/var/run/vpi/sandbox-tls/ca.crt"
   VPI_MAX_CONCURRENT_VERIFICATIONS: "4"
   VPI_DB_POOL_MIN: "2"
   VPI_DB_POOL_MAX: "10"
@@ -176,9 +179,10 @@ spec:
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
-        # Kubernetes only: the image's USER is a name, so give a numeric UID.
-        # OpenShift: delete this line; the restricted SCC assigns the UID.
-        runAsUser: 10001
+        # Kubernetes only: match the image's numeric UID/GID (65532) so 0440 Secret mounts are readable.
+        # OpenShift (restricted-v2 SCC): delete runAsUser and fsGroup; the cluster assigns UID/GID.
+        runAsUser: 65532
+        fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: vpi-app
@@ -212,9 +216,19 @@ spec:
             limits: {cpu: "2", memory: 4Gi}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
+            - {name: sandbox-token, mountPath: /var/run/vpi/sandbox, readOnly: true}
+            - {name: sandbox-tls, mountPath: /var/run/vpi/sandbox-tls, readOnly: true}
       volumes:
         - name: tmp
           emptyDir: {sizeLimit: 256Mi}
+        - name: sandbox-token
+          secret:
+            secretName: vpi-sandbox-token
+            defaultMode: 0440
+        - name: sandbox-tls
+          secret:
+            secretName: vpi-sandbox-tls
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service
@@ -340,6 +354,11 @@ spec:
         # OpenShift DNS also listens on 5353
         - {protocol: UDP, port: 5353}
         - {protocol: TCP, port: 5353}
+    - to:                       # vpi-sandbox verification service (TLS)
+        - podSelector:
+            matchLabels: {app: vpi-sandbox}
+      ports:
+        - {protocol: TCP, port: 8091}
     - to:                       # PostgreSQL; adjust selector or use an ipBlock for a managed service
         - podSelector:
             matchLabels: {app.kubernetes.io/name: postgresql}
@@ -459,7 +478,9 @@ its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTU
          terminationGracePeriodSeconds: 60
          securityContext:
            runAsNonRoot: true
-           runAsUser: 10001              # Kubernetes only; delete on OpenShift
+           # Kubernetes only; delete runAsUser and fsGroup on OpenShift (restricted-v2 SCC)
+           runAsUser: 65532
+           fsGroup: 65532
            seccompProfile: {type: RuntimeDefault}
          containers:
            - name: vpi-worker
@@ -479,9 +500,19 @@ its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTU
                limits: {cpu: "2", memory: 4Gi}
              volumeMounts:
                - {name: tmp, mountPath: /tmp}
+               - {name: sandbox-token, mountPath: /var/run/vpi/sandbox, readOnly: true}
+               - {name: sandbox-tls, mountPath: /var/run/vpi/sandbox-tls, readOnly: true}
          volumes:
            - name: tmp
              emptyDir: {sizeLimit: 256Mi}
+           - name: sandbox-token
+             secret:
+               secretName: vpi-sandbox-token
+               defaultMode: 0440
+           - name: sandbox-tls
+             secret:
+               secretName: vpi-sandbox-tls
+               defaultMode: 0440
    ```
 
    The worker exposes no port and has no health endpoint, so the manifest has no probes or Service. Give it the same

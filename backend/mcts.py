@@ -133,6 +133,9 @@ class MCTSDerivationTree:
             visits=0,
             total_value=0.0,
             mean_value=0.0,
+            intrinsic_value=(
+                compute_proposal_reward(proposal) if proposal is not None else None
+            ),
             prior_score=prior_score,
             verification_status=verif_status,
             pruned=pruned_flag,
@@ -159,6 +162,7 @@ class MCTSDerivationTree:
         node = self.nodes[node_id]
         node.verification_status = proposal.verification.status
         node.pruned = proposal.pruned
+        node.intrinsic_value = compute_proposal_reward(proposal)
         node.blackboard_snapshot = blackboard_snapshot
         node.proposal_snapshot = proposal.model_dump()
         self.recompute_all_uct()
@@ -207,6 +211,12 @@ class MCTSDerivationTree:
                 unvisited.sort(key=lambda c: c.prior_score, reverse=True)
                 return unvisited[0]
 
+            # Progressive widening: allow widening visited non-root nodes before always descending.
+            if curr.node_id != "root" and curr.visits > 0:
+                max_children = max(1, int(math.ceil(curr.visits**0.5)))
+                if len(viable_children) < max_children:
+                    return curr
+
             viable_children.sort(key=lambda c: (c.uct_score, c.mean_value), reverse=True)
             curr = viable_children[0]
 
@@ -247,7 +257,15 @@ class MCTSDerivationTree:
         ]
         if not candidates:
             return None
-        candidates.sort(key=lambda n: (n.mean_value, n.visits, n.depth), reverse=True)
+        candidates.sort(
+            key=lambda n: (
+                n.intrinsic_value if n.intrinsic_value is not None else n.mean_value,
+                n.mean_value,
+                n.visits,
+                n.depth,
+            ),
+            reverse=True,
+        )
         return candidates[0]
 
     def summary_dict(self) -> dict[str, Any]:

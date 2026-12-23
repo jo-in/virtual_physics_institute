@@ -1,6 +1,7 @@
 /* Virtual Physics Institute Frontend Entrypoint (ES Modules + Modals + Controls + Session Lifecycle). */
 
 import {
+  downloadAuthenticatedFile,
   initAuthControls,
   installAuthFetch,
   refreshCompressedBlackboard,
@@ -15,6 +16,7 @@ import {
   renderChalkboardPreview,
   renderConstraintSpecPanel,
   renderLabPreview,
+  renderLeaderboard,
   renderLemmaGraphPanel,
   renderLibraryPreview,
   renderProposals,
@@ -548,6 +550,25 @@ function bindControls() {
     });
   }
 
+  const reportContainer = document.getElementById("report-container");
+  if (reportContainer) {
+    reportContainer.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-download-report]");
+      if (!btn) return;
+      const url = btn.dataset.downloadReport;
+      const filename = btn.dataset.downloadFilename || "report.md";
+      if (!url) return;
+      btn.disabled = true;
+      try {
+        await downloadAuthenticatedFile(url, filename);
+      } catch (err) {
+        appendFeedItem("Report Download Failed", err?.message || "Could not download report.", false);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   const rosterContainer = document.getElementById("agent-roster");
   if (rosterContainer) {
     rosterContainer.addEventListener("click", async (e) => {
@@ -909,10 +930,24 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.papers = snap.papers || [];
   state.arxivFetchError = snap.arxiv_fetch_error || null;
   state.critiques = snap.critiques || [];
+  state.auditFlags = snap.audit_flags || [];
+  state.lastEventSeq = Number(snap.last_event_seq || 0);
   state.proposals = {};
   (snap.proposals || []).forEach((p) => {
     state.proposals[p.proposal_id] = p;
   });
+  state.leaderboard = (snap.proposals || [])
+    .filter((p) => p.average_score || p.pruned)
+    .map((p) => ({
+      proposal_id: p.proposal_id,
+      author_name: p.author_name,
+      sympy_status: p.verification?.status || "PENDING",
+      raw_average: p.average_score || 0,
+      referee_penalty: p.referee_gate_penalty || 0,
+      final_score: p.average_score || 0,
+      pruned: Boolean(p.pruned),
+    }))
+    .sort((a, b) => b.final_score - a.final_score);
   state.winningProposalId = snap.winning_proposal_id || null;
   state.enablePhase0Spec = Boolean(snap.enable_phase0_spec || snap.constraint_spec);
   state.constraintSpec = snap.constraint_spec || null;
@@ -962,6 +997,7 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   renderTriangulationPanel();
   renderLemmaGraphPanel();
   renderProposals(snap.winning_proposal_id);
+  renderLeaderboard(snap.winning_proposal_id);
   renderSympyConsole();
   renderScratchpadConsole();
   renderMctsTree();
@@ -994,7 +1030,7 @@ async function resumeSessionById(sid) {
   const snap = await resp.json();
   resetSessionUI(snap.budget_per_agent);
   hydrateUIFromSnapshot(snap, autoRun);
-  connectSSE(sid);
+  connectSSE(sid, snap.last_event_seq || 0);
   closeModal();
 }
 

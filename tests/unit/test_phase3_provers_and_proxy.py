@@ -22,13 +22,17 @@ def test_container_timeout_triggers_force_remove(
     monkeypatch.setattr(sandbox, "_resolve_container_runtime", lambda: "docker")
     calls: list[list[str]] = []
 
-    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _fake_bounded(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        if len(calls) == 1:
-            raise subprocess.TimeoutExpired(cmd=argv, timeout=1.0)
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=1.0)
+
+    def _fake_rm(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(sandbox.subprocess, "run", _fake_run)
+    monkeypatch.setattr(verifier, "_run_bounded_subprocess", _fake_bounded)
+    monkeypatch.setattr(sandbox, "_run_bounded_subprocess", _fake_bounded)
+    monkeypatch.setattr(sandbox.subprocess, "run", _fake_rm)
 
     with pytest.raises(subprocess.TimeoutExpired):
         sandbox._run_container_contained(

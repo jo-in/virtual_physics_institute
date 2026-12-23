@@ -25,7 +25,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from fastapi import HTTPException, Request
 from starlette.datastructures import MutableHeaders
@@ -53,6 +53,11 @@ def _allowed_hosts() -> set[str]:
     return {h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip()}
 
 
+def configured_ollama_base_url() -> str:
+    """Return operator-configured Ollama base URL from `VPI_OLLAMA_BASE_URL`, if set."""
+    return os.environ.get("VPI_OLLAMA_BASE_URL", "").strip().rstrip("/")
+
+
 def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         return ipaddress.ip_address(host.strip("[]"))
@@ -64,7 +69,15 @@ def _ip_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
-    return ip.is_global
+    return (
+        ip.is_global
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_unspecified
+    )
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -74,6 +87,34 @@ def _is_loopback_host(host: str) -> bool:
     return ip is not None and ip.is_loopback
 
 
+def _effective_port(parts: SplitResult) -> int:
+    if parts.port is not None:
+        return parts.port
+    return 443 if parts.scheme == "https" else 80
+
+
+def _ollama_loopback_allowed(parts: SplitResult, host: str) -> bool:
+    """Gate loopback Ollama endpoints to prevent arbitrary-port loopback SSRF."""
+    if not _is_loopback_host(host):
+        return False
+    pinned = configured_ollama_base_url()
+    if pinned:
+        try:
+            pinned_parts = urlsplit(pinned)
+            pinned_host = (pinned_parts.hostname or "").lower().rstrip(".")
+            return (
+                parts.scheme == pinned_parts.scheme
+                and host == pinned_host
+                and _effective_port(parts) == _effective_port(pinned_parts)
+            )
+        except ValueError:
+            return False
+    if auth_is_configured() or os.environ.get("VPI_ENV", "").strip().lower() == "production":
+        return False
+    # Local unauthenticated development mode: permit only the default Ollama port (11434).
+    return _effective_port(parts) == 11434
+
+
 def validate_llm_base_url(provider: str, base_url: str) -> str:
     """Return the normalised URL or raise `UnsafeEndpointError`.
 
@@ -81,7 +122,8 @@ def validate_llm_base_url(provider: str, base_url: str) -> str:
       * http(s) only, no userinfo/query/fragment;
       * https required, and host must not be loopback/private/link-local (literal IPs and well-known
         internal names);
-      * exceptions: hosts in VPI_ALLOWED_LLM_HOSTS, and `ollama` talking to loopback over http/https.
+      * exceptions: hosts in VPI_ALLOWED_LLM_HOSTS, and `ollama` matching `VPI_OLLAMA_BASE_URL`
+        (or port 11434 on loopback in unauthenticated local development mode).
     """
     candidate = (base_url or "").strip()
     if not candidate:
@@ -102,7 +144,7 @@ def validate_llm_base_url(provider: str, base_url: str) -> str:
 
     if host in _allowed_hosts():
         return candidate.rstrip("/")
-    if provider == "ollama" and _is_loopback_host(host):
+    if provider == "ollama" and _ollama_loopback_allowed(parts, host):
         return candidate.rstrip("/")
 
     if parts.scheme != "https":
@@ -130,29 +172,38 @@ def server_key_allowed_for(base_url: str) -> bool:
     return host in _allowed_hosts()
 
 
-async def assert_endpoint_resolves_safely(provider: str, base_url: str) -> None:
+async def assert_endpoint_resolves_safely(provider: str, base_url: str) -> list[str]:
     """DNS-level check at dispatch time: reject hostnames that resolve to non-public addresses.
 
-    Vendor default endpoints (empty `base_url`) are trusted and skipped. Note: this narrows, but cannot
-    fully close, the DNS-rebinding window between resolution and connection.
+    Returns the deduplicated list of validated public IP addresses (or `[]` when `base_url` is
+    empty, operator-allowlisted, or a literal IP) so callers can pin TCP dialing to a validated IP.
     """
     if not base_url:
-        return
-    host = (urlsplit(base_url).hostname or "").lower().rstrip(".")
-    if host in _allowed_hosts() or (provider == "ollama" and _is_loopback_host(host)):
-        return
+        return []
+    parts = urlsplit(base_url)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host in _allowed_hosts() or (provider == "ollama" and _ollama_loopback_allowed(parts, host)):
+        return []
     if _literal_ip(host) is not None:
         validate_llm_base_url(provider, base_url)
-        return
+        return []
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise UnsafeEndpointError("base_url host did not resolve") from exc
+    if not infos:
+        raise UnsafeEndpointError("base_url host returned no DNS records")
+    validated_ips: list[str] = []
     for info in infos:
-        ip = _literal_ip(str(info[4][0]))
+        raw_ip = str(info[4][0])
+        ip = _literal_ip(raw_ip)
         if ip is None or not _ip_is_public(ip):
             raise UnsafeEndpointError("base_url host resolves to a non-public address")
+        ip_str = str(ip)
+        if ip_str not in validated_ips:
+            validated_ips.append(ip_str)
+    return validated_ips
 
 
 # ---------------------------------------------------------------------------
@@ -295,11 +346,34 @@ async def resolve_session_principal(request: Request) -> Principal | None:
 
 
 def _same_origin_or_absent(request: Request) -> bool:
-    """CSRF guard for cookie-authenticated unsafe methods: Origin, when sent, must match Host."""
-    origin = request.headers.get("origin")
-    if not origin:
-        return True
-    return urlsplit(origin).netloc == request.headers.get("host", "")
+    """CSRF guard for cookie-authenticated unsafe methods.
+
+    Checks `Sec-Fetch-Site`, then `Origin`, then `Referer` against effective scheme + case-insensitive Host.
+    """
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return False
+
+    expected_scheme = effective_request_scheme(request)
+    expected_host = (request.headers.get("host") or "").strip().lower()
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        parts = urlsplit(origin)
+        return (
+            parts.scheme.lower() == expected_scheme
+            and parts.netloc.lower() == expected_host
+        )
+
+    referer = (request.headers.get("referer") or "").strip()
+    if referer:
+        parts = urlsplit(referer)
+        return (
+            parts.scheme.lower() == expected_scheme
+            and parts.netloc.lower() == expected_host
+        )
+
+    return True
 
 
 def enforce_same_origin_for_cookie_auth(request: Request) -> None:
@@ -308,12 +382,23 @@ def enforce_same_origin_for_cookie_auth(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Cross-origin request rejected")
 
 
+_PROXY_FORWARDING_HEADERS = (
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "cf-connecting-ip",
+)
+
+
 async def require_api_access(request: Request) -> Principal:
     """FastAPI dependency protecting every /api route.
 
     * Token or OIDC configured -> a valid `Authorization: Bearer` service token, or else an opaque
                                   `vpi_session` cookie, yields a `Principal`. Presented bearer
-                                  credentials never fall back to the cookie.
+                                  credentials never fall back to the cookie, and failed bearer
+                                  attempts are fail-closed rate limited per client IP.
     * Neither configured       -> only direct loopback clients (with no proxy forwarding headers)
                                   are accepted as local admin (fail closed for remote/proxied callers).
                                   This is the documented local-development exception.
@@ -322,6 +407,8 @@ async def require_api_access(request: Request) -> Principal:
         bearer = _bearer_token(request)
         if bearer:
             principal = authenticate_token(bearer)
+            if principal is None:
+                await BEARER_AUTH_FAILURE_LIMITER.check_async(extract_client_ip(request))
         else:
             principal = await resolve_session_principal(request)
             if principal is not None:
@@ -331,7 +418,7 @@ async def require_api_access(request: Request) -> Principal:
         request.state.principal = principal
         return principal
 
-    if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+    if any(request.headers.get(h) for h in _PROXY_FORWARDING_HEADERS):
         raise HTTPException(
             status_code=403,
             detail="Proxied access requires VPI_API_TOKEN or OIDC login to be configured",
@@ -586,6 +673,20 @@ SESSION_CREATION_LIMITER = SlidingWindowRateLimiter(
 )
 
 
+def _bearer_auth_failures_per_minute() -> int:
+    try:
+        return max(1, int(os.environ.get("VPI_BEARER_AUTH_FAILURES_PER_MINUTE", "20")))
+    except ValueError:
+        return 20
+
+
+BEARER_AUTH_FAILURE_LIMITER = SlidingWindowRateLimiter(
+    max_events=_bearer_auth_failures_per_minute(),
+    namespace="bearer_auth_fail",
+    fail_closed=True,
+)
+
+
 def docs_enabled() -> bool:
     """Return whether Swagger/ReDoc/OpenAPI endpoints should be served."""
     raw = os.environ.get("VPI_ENABLE_DOCS", "").strip().lower()
@@ -601,14 +702,57 @@ def trust_proxy_headers() -> bool:
     return os.environ.get("VPI_TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes"}
 
 
+def configured_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse optional comma-separated trusted proxy IPs/CIDRs from `VPI_TRUSTED_PROXIES`."""
+    raw = os.environ.get("VPI_TRUSTED_PROXIES", "").strip()
+    if not raw:
+        return []
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw.split(","):
+        token = entry.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid CIDR/IP in VPI_TRUSTED_PROXIES: %r", token)
+    return nets
+
+
+def is_trusted_proxy_peer(peer_host: str) -> bool:
+    """True when `peer_host` is an allowed reverse proxy (CIDR allowlist if set, else VPI_TRUST_PROXY_HEADERS)."""
+    nets = configured_trusted_proxies()
+    if nets:
+        ip = _literal_ip(peer_host)
+        if ip is None:
+            return False
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return any(ip in net for net in nets)
+    return trust_proxy_headers()
+
+
+def effective_request_scheme(request: Request) -> str:
+    """Return effective HTTP scheme, honoring `X-Forwarded-Proto` only from trusted proxies."""
+    peer = request.client.host if request.client else ""
+    if is_trusted_proxy_peer(peer):
+        xfp = (request.headers.get("x-forwarded-proto") or "").strip()
+        if xfp:
+            proto = xfp.rsplit(",", 1)[-1].strip().lower()
+            if proto in {"http", "https"}:
+                return proto
+    return (request.url.scheme or "http").lower()
+
+
 def extract_client_ip(request: Request) -> str:
-    """Resolve client IP for rate limiting, respecting proxy headers only when explicitly trusted.
+    """Resolve client IP for rate limiting, respecting proxy headers only from trusted proxies.
 
     Uses the RIGHT-most `X-Forwarded-For` entry: that is the address the single trusted reverse proxy
     observed. Left-hand entries are client-supplied and can be rotated freely to evade rate limits.
     """
     peer = request.client.host if request.client else "unknown"
-    if trust_proxy_headers():
+    if is_trusted_proxy_peer(peer):
         xff = request.headers.get("x-forwarded-for", "")
         if xff:
             last = xff.rsplit(",", 1)[-1].strip()

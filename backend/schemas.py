@@ -661,6 +661,7 @@ class MCTSNodeCheckpoint(BaseModel):
     visits: int = 0
     total_value: float = 0.0
     mean_value: float = 0.0
+    intrinsic_value: float | None = None
     prior_score: float = 0.5
     uct_score: float = 0.0
     verification_status: VerificationStatus = "PENDING"
@@ -833,14 +834,19 @@ def compress_blackboard(
         "omitted_active_proposals": len(active_proposals) - len(kept_proposals),
     }
 
-    # Progressive trimming until within budget: steps, then proposals, objections, directives, papers.
+    rank_by_pid = {p.proposal_id: _proposal_rank(p) for p in kept_proposals}
+    # Progressive trimming until within budget: steps, then lowest-ranked proposals, objections, directives, papers.
     for max_steps in (3, 1, 0):
         if _blackboard_size(board) <= char_budget:
             return board
         for entry in board["active_proposals"]:
             entry["steps"] = entry["steps"][:max_steps]
     while _blackboard_size(board) > char_budget and len(board["active_proposals"]) > 1:
-        board["active_proposals"].pop()  # proposals are in original order; drop the newest
+        worst_idx = min(
+            range(len(board["active_proposals"])),
+            key=lambda i: rank_by_pid.get(board["active_proposals"][i]["proposal_id"], (0, 0.0, 0)),
+        )
+        board["active_proposals"].pop(worst_idx)
         board["omitted_active_proposals"] += 1
     while _blackboard_size(board) > char_budget and board["open_unresolved_objections"]:
         board["open_unresolved_objections"].pop(0)

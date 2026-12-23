@@ -237,7 +237,8 @@ VALUES
         1,
         '2026-01-01T00:00:01+00:00',
         '2026-01-01T00:00:01+00:00'
-    );
+    )
+ON CONFLICT (project_id) DO NOTHING;
 UPDATE vpi_sessions
 SET project_id = scenario_key
 WHERE project_id = ''
@@ -259,7 +260,8 @@ SELECT
     0,
     '2026-01-01T00:00:02+00:00',
     '2026-01-01T00:00:02+00:00'
-WHERE EXISTS (SELECT 1 FROM vpi_sessions WHERE project_id = '');
+WHERE EXISTS (SELECT 1 FROM vpi_sessions WHERE project_id = '')
+ON CONFLICT (project_id) DO NOTHING;
 UPDATE vpi_sessions SET project_id = 'legacy' WHERE project_id = '';
 """
 _FALLBACK_AUTH_SESSIONS_DDL = """
@@ -359,6 +361,9 @@ CREATE TABLE IF NOT EXISTS vpi_reference_extractions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_vpi_reference_extractions_arxiv ON vpi_reference_extractions (arxiv_id);
+"""
+_FALLBACK_SESSION_AGENT_COUNT_DDL = """
+ALTER TABLE vpi_sessions ADD COLUMN agent_count INTEGER NOT NULL DEFAULT 6;
 """
 _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_world_events WHERE session_id = ?",
@@ -466,6 +471,10 @@ class PersistenceStore:
             try:
                 from psycopg_pool import ConnectionPool
             except ImportError:
+                logger.warning(
+                    "psycopg_pool is not installed; falling back to per-operation PostgreSQL connections. "
+                    "Install the `postgres` extra for connection pooling."
+                )
                 return None
             min_size, max_size = _db_pool_bounds()
             pool = ConnectionPool(
@@ -579,6 +588,7 @@ class PersistenceStore:
             ("011_project_references", _FALLBACK_PROJECT_REFERENCES_DDL),
             ("012_lemma_graph", _FALLBACK_LEMMA_GRAPH_DDL),
             ("013_reference_extractions", _FALLBACK_REFERENCE_EXTRACTIONS_DDL),
+            ("014_session_agent_count", _FALLBACK_SESSION_AGENT_COUNT_DDL),
         ]
 
     def apply_migrations(self) -> list[str]:
@@ -589,6 +599,8 @@ class PersistenceStore:
             cur = conn.cursor()
             if self.backend == "postgresql":
                 cur.execute("SELECT pg_advisory_xact_lock(%s)", (76543210987654321,))
+            elif self.backend == "sqlite" and not conn.in_transaction:
+                cur.execute("BEGIN IMMEDIATE")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS vpi_schema_migrations (
@@ -666,14 +678,15 @@ class PersistenceStore:
             session_id, problem, scenario_key, phase, generation, max_generations,
             budget_per_agent, search_mode, mcts_rollouts, exploration_c,
             decorrelation_preset, config_json, state_json, created_at, updated_at, owner_id,
-            project_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            project_id, agent_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (session_id) DO UPDATE SET
             phase = EXCLUDED.phase,
             generation = EXCLUDED.generation,
             state_json = EXCLUDED.state_json,
             updated_at = EXCLUDED.updated_at,
-            owner_id = EXCLUDED.owner_id
+            owner_id = EXCLUDED.owner_id,
+            agent_count = EXCLUDED.agent_count
     """
     _SQL_INSERT_EVENT = """
         INSERT INTO vpi_world_events (
@@ -730,8 +743,19 @@ class PersistenceStore:
         created_at: str | None = None,
         owner_id: str = "local",
         project_id: str = "",
+        agent_count: int | None = None,
     ) -> Row:
         now = datetime.now(UTC).isoformat()
+        agents_obj = runtime_state.get("agents") if isinstance(runtime_state, dict) else None
+        resolved_agent_count = (
+            int(agent_count)
+            if agent_count is not None
+            else (
+                len(agents_obj)
+                if isinstance(agents_obj, (list, dict)) and agents_obj
+                else len(DEFAULT_ROSTER)
+            )
+        )
         return (
             session_id,
             problem,
@@ -750,6 +774,7 @@ class PersistenceStore:
             now,
             owner_id,
             project_id,
+            resolved_agent_count,
         )
 
     @staticmethod
@@ -822,14 +847,14 @@ class PersistenceStore:
             return
         with self._connect() as conn:
             cur = conn.cursor()
+            if session_row is not None:
+                cur.execute(self._q(self._SQL_UPSERT_SESSION), session_row)
             if event_rows:
                 cur.executemany(self._q(self._SQL_INSERT_EVENT), list(event_rows))
             if ledger_rows:
                 cur.executemany(self._q(self._SQL_INSERT_LEDGER), list(ledger_rows))
             if node_rows:
                 cur.executemany(self._q(self._SQL_UPSERT_NODE), list(node_rows))
-            if session_row is not None:
-                cur.execute(self._q(self._SQL_UPSERT_SESSION), session_row)
 
     def upsert_session(self, **kwargs: Any) -> None:
         self.write_rows(session_row=self.session_row(**kwargs))
@@ -878,7 +903,7 @@ class PersistenceStore:
                    (SELECT COUNT(*) FROM vpi_budget_ledger b WHERE b.session_id = s.session_id) AS calls_used,
                    (SELECT COUNT(*) FROM vpi_mcts_checkpoints m WHERE m.session_id = s.session_id) AS mcts_nodes,
                    (SELECT COUNT(*) FROM vpi_world_events e WHERE e.session_id = s.session_id) AS event_count,
-                   s.owner_id, s.project_id, s.state_json
+                   s.owner_id, s.project_id, s.agent_count
             FROM vpi_sessions s
             {where}
             ORDER BY s.updated_at DESC
@@ -891,15 +916,7 @@ class PersistenceStore:
             rows = cur.fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
-                agent_count = len(DEFAULT_ROSTER)
-                if r[17]:
-                    try:
-                        parsed_state = json.loads(r[17])
-                        agents = parsed_state.get("agents") if isinstance(parsed_state, dict) else None
-                        if isinstance(agents, (list, dict)) and agents:
-                            agent_count = len(agents)
-                    except (ValueError, TypeError):
-                        pass
+                agent_count = int(r[17]) if r[17] is not None and int(r[17]) > 0 else len(DEFAULT_ROSTER)
                 out.append(
                     {
                         "session_id": r[0],
@@ -1117,9 +1134,12 @@ class PersistenceStore:
                     )
                     for r in rows
                 ]
-        except Exception:
-            logger.exception("Failed to query vpi_researchers; falling back to DEFAULT_ROSTER")
-            return [p for p in DEFAULT_ROSTER if include_inactive or p.is_active]
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg or "does not exist" in msg:
+                logger.warning("vpi_researchers table not initialized yet; falling back to DEFAULT_ROSTER")
+                return [p for p in DEFAULT_ROSTER if include_inactive or p.is_active]
+            raise
 
     def get_researcher(self, agent_id: str) -> AgentProfile | None:
         """Fetch a single researcher by agent_id."""

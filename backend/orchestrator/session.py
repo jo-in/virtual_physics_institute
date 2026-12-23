@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -224,6 +225,7 @@ class DeliberationSession:
         self._subscribers: list[asyncio.Queue[WorldEvent]] = []
         self._lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
+        self._sync_persist_lock = threading.Lock()
         self._pending_event_rows: list[Row] = []
         self._pending_ledger_rows: list[Row] = []
         self._pending_node_rows: list[Row] = []
@@ -573,6 +575,7 @@ class DeliberationSession:
             "winning_proposal_id": self.winning_proposal_id,
             "failure_reason": self.failure_reason,
             "live_llm_failures_count": len(self.live_llm_failures),
+            "last_event_seq": self.events[-1].seq if self.events else 0,
             "compressed_blackboard": self._blackboard_dict(),
             "mcts_tree": self.mcts.summary_dict(),
             "report": self.report.model_dump() if self.report else None,
@@ -643,17 +646,20 @@ class DeliberationSession:
                         else:
                             await self._run_phase5_synthesize_and_publish()
                     elif self.phase == PhaseId.SYNTHESIZE_PUBLISH:
-                        self._set_phase(PhaseId.COMPLETED)
-                        self._emit(
-                            "session_completed",
-                            {
-                                "winning_proposal_id": self.winning_proposal_id,
-                                "generations_completed": self.generation,
-                                "total_calls_used": self.budget.total_calls_used,
-                            },
-                        )
+                        if self.report is None:
+                            await self._run_phase5_synthesize_and_publish()
+                        else:
+                            self._set_phase(PhaseId.COMPLETED)
+                            self._emit(
+                                "session_completed",
+                                {
+                                    "winning_proposal_id": self.winning_proposal_id,
+                                    "generations_completed": self.generation,
+                                    "total_calls_used": self.budget.total_calls_used,
+                                },
+                            )
                     return self.phase
-                except (SandboxUnavailableError, PhaseExecutionError):
+                except BaseException:
                     self.phase = pre_phase
                     self.generation = pre_gen
                     raise
@@ -797,14 +803,25 @@ class DeliberationSession:
         data: dict[str, Any],
         tpl: dict[str, Any],
     ) -> Proposal:
-        fields = coerce_payload(data, ProposalPayload, tpl, context=f"proposal:{proposal_id}")
+        effective_tpl = (
+            {
+                **tpl,
+                "steps": [],
+                "sympy_code": "",
+                "cadabra_code": "",
+                "lean4_code": "",
+            }
+            if self.llm.is_live_for_agent(author_id) and not tpl.get("_from_parent_snapshot")
+            else tpl
+        )
+        fields = coerce_payload(data, ProposalPayload, effective_tpl, context=f"proposal:{proposal_id}")
         steps = [
             DerivationStep(
                 step_number=int(s.get("step_number", idx + 1)),
                 statement=str(s.get("statement", "")),
                 latex=str(s.get("latex", "")),
             )
-            for idx, s in enumerate(coerce_steps(data.get("steps"), tpl["steps"]))
+            for idx, s in enumerate(coerce_steps(data.get("steps"), effective_tpl["steps"]))
         ]
         return Proposal(
             proposal_id=proposal_id,
@@ -1274,40 +1291,47 @@ class DeliberationSession:
     def _flush_persistence_sync(self) -> None:
         if self.store is None or self._suppress_persistence:
             return
-        session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
-        try:
-            self.store.write_rows(
-                session_row=session_row,
-                event_rows=event_rows,
-                ledger_rows=ledger_rows,
-                node_rows=node_rows,
-            )
-            if self.lemma_graph is not None:
-                self.store.save_lemma_graph(self.lemma_graph)
-        except Exception:
-            self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
-            raise
-
-    async def _flush_persistence(self) -> None:
-        if self.store is None or self._suppress_persistence:
-            return
-        async with self._persist_lock:
-            if self.store is None or self._suppress_persistence:
-                return
+        with self._sync_persist_lock:
             session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
             try:
-                await asyncio.to_thread(
-                    self.store.write_rows,
+                self.store.write_rows(
                     session_row=session_row,
                     event_rows=event_rows,
                     ledger_rows=ledger_rows,
                     node_rows=node_rows,
                 )
                 if self.lemma_graph is not None:
-                    await asyncio.to_thread(self.store.save_lemma_graph, self.lemma_graph)
+                    self.store.save_lemma_graph(self.lemma_graph)
             except Exception:
                 self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
                 raise
+
+    async def _flush_persistence(self) -> None:
+        if self.store is None or self._suppress_persistence:
+            return
+        store = self.store
+        lemma_graph = self.lemma_graph
+
+        def _sync_write() -> None:
+            with self._sync_persist_lock:
+                session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
+                try:
+                    store.write_rows(
+                        session_row=session_row,
+                        event_rows=event_rows,
+                        ledger_rows=ledger_rows,
+                        node_rows=node_rows,
+                    )
+                    if lemma_graph is not None:
+                        store.save_lemma_graph(lemma_graph)
+                except Exception:
+                    self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
+                    raise
+
+        async with self._persist_lock:
+            if self.store is None or self._suppress_persistence:
+                return
+            await asyncio.to_thread(_sync_write)
 
     def _on_llm_success(self, _info: dict[str, Any]) -> None:
         """Reset consecutive live LLM failure counters after any successful live call."""

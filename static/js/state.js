@@ -203,10 +203,12 @@ export function escapeHtml(val) {
     .replace(/'/g, "&#39;");
 }
 
-/* Only http(s) URLs may reach an href; anything else (e.g. `javascript:`) becomes an inert "#". */
+/* Only http(s) URLs may reach an href; anything else (e.g. `javascript:` or control chars) becomes "#". */
 export function safeHttpUrl(val) {
+  const raw = String(val ?? "").trim();
+  if (!raw || /[\u0000-\u001F\u007F]/.test(raw)) return "#";
   try {
-    const u = new URL(String(val ?? ""), window.location.origin);
+    const u = new URL(raw, window.location.origin);
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : "#";
   } catch (_) {
     return "#";
@@ -262,10 +264,12 @@ export function formatInlineMd(str) {
 export function renderMarkdownToHtml(md) {
   if (!md) return "";
   const mathBlocks = [];
+  const sentinel = `VPIMATH${Math.random().toString(36).slice(2, 10)}X`;
+  const tokenExactRe = new RegExp(`^${sentinel}(\\d+)$`);
   const text = md.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => {
-    const token = `@@MATHBLOCK_${mathBlocks.length}@@`;
+    const token = `${sentinel}${mathBlocks.length}`;
     mathBlocks.push(`<div class="ansatz-box">$$${escapeHtml(expr)}$$</div>`);
-    return token;
+    return `\n${token}\n`;
   });
 
   const lines = text.split("\n");
@@ -281,7 +285,7 @@ export function renderMarkdownToHtml(md) {
       }
       continue;
     }
-    if (line.startsWith("@@MATHBLOCK_")) {
+    if (tokenExactRe.test(line)) {
       if (inList) {
         out.push("</ul>");
         inList = false;
@@ -314,7 +318,7 @@ export function renderMarkdownToHtml(md) {
 
   let html = out.join("\n");
   mathBlocks.forEach((block, idx) => {
-    html = html.replace(`@@MATHBLOCK_${idx}@@`, block);
+    html = html.replace(`${sentinel}${idx}`, () => block);
   });
   return html;
 }

@@ -1758,6 +1758,54 @@ table.rubric-table {
   padding: 4px 12px 2px;
 }
 
+.auth-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-backdrop);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+}
+
+.auth-card {
+  background: var(--bg-card);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-modal);
+  padding: 20px;
+  border-radius: 10px;
+  min-width: 320px;
+  max-width: 420px;
+}
+
+.auth-card h3 {
+  margin: 0 0 8px;
+  color: var(--text-strong);
+}
+
+.auth-note {
+  font-size: 13px;
+  color: var(--text-main);
+}
+
+.auth-note-error {
+  font-size: 13px;
+  color: var(--failed);
+  min-height: 16px;
+}
+
+.auth-input {
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.auth-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .spec-checks-strip {
   display: flex;
   flex-wrap: wrap;

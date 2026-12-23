@@ -234,7 +234,7 @@ export function buildAgentOverrideMatrix() {
           <input id="ovr-model-${prof.agent_id}" type="text" placeholder="model id" />
         </div>
         <input id="ovr-base-${prof.agent_id}" type="url" class="ovr-base hidden" maxlength="512" placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" />
-        <input id="ovr-key-${prof.agent_id}" type="password" placeholder="Optional per-agent API key" />
+        <input id="ovr-key-${escapeHtml(prof.agent_id)}" type="password" autocomplete="new-password" placeholder="Optional per-agent API key" />
       </div>`
     )
     .join("");

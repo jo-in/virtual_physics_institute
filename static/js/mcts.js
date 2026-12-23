@@ -119,8 +119,13 @@ export async function runOneMctsRollout() {
       body: JSON.stringify({ rollouts: 1 }),
     });
     if (!resp.ok) {
-      const err = await resp.json();
-      document.getElementById("mcts-status-note").textContent = `Quota Guard: ${err.detail || "Rollout blocked"}`;
+      let detail = `Rollout blocked (HTTP ${resp.status})`;
+      try {
+        const err = await resp.json();
+        if (err?.detail) detail = err.detail;
+      } catch (_) {}
+      const prefix = resp.status === 429 || /quota|budget/i.test(detail) ? "Quota Guard" : "Error";
+      document.getElementById("mcts-status-note").textContent = `${prefix}: ${detail}`;
     } else {
       const data = await resp.json();
       state.mctsTree = data.mcts_tree;
@@ -150,8 +155,13 @@ export async function forkSelectedCheckpoint() {
       }),
     });
     if (!resp.ok) {
-      const err = await resp.json();
-      document.getElementById("mcts-status-note").textContent = `Quota Guard: ${err.detail || "Fork blocked"}`;
+      let detail = `Fork blocked (HTTP ${resp.status})`;
+      try {
+        const err = await resp.json();
+        if (err?.detail) detail = err.detail;
+      } catch (_) {}
+      const prefix = resp.status === 429 || /quota|budget/i.test(detail) ? "Quota Guard" : "Error";
+      document.getElementById("mcts-status-note").textContent = `${prefix}: ${detail}`;
     } else {
       const data = await resp.json();
       state.mctsTree = data.mcts_tree;

@@ -11,9 +11,12 @@ openssl rand -hex 24   # POSTGRES_PASSWORD
 openssl rand -hex 32   # VPI_API_TOKEN
 # TLS certificate and key for nginx (see section 2); the stack does not start without them
 mkdir -p certs && chmod 700 certs
-# Build optional hardened container verifier image
-docker compose --profile verifier-build build vpi-verifier
-# Start PostgreSQL + app
+# Shared authentication token between vpi-app and vpi-sandbox (both run as GID 65532)
+mkdir -p secrets && chmod 750 secrets
+openssl rand -hex 32 > secrets/sandbox_token && chmod 640 secrets/sandbox_token
+# On Linux hosts, give GID 65532 read access so both vpi-app and vpi-sandbox can read the secret:
+# sudo chgrp 65532 secrets secrets/sandbox_token
+# Start PostgreSQL + vpi-sandbox + app + nginx
 docker compose up -d --build
 ```
 

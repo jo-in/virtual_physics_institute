@@ -26,6 +26,7 @@ DEFAULT_MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4o": (2.50, 10.0),
     "gpt-4o-mini": (0.15, 0.60),
     "o3": (10.0, 40.0),
+    "o3-mini": (1.10, 4.40),
     "o4-mini": (1.10, 4.40),
     "deepseek-reasoner": (0.55, 2.19),
     "deepseek-chat": (0.27, 1.10),
@@ -69,7 +70,7 @@ def _lookup_pricing(provider: str, model: str) -> tuple[float, float]:
     p = (provider or "").lower().strip()
     if m in custom:
         return custom[m]
-    for prefix, rates in custom.items():
+    for prefix, rates in sorted(custom.items(), key=lambda kv: len(kv[0]), reverse=True):
         if m.startswith(prefix):
             return rates
     if p in custom:
@@ -78,7 +79,9 @@ def _lookup_pricing(provider: str, model: str) -> tuple[float, float]:
         return (0.0, 0.0)
     if m in DEFAULT_MODEL_PRICING_USD_PER_1M:
         return DEFAULT_MODEL_PRICING_USD_PER_1M[m]
-    for prefix, rates in DEFAULT_MODEL_PRICING_USD_PER_1M.items():
+    for prefix, rates in sorted(
+        DEFAULT_MODEL_PRICING_USD_PER_1M.items(), key=lambda kv: len(kv[0]), reverse=True
+    ):
         if m.startswith(prefix):
             return rates
     return _DEFAULT_PAID_PRICING

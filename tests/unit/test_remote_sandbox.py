@@ -594,8 +594,8 @@ def test_remote_client_no_retry_on_read_timeout(monkeypatch: pytest.MonkeyPatch)
 
     with patch("httpx.Client.stream", side_effect=httpx.ReadTimeout("timed out")) as mock_post:
         res = run_remote_verification("sympy", "assert True", timeout_seconds=2.0)
-        assert res.status == "UNAVAILABLE"
-        assert res.engine_used == "sympy-sandbox-unavailable"
+        assert res.status == "FAILED"
+        assert res.engine_used == "sympy-sandbox"
         assert "timed out" in res.stderr
         assert mock_post.call_count == 1  # No retry!
     close_remote_sandbox_client()
