@@ -63,51 +63,55 @@ if TYPE_CHECKING:
     from .session import DeliberationSession
 
 
-async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> None:
-    """Phase 1: arXiv literature grounding + parallel isolated ansatz brainstorm."""
+async def _ensure_literature_grounded(session: DeliberationSession) -> str:
+    """Populate pinned refs, arXiv papers, and WS-5 LaTeX extractions once per session."""
     import backend.orchestrator as orch_pkg
 
-    session._set_phase(PhaseId.GROUNDING_BRAINSTORM)
-    session.mcts.ensure_root(session.problem, session._blackboard_dict())
-
-    # 1. Literature grounding in arXiv Library
-    librarian_id = next(
-        (aid for aid, ag in session.agents.items() if ag.profile.home_zone == ZoneId.LIBRARY),
-        next(iter(session.agents.keys())),
-    )
-    session._move_agent(
-        librarian_id,
-        ZoneId.LIBRARY,
-        "Querying arXiv preprints & empirical bounds",
-        "Pulling arXiv constraints so every ansatz respects known symmetries and lattice/observational data.",
-    )
-    pinned_refs = (
-        session.store.list_project_references(session.project_id)
-        if session.store and session.project_id
-        else []
-    )
     if session.store and session.project_id and not session.paper_extractions:
         session.paper_extractions = session.store.list_project_reference_extractions(
             session.project_id
         )
-    lit_block = format_literature_grounding_block(
-        session.paper_extractions, session.problem
-    )
-    if session._arxiv_fetcher is not None:
-        fetched = await session._arxiv_fetcher(session.problem, 4)
-    else:
-        fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
-    seen_urls = {p.url for p in pinned_refs}
-    seen_ids = {p.arxiv_id for p in pinned_refs if p.arxiv_id}
-    merged = list(pinned_refs) + [
-        p for p in fetched if p.url not in seen_urls and p.arxiv_id not in seen_ids
-    ]
-    session.papers = merged
-    session._emit("arxiv_loaded", {"papers": [p.model_dump() for p in session.papers]})
-    session.mcts.ensure_root(session.problem, session._blackboard_dict())
-    await session._pause()
 
-    # 1b. Optional Phase 0 Frozen Physics Constraint Spec formalization
+    if not session.papers:
+        librarian_id = next(
+            (aid for aid, ag in session.agents.items() if ag.profile.home_zone == ZoneId.LIBRARY),
+            next(iter(session.agents.keys())),
+        )
+        session._move_agent(
+            librarian_id,
+            ZoneId.LIBRARY,
+            "Querying arXiv preprints & empirical bounds",
+            "Pulling arXiv constraints so every ansatz respects known symmetries and lattice/observational data.",
+        )
+        pinned_refs = (
+            session.store.list_project_references(session.project_id)
+            if session.store and session.project_id
+            else []
+        )
+        if session._arxiv_fetcher is not None:
+            fetched = await session._arxiv_fetcher(session.problem, 4)
+        else:
+            fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+        seen_urls = {p.url for p in pinned_refs}
+        seen_ids = {p.arxiv_id for p in pinned_refs if p.arxiv_id}
+        merged = list(pinned_refs) + [
+            p for p in fetched if p.url not in seen_urls and p.arxiv_id not in seen_ids
+        ]
+        session.papers = merged
+        session._emit("arxiv_loaded", {"papers": [p.model_dump() for p in session.papers]})
+        session.mcts.ensure_root(session.problem, session._blackboard_dict())
+        await session._pause()
+
+    return format_literature_grounding_block(session.paper_extractions, session.problem)
+
+
+async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
+    """Phase 0: Literature grounding + Frozen Physics Constraint Spec formalization."""
+    session._set_phase(PhaseId.SPEC_FORMALIZATION)
+    session.mcts.ensure_root(session.problem, session._blackboard_dict())
+
+    lit_block = await _ensure_literature_grounded(session)
+
     if (
         session.constraint_spec is None
         and session.enable_phase0_spec
@@ -156,6 +160,15 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
             "constraint_spec_frozen",
             {"constraint_spec": session.constraint_spec.model_dump()},
         )
+
+
+async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> None:
+    """Phase 1: arXiv literature grounding (if not done in Phase 0) + parallel isolated ansatz brainstorm."""
+    session._set_phase(PhaseId.GROUNDING_BRAINSTORM)
+    session.mcts.ensure_root(session.problem, session._blackboard_dict())
+
+    # 1. Literature grounding in arXiv Library (idempotent when Phase 0 already ran)
+    lit_block = await _ensure_literature_grounded(session)
 
     # 1c. Optional WS-4 Verified Lemma DAG decomposition & topological execution
     if session.derivation_mode == "lemma_dag" and session.llm.is_live_provider:

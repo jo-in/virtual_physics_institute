@@ -13,7 +13,7 @@ Standard multi-agent chat environments fail on frontier science problems due to 
 
 The Virtual Physics Institute solves these challenges by combining:
 * **The Project as Top-Level Context:** Every problem definition, derivation, chalkboard state, and saved run is scoped to a specific project.
-* **A 5-Phase Evolutionary State Machine:** Replaces free-form group chat with structured, tool-gated deliberation phases.
+* **A 6-Phase Evolutionary State Machine (Phase 0–5):** Replaces free-form group chat with structured, tool-gated deliberation phases, including an optional first-class Phase 0 Frozen Physics Constraint Spec step before brainstorming.
 * **Isolated Multi-Model Brainstorming:** Prevents early anchoring by forcing theorists to work in isolation during initial proposal generation.
 * **A Tri-Prover Verification Suite (`SymPy` / `SciPy` / `mpmath` + `Cadabra2` + `Lean 4`) & Interactive Compute REPL:** Deterministically verifies symbolic and numerical derivations in isolated sandboxes, lets agents run exploratory scratchpad calculations before committing proposals, and triggers automated algebraic self-repair loops.
 * **Phase 0 Frozen Physics Constraint Specs, Cross-Method Triangulation & Verified Lemma DAGs:** Compiles frozen executable physics specs (`spec_pass_rate`), corroborates independent derivations across orthogonal analytical/formalism/numerical tracks (`TRIANGULATED_VERIFIED`), and decomposes multi-stage derivations into dependency-ordered verified lemma graphs.
@@ -149,6 +149,7 @@ Vague natural-language queries produce vague responses. For deep theoretical phy
 - **Switch Projects:** Click **📁 Projects** in the top navigation bar and click **Open →** on any project. The UI immediately loads the newest session of that project and syncs the Launch Console's Search Mode to the project's default strategy (you can still override it per run). The selection persists in `localStorage` across page reloads.
 - **Create a New Project:** Click **📁 Projects** $\to$ **➕ New Project**, fill in the required fields, select a **Default Search Strategy**, and click **Create Project**. The new project becomes active automatically.
 - **Update a Project's Default Strategy:** Admins can change any existing project's default search strategy directly from its card dropdown in the **📁 Projects** modal (`PATCH /api/projects/{project_id}`).
+- **Delete Custom Projects:** Admins can permanently delete custom (non-default) projects via the **✕ Delete** button in **📁 Projects** (`DELETE /api/projects/{project_id}?cascade=true|false`). Default seeded projects are protected and cannot be deleted. A confirmation dialog warns that deletion is irrecoverable and lets you choose whether to cascade-delete all dependent artifacts (sessions, event logs, MCTS trees, lemma graphs, pinned references & LaTeX extractions) or preserve them under *Unassigned Sessions*.
 - **Pin, Inspect & Remove Reference Papers (with arXiv LaTeX Extraction):** Open **📚 arXiv Library** and paste any arXiv, DOI, or publisher URL into the **Add Reference Paper by URL** bar. The server resolves the title, authors, date, and abstract automatically and pins the paper to the project (and active session). For **arXiv papers**, the backend also fetches the SSRF-guarded LaTeX e-print source in memory and extracts labeled equations, conventions, and tables to ground Phases 0–2:
   - Click **📐 Equations** on any pinned arXiv card to inspect extracted conventions, KaTeX-rendered equations, and tables inline.
   - Click **↻ Extract LaTeX** to trigger on-demand extraction or refresh cached equations.
@@ -156,9 +157,9 @@ Vague natural-language queries produce vague responses. For deep theoretical phy
 
 ---
 
-## 5. Deliberation Engine & The Five Phases
+## 5. Deliberation Engine & The Six Phases (Phase 0–5)
 
-Each session runs through five sequential phases governed by an evolutionary state machine. The compact horizontal workflow stepper beneath the top bar tracks progress across all five phases (numbered pending nodes, an active/pulsing node while a phase is running, `✓` on completed steps, and `!` if a phase fails):
+Each session runs through six sequential phases (optional Phase 0 `spec_formalization` plus Phases 1–5) governed by an evolutionary state machine. The compact horizontal workflow stepper beneath the top bar tracks progress across all six phases (`0` Constraint Spec through `5` Publish, showing numbered pending nodes, `–` when optional Phase 0 is skipped, an active/pulsing node while a phase is running, `✓` on completed steps, and `!` if a phase fails):
 
 ```
 [Phase 0 (Optional): Frozen Physics Constraint Spec]

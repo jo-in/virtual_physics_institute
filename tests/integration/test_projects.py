@@ -258,3 +258,163 @@ async def test_projects_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             assert legacy_style.json()["project_id"] == ""
     finally:
         store.close()
+
+
+@pytest.mark.integration
+async def test_delete_project_protects_defaults_and_supports_cascade_and_preserve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from backend.app import SESSION_TASKS, SESSIONS
+    from backend.latex_extractor import PaperExtraction
+    from backend.lemma_graph import LemmaGraph, LemmaNode
+    from backend.schemas import ArxivPaper
+
+    store = PersistenceStore(f"sqlite:///{tmp_path / 'delete_projects.db'}")
+    set_persistence_store(store)
+    try:
+        async with _client() as c:
+            # 1. Default seeded projects cannot be deleted.
+            for default_id in ("qcd_k_string", "black_hole_page_curve", "qcd_vacuum_dark_energy"):
+                r = await c.delete(f"/api/projects/{default_id}")
+                assert r.status_code == 400
+                assert store.get_project(default_id) is not None
+
+            # 2. Unknown project returns 404.
+            assert (await c.delete("/api/projects/does-not-exist")).status_code == 404
+
+            # 3. Cascade delete removes custom project + sessions, lemma graphs, refs, and extractions.
+            p_cas = store.create_project(title="Cascade Target", core_question="Q1")
+            s_cas_resp = await c.post(
+                "/api/sessions",
+                json={
+                    "problem": "Q1",
+                    "scenario_key": p_cas.project_id,
+                    "project_id": p_cas.project_id,
+                    "budget_per_agent": 5,
+                    "max_generations": 1,
+                    "search_mode": "standard",
+                    "auto_run": False,
+                },
+            )
+            assert s_cas_resp.status_code == 200
+            sid_cas = s_cas_resp.json()["session_id"]
+            assert sid_cas in SESSIONS
+
+            # Attach a lemma graph, pinned reference, and LaTeX extraction.
+            lg = LemmaGraph(session_id=sid_cas)
+            lg.add_lemma(LemmaNode(lemma_id="L1", title="Base", statement="x = x"))
+            store.save_lemma_graph(lg)
+            ref_cas = store.upsert_project_reference(
+                p_cas.project_id,
+                ArxivPaper(
+                    arxiv_id="2401.11111",
+                    title="Cascade Ref",
+                    authors=["A. Author"],
+                    published="2024-01-01",
+                    primary_category="hep-th",
+                    summary="Cascade ref summary.",
+                    url="https://arxiv.org/abs/2401.11111",
+                ),
+            )
+            store.save_reference_extraction(
+                PaperExtraction(
+                    arxiv_id="2401.11111",
+                    reference_id=ref_cas.reference_id,
+                    source_format="plain_tex",
+                )
+            )
+
+            # Active running task blocks deletion with 409.
+            dummy_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(30))
+            SESSION_TASKS[sid_cas] = dummy_task
+            try:
+                blocked = await c.delete(f"/api/projects/{p_cas.project_id}?cascade=true")
+                assert blocked.status_code == 409
+            finally:
+                dummy_task.cancel()
+                SESSION_TASKS.pop(sid_cas, None)
+
+            del_cas = await c.delete(f"/api/projects/{p_cas.project_id}?cascade=true")
+            assert del_cas.status_code == 200, del_cas.text
+            body_cas = del_cas.json()
+            assert body_cas["deleted"] is True
+            assert body_cas["cascade"] is True
+            assert body_cas["deleted_sessions"] == 1
+            assert body_cas["deleted_references"] == 1
+            assert store.get_project(p_cas.project_id) is None
+            assert store.load_session_record(sid_cas) is None
+            assert store.load_lemma_graph(sid_cas) is None
+            assert store.list_project_references(p_cas.project_id) == []
+            assert store.load_reference_extraction(ref_cas.reference_id) is None
+            assert sid_cas not in SESSIONS
+
+            # 4. Non-cascade delete preserves sessions & references under 'legacy' (Unassigned Sessions).
+            p_keep = store.create_project(title="Preserve Target", core_question="Q2")
+            s_keep_resp = await c.post(
+                "/api/sessions",
+                json={
+                    "problem": "Q2",
+                    "scenario_key": p_keep.project_id,
+                    "project_id": p_keep.project_id,
+                    "budget_per_agent": 5,
+                    "max_generations": 1,
+                    "search_mode": "standard",
+                    "auto_run": False,
+                },
+            )
+            assert s_keep_resp.status_code == 200
+            sid_keep = s_keep_resp.json()["session_id"]
+            ref_keep = store.upsert_project_reference(
+                p_keep.project_id,
+                ArxivPaper(
+                    arxiv_id="2401.22222",
+                    title="Preserved Ref",
+                    authors=["B. Author"],
+                    published="2024-01-02",
+                    primary_category="hep-th",
+                    summary="Preserved ref summary.",
+                    url="https://arxiv.org/abs/2401.22222",
+                ),
+            )
+            store.save_reference_extraction(
+                PaperExtraction(
+                    arxiv_id="2401.22222",
+                    reference_id=ref_keep.reference_id,
+                    source_format="plain_tex",
+                )
+            )
+
+            del_keep = await c.delete(f"/api/projects/{p_keep.project_id}?cascade=false")
+            assert del_keep.status_code == 200, del_keep.text
+            body_keep = del_keep.json()
+            assert body_keep["deleted"] is True
+            assert body_keep["cascade"] is False
+            assert body_keep["reassigned_sessions"] == 1
+            assert body_keep["reassigned_references"] == 1
+            assert store.get_project(p_keep.project_id) is None
+            assert store.get_project("legacy") is not None
+            kept_rec = store.load_session_record(sid_keep)
+            assert kept_rec is not None and kept_rec["project_id"] == "legacy"
+            assert SESSIONS[sid_keep].project_id == "legacy"
+            legacy_refs = store.list_project_references("legacy")
+            assert [r.reference_id for r in legacy_refs] == [ref_keep.reference_id]
+            assert store.load_reference_extraction(ref_keep.reference_id) is not None
+
+            # 5. Non-admin caller receives 403 when API tokens are configured.
+            monkeypatch.setenv("VPI_API_TOKENS", "alice:alice-secret:user,boss:boss-secret:admin")
+            p_auth = store.create_project(title="Auth Target", core_question="Q3")
+            forbidden = await c.delete(
+                f"/api/projects/{p_auth.project_id}",
+                headers={"Authorization": "Bearer alice-secret"},
+            )
+            assert forbidden.status_code == 403
+            allowed = await c.delete(
+                f"/api/projects/{p_auth.project_id}",
+                headers={"Authorization": "Bearer boss-secret"},
+            )
+            assert allowed.status_code == 200
+    finally:
+        store.close()

@@ -315,17 +315,27 @@ async def test_phase0_phase1_phase2_inject_extracted_equations_and_conventions(
         monkeypatch.setattr(session.llm, "call_agent_json_ex", _fake_call_agent_json_ex)
         monkeypatch.setattr(session.llm, "call_agent_json", _fake_call_agent_json)
 
-        # Phase 1 runs literature loading, Phase 0 spec, and Phase 1 brainstorm.
+        # Phase 0 runs literature loading and frozen spec formalization.
         await session.advance_one_phase()
+        assert session.phase.value == "spec_formalization"
         assert session.snapshot()["paper_extractions_count"] == 1
         assert captured_prompts["phase0"], "Phase 0 spec prompt was not invoked"
+        assert captured_prompts["phase1"] == []
+        for prompt in captured_prompts["phase0"]:
+            assert "eq:casimir" in prompt
+            assert "natural units hbar = c = 1" in prompt
+
+        # Phase 1 runs isolated brainstorming with grounded equations & frozen spec.
+        await session.advance_one_phase()
+        assert session.phase.value == "grounding_and_brainstorm"
         assert captured_prompts["phase1"], "Phase 1 brainstorm prompt was not invoked"
-        for prompt in captured_prompts["phase0"] + captured_prompts["phase1"]:
+        for prompt in captured_prompts["phase1"]:
             assert "eq:casimir" in prompt
             assert "natural units hbar = c = 1" in prompt
 
         # Phase 2 runs verification and Pauli audit.
         await session.advance_one_phase()
+        assert session.phase.value == "formalize_and_verify"
         assert captured_prompts["phase2"], "Phase 2 audit prompt was not invoked"
         assert "eq:casimir" in captured_prompts["phase2"][0]
         assert "natural units hbar = c = 1" in captured_prompts["phase2"][0]

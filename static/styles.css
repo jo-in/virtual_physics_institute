@@ -248,7 +248,7 @@ body.modal-open {
   padding: 0;
   max-width: 1120px;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   align-items: start;
 }
 
@@ -315,8 +315,26 @@ body.modal-open {
 }
 
 .phase-check,
-.phase-fail {
+.phase-fail,
+.phase-skip {
   display: none;
+}
+
+.phase-step.skipped .phase-node {
+  border-style: dashed;
+  opacity: 0.6;
+}
+
+.phase-step.skipped .phase-num {
+  display: none;
+}
+
+.phase-step.skipped .phase-skip {
+  display: inline;
+}
+
+.phase-step.skipped .phase-label {
+  opacity: 0.6;
 }
 
 .phase-step.done .phase-node {
@@ -1800,6 +1818,75 @@ table.rubric-table {
   background: var(--bg-card);
   border: 1px solid var(--border);
   overflow-x: auto;
+}
+
+/* Irrecoverable Action Confirmation Dialog */
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(5, 8, 18, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.confirm-dialog {
+  width: 100%;
+  max-width: 480px;
+  padding: 20px 22px;
+  border-radius: 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.45);
+}
+
+.confirm-dialog h3 {
+  margin: 0 0 10px 0;
+  font-size: 16px;
+  color: var(--text-strong);
+}
+
+.confirm-warning {
+  margin: 0 0 12px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: var(--text-main);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.confirm-cascade-label {
+  align-items: flex-start;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.btn-danger {
+  background: var(--failed);
+  color: #ffffff;
+  border: 1px solid var(--failed);
+  font-weight: 600;
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.btn-danger:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .empty-state {

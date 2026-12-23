@@ -21,6 +21,7 @@ class ZoneId(str, Enum):
 
 class PhaseId(str, Enum):
     IDLE = "idle"
+    SPEC_FORMALIZATION = "spec_formalization"
     GROUNDING_BRAINSTORM = "grounding_and_brainstorm"
     FORMALIZE_VERIFY = "formalize_and_verify"
     ADVERSARIAL_DEBATE = "adversarial_debate"

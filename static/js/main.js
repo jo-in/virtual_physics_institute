@@ -122,6 +122,14 @@ function bindModalNavigation() {
       switchProject(switchBtn.dataset.switchProject);
       return;
     }
+    const deleteProjBtn = e.target.closest("[data-delete-project]");
+    if (deleteProjBtn) {
+      openDeleteProjectDialog(
+        deleteProjBtn.dataset.deleteProject,
+        deleteProjBtn.dataset.deleteProjectTitle || deleteProjBtn.dataset.deleteProject
+      );
+      return;
+    }
     const resumeBtn = e.target.closest("[data-resume-session]");
     if (resumeBtn) {
       resumeSessionById(resumeBtn.dataset.resumeSession);
@@ -152,6 +160,11 @@ function bindModalNavigation() {
   }
 
   document.addEventListener("keydown", (e) => {
+    const deleteDialog = document.getElementById("delete-project-dialog");
+    if (e.key === "Escape" && deleteDialog && !deleteDialog.classList.contains("hidden")) {
+      closeDeleteProjectDialog();
+      return;
+    }
     if (!state.activeModal) return;
     if (e.key === "Escape") {
       closeModal();
@@ -387,7 +400,16 @@ function bindControls() {
   });
   bindClick("btn-cancel-new-project", closeNewProjectForm);
   bindClick("btn-save-project", createProject);
+  bindClick("btn-cancel-delete-project", closeDeleteProjectDialog);
+  bindClick("btn-confirm-delete-project", confirmDeleteProject);
   bindClick("btn-add-paper-url", addReferencePaperByUrl);
+
+  const deleteDialogEl = document.getElementById("delete-project-dialog");
+  if (deleteDialogEl) {
+    deleteDialogEl.addEventListener("click", (e) => {
+      if (e.target === deleteDialogEl) closeDeleteProjectDialog();
+    });
+  }
 
   const addPaperInput = document.getElementById("add-paper-url-input");
   if (addPaperInput) {
@@ -607,6 +629,7 @@ async function startNewSession() {
   const agentOverrides = collectAgentOverridesFromMatrix(decorrelationPreset);
 
   resetSessionUI(budgetPerAgent);
+  state.enablePhase0Spec = enablePhase0Spec;
 
   const resp = await fetch("/api/sessions", {
     method: "POST",
@@ -664,6 +687,7 @@ function resetSessionUI(budgetPerAgent) {
   state.critiques = [];
   state.leaderboard = [];
   state.winningProposalId = null;
+  state.enablePhase0Spec = false;
   state.constraintSpec = null;
   state.triangulationSummary = null;
   state.lemmaGraph = null;
@@ -772,6 +796,7 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
     state.proposals[p.proposal_id] = p;
   });
   state.winningProposalId = snap.winning_proposal_id || null;
+  state.enablePhase0Spec = Boolean(snap.enable_phase0_spec || snap.constraint_spec);
   state.constraintSpec = snap.constraint_spec || null;
   state.triangulationSummary = snap.triangulation_summary || null;
   state.lemmaGraph = snap.lemma_graph || null;
@@ -1313,5 +1338,94 @@ async function createProject() {
     showError("Could not create project: network error.");
   } finally {
     if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+let pendingDeleteProject = null;
+
+function openDeleteProjectDialog(projectId, title) {
+  if (!projectId) return;
+  pendingDeleteProject = { projectId, title: title || projectId };
+  const nameEl = document.getElementById("delete-project-name");
+  if (nameEl) nameEl.textContent = pendingDeleteProject.title;
+  const cascadeEl = document.getElementById("delete-project-cascade-toggle");
+  if (cascadeEl) cascadeEl.checked = false;
+  const errEl = document.getElementById("delete-project-error");
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  const confirmBtn = document.getElementById("btn-confirm-delete-project");
+  if (confirmBtn) confirmBtn.disabled = false;
+  document.getElementById("delete-project-dialog")?.classList.remove("hidden");
+}
+
+function closeDeleteProjectDialog() {
+  pendingDeleteProject = null;
+  const errEl = document.getElementById("delete-project-error");
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  const confirmBtn = document.getElementById("btn-confirm-delete-project");
+  if (confirmBtn) confirmBtn.disabled = false;
+  document.getElementById("delete-project-dialog")?.classList.add("hidden");
+}
+
+async function confirmDeleteProject() {
+  if (!pendingDeleteProject) return;
+  const { projectId, title } = pendingDeleteProject;
+  const cascade = Boolean(document.getElementById("delete-project-cascade-toggle")?.checked);
+  const confirmBtn = document.getElementById("btn-confirm-delete-project");
+  const errEl = document.getElementById("delete-project-error");
+  const showErr = (msg) => {
+    if (!errEl) return;
+    errEl.textContent = msg;
+    errEl.classList.remove("hidden");
+  };
+
+  if (confirmBtn) confirmBtn.disabled = true;
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  try {
+    const resp = await fetch(
+      `/api/projects/${encodeURIComponent(projectId)}?cascade=${cascade ? "true" : "false"}`,
+      { method: "DELETE" }
+    );
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      showErr(`Could not delete project: ${detail}`);
+      if (confirmBtn) confirmBtn.disabled = false;
+      return;
+    }
+    const data = await resp.json();
+    const wasActive = projectId === state.activeProjectId;
+    closeDeleteProjectDialog();
+    state.projects = data.projects || [];
+    if (wasActive) {
+      const nextId = state.projects[0]?.project_id;
+      if (nextId) {
+        await switchProject(nextId);
+      } else {
+        state.activeProjectId = null;
+        clearSessionContext();
+      }
+    } else {
+      renderProjectsList();
+    }
+    const summary = cascade
+      ? `Deleted project "${title}" and ${data.deleted_sessions || 0} session(s), ${data.deleted_references || 0} reference(s).`
+      : `Deleted project "${title}" (${data.reassigned_sessions || 0} session(s), ${data.reassigned_references || 0} reference(s) preserved in Unassigned Sessions).`;
+    appendFeedItem("Project Deleted", summary, false);
+    updateLiveTicker(summary);
+  } catch (_) {
+    showErr("Could not delete project: network error.");
+    if (confirmBtn) confirmBtn.disabled = false;
   }
 }

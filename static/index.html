@@ -65,6 +65,15 @@
 
   <nav class="phase-bar" id="phase-stepper" aria-label="Deliberation workflow progress">
     <ol class="workflow-track">
+      <li class="phase-step" data-phase="spec_formalization">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">0</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+          <span class="phase-skip">–</span>
+        </span>
+        <span class="phase-label">Constraint Spec</span>
+      </li>
       <li class="phase-step" data-phase="grounding_and_brainstorm">
         <span class="phase-node" aria-hidden="true">
           <span class="phase-num">1</span>
@@ -332,8 +341,9 @@
               <ul>
                 <li><strong>Project as Top-Level Context:</strong> Every problem definition, derivation, chalkboard
                   state, and saved run is scoped to a specific project.</li>
-                <li><strong>5-Phase Evolutionary State Machine:</strong> Replaces unstructured chat with structured,
-                  tool-gated deliberation phases.</li>
+                <li><strong>6-Phase Evolutionary State Machine (Phase 0–5):</strong> Replaces unstructured chat with
+                  structured, tool-gated deliberation phases, including an optional first-class Phase 0 Frozen
+                  Constraint Spec step before brainstorming.</li>
                 <li><strong>Isolated Multi-Model Brainstorming:</strong> Theorists propose initial models in parallel
                   isolation to guarantee diversity.</li>
                 <li><strong>Tri-Prover Verification Suite (SymPy / SciPy / mpmath + Cadabra2 + Lean 4) &amp; Compute
@@ -458,7 +468,10 @@
                   creating a project, or update it inline from any project card.
                 </li>
               </ul>
-              <p>Use the <strong>📁 Projects</strong> modal to switch between projects or create new ones. Switching
+              <p>Use the <strong>📁 Projects</strong> modal to switch between projects, create new ones, or permanently
+                delete custom projects (default seeded projects are protected; deleting opens an irrecoverable
+                confirmation dialog with an option to cascade-delete all dependent artifacts or preserve them under
+                <em>Unassigned Sessions</em>). Switching
                 projects automatically syncs the Launch Console's Search Mode to the project default (while still
                 allowing per-run overrides), and active project selection persists across browser reloads. You can also
                 open <strong>arXiv Library</strong> to pin a reference paper by URL (arXiv, DOI, or publisher page)
@@ -468,12 +481,13 @@
                 0–2.</p>
             </div>
 
-            <!-- 5. The Five Deliberation Phases -->
+            <!-- 5. The Six Deliberation Phases (Phase 0–5) -->
             <div class="guide-card">
-              <h3>5. The Five Deliberation Phases</h3>
-              <p>The compact horizontal workflow stepper beneath the top bar tracks progress across all five phases
-                (<code>✓</code> on completed steps, a pulsing active node while running, and <code>!</code> if a phase
-                fails):</p>
+              <h3>5. The Six Deliberation Phases (Phase 0–5)</h3>
+              <p>The compact horizontal workflow stepper beneath the top bar tracks progress across all six phases
+                (<code>0</code> Constraint Spec through <code>5</code> Publish, showing <code>✓</code> on completed
+                steps, <code>–</code> when optional Phase 0 is skipped, a pulsing active node while running, and
+                <code>!</code> if a phase fails):</p>
               <ol>
                 <li><strong>Phase 0 (Optional) — Frozen Physics Constraint Spec:</strong> Before brainstorming begins,
                   the formal theorist compiles a frozen executable specification (conventions, target variable
@@ -1097,6 +1111,31 @@
             <p class="empty-hint">Loading run history...</p>
           </div>
         </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- DELETE PROJECT CONFIRMATION DIALOG -->
+  <div id="delete-project-dialog" class="confirm-overlay hidden" role="alertdialog" aria-modal="true"
+    aria-labelledby="delete-project-title" aria-describedby="delete-project-warning">
+    <div class="confirm-dialog">
+      <h3 id="delete-project-title">Delete Project</h3>
+      <p id="delete-project-warning" class="confirm-warning">
+        You are about to permanently delete <strong id="delete-project-name"></strong>.
+        <strong>This action cannot be undone and the project cannot be recovered later.</strong>
+      </p>
+      <label class="checkbox-label confirm-cascade-label">
+        <input id="delete-project-cascade-toggle" type="checkbox" />
+        <span>Cascade delete all dependent artifacts (sessions, event logs, MCTS trees, lemma graphs, pinned references
+          &amp; LaTeX extractions)</span>
+      </label>
+      <p class="subtitle" style="margin:6px 0 0 22px;">
+        If unchecked, existing sessions and references are preserved under <em>Unassigned Sessions</em>.
+      </p>
+      <div id="delete-project-error" class="error-banner hidden" role="alert" style="margin-top:10px;"></div>
+      <div class="confirm-actions">
+        <button id="btn-cancel-delete-project" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-delete-project" type="button" class="btn btn-danger">Delete Permanently</button>
       </div>
     </div>
   </div>
