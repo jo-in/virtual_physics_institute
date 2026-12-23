@@ -22,7 +22,7 @@ import os
 import socket
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -715,3 +715,98 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+# ---------------------------------------------------------------------------
+# Trusted Host / DNS-rebinding guard for local unauthenticated mode
+# ---------------------------------------------------------------------------
+
+_LOCAL_TRUSTED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def configured_allowed_hosts() -> list[str]:
+    """Return operator-configured allowed Host values from `VPI_ALLOWED_HOSTS` (comma-separated)."""
+    raw = os.environ.get("VPI_ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return []
+    return [h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip()]
+
+
+def _parse_host_header(raw_host: str) -> str | None:
+    """Extract normalized lowercase hostname from an HTTP `Host` header, or None if malformed."""
+    value = raw_host.strip()
+    if not value or any(ch in value for ch in (" ", "\t", "\r", "\n", "/", "@", "\\")):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return None
+        host = value[1:end]
+        rest = value[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+        return host.lower()
+    if ":" in value:
+        host, port = value.rsplit(":", 1)
+        if not host or not port.isdigit() or ":" in host:
+            return None
+        return host.lower().rstrip(".")
+    return value.lower().rstrip(".")
+
+
+def _is_host_allowed(hostname: str, allowed: Iterable[str]) -> bool:
+    for entry in allowed:
+        if entry == "*":
+            return True
+        if entry.startswith("*."):
+            suffix = entry[1:]
+            if hostname.endswith(suffix) and len(hostname) > len(suffix):
+                return True
+        elif hostname == entry:
+            return True
+    return False
+
+
+class TrustedHostGuardMiddleware:
+    """Pure ASGI middleware blocking DNS-rebinding Host headers in local mode (or via VPI_ALLOWED_HOSTS)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        configured = configured_allowed_hosts()
+        if configured:
+            allowed: Iterable[str] = configured
+        elif not auth_is_configured():
+            allowed = _LOCAL_TRUSTED_HOSTS
+        else:
+            await self.app(scope, receive, send)
+            return
+
+        raw_host = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"host":
+                raw_host = v.decode("latin-1")
+                break
+
+        hostname = _parse_host_header(raw_host)
+        if hostname is not None and _is_host_allowed(hostname, allowed):
+            await self.app(scope, receive, send)
+            return
+
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+
+        raw_headers = [
+            (b"content-type", b"application/json"),
+            *((k.lower().encode("ascii"), v.encode("ascii")) for k, v in _BASE_SECURITY_HEADERS.items()),
+        ]
+        await send({"type": "http.response.start", "status": 400, "headers": raw_headers})
+        await send({"type": "http.response.body", "body": b'{"detail":"Invalid host header"}'})

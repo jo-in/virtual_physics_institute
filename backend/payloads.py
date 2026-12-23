@@ -219,3 +219,338 @@ def coerce_ballots(
             entry, BallotPayload, default_by_target[target], context=f"ballot:{target}"
         )
     return ballots
+
+
+# ---------------------------------------------------------------------------
+# Native Structured Output JSON Schemas (Anthropic, OpenAI, Gemini, Ollama)
+# ---------------------------------------------------------------------------
+
+_STEP_OBJECT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "step_number": {"type": "integer"},
+        "statement": {"type": "string"},
+        "latex": {"type": "string"},
+    },
+    "required": ["step_number", "statement", "latex"],
+    "additionalProperties": False,
+}
+
+_PROPOSAL_PROPERTIES: dict[str, Any] = {
+    "title": {"type": "string"},
+    "physical_regime": {"type": "string"},
+    "assumptions": {"type": "array", "items": {"type": "string"}},
+    "core_ansatz_latex": {"type": "string"},
+    "steps": {"type": "array", "items": _STEP_OBJECT_SCHEMA},
+    "limiting_cases": {"type": "array", "items": {"type": "string"}},
+    "falsifiable_prediction": {"type": "string"},
+    "sympy_code": {"type": "string"},
+    "cadabra_code": {"type": "string"},
+    "lean4_code": {"type": "string"},
+}
+
+_PROPOSAL_REQUIRED: list[str] = list(_PROPOSAL_PROPERTIES.keys())
+
+PROPOSAL_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": dict(_PROPOSAL_PROPERTIES),
+    "required": list(_PROPOSAL_REQUIRED),
+    "additionalProperties": False,
+}
+
+PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["proposal", "compute"]},
+        "note": {"type": "string"},
+        "code": {"type": "string"},
+        **_PROPOSAL_PROPERTIES,
+    },
+    "required": ["action", "note", "code", *_PROPOSAL_REQUIRED],
+    "additionalProperties": False,
+}
+
+REPAIR_PATCH_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "explanation": {"type": "string"},
+        "new_ansatz_latex": {"type": "string"},
+        "patched_sympy_code": {"type": "string"},
+        "patched_cadabra_code": {"type": "string"},
+        "patched_lean4_code": {"type": "string"},
+    },
+    "required": [
+        "explanation",
+        "new_ansatz_latex",
+        "patched_sympy_code",
+        "patched_cadabra_code",
+        "patched_lean4_code",
+    ],
+    "additionalProperties": False,
+}
+
+PHASE2_AUDIT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "fatal_flags": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+        "suspicious_proposal_ids": {"type": "array", "items": {"type": "string"}},
+        "adversarial_checks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target_proposal_id": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "sympy_code": {"type": "string"},
+                },
+                "required": ["target_proposal_id", "rationale", "sympy_code"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["fatal_flags", "summary", "suspicious_proposal_ids", "adversarial_checks"],
+    "additionalProperties": False,
+}
+
+CRITIQUE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "target_step_number": {"type": "integer"},
+        "severity": {"type": "string", "enum": ["FATAL", "MAJOR", "MINOR", "SYNTHESIS_IDEA"]},
+        "objection": {"type": "string"},
+        "suggested_fix_latex": {"type": "string"},
+        "rebuttal": {"type": "string"},
+        "resolved": {"type": "boolean"},
+    },
+    "required": [
+        "target_step_number",
+        "severity",
+        "objection",
+        "suggested_fix_latex",
+        "rebuttal",
+        "resolved",
+    ],
+    "additionalProperties": False,
+}
+
+REBUTTAL_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "rebuttal": {"type": "string"},
+        "resolved": {"type": "boolean"},
+    },
+    "required": ["rebuttal", "resolved"],
+    "additionalProperties": False,
+}
+
+BALLOTS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ballots": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target_proposal_id": {"type": "string"},
+                    "mathematical_consistency": {"type": "number"},
+                    "limiting_case_recovery": {"type": "number"},
+                    "empirical_compatibility": {"type": "number"},
+                    "falsifiability": {"type": "number"},
+                    "rationale": {"type": "string"},
+                },
+                "required": [
+                    "target_proposal_id",
+                    "mathematical_consistency",
+                    "limiting_case_recovery",
+                    "empirical_compatibility",
+                    "falsifiability",
+                    "rationale",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["ballots"],
+    "additionalProperties": False,
+}
+
+MCTS_SCORE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "number"},
+        "rationale": {"type": "string"},
+    },
+    "required": ["score", "rationale"],
+    "additionalProperties": False,
+}
+
+BRIDGE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "bridge_idea": {"type": "string"},
+        "suggested_ansatz_latex": {"type": "string"},
+    },
+    "required": ["bridge_idea", "suggested_ansatz_latex"],
+    "additionalProperties": False,
+}
+
+COMP_SIGNOFF_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verified": {"type": "boolean"},
+        "summary": {"type": "string"},
+    },
+    "required": ["verified", "summary"],
+    "additionalProperties": False,
+}
+
+STE100_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ste100_markdown": {"type": "string"},
+    },
+    "required": ["ste100_markdown"],
+    "additionalProperties": False,
+}
+
+TECHNICAL_PAPER_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "technical_paper_markdown": {"type": "string"},
+    },
+    "required": ["title", "technical_paper_markdown"],
+    "additionalProperties": False,
+}
+
+REFEREE_SIGNOFF_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "approved": {"type": "boolean"},
+        "caveats": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["approved", "caveats"],
+    "additionalProperties": False,
+}
+
+LEMMA_PROOF_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "latex": {"type": "string"},
+        "sympy_code": {"type": "string"},
+        "explanation": {"type": "string"},
+    },
+    "required": ["latex", "sympy_code", "explanation"],
+    "additionalProperties": False,
+}
+
+LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["proposal", "compute"]},
+        "note": {"type": "string"},
+        "code": {"type": "string"},
+        "latex": {"type": "string"},
+        "sympy_code": {"type": "string"},
+        "explanation": {"type": "string"},
+    },
+    "required": ["action", "note", "code", "latex", "sympy_code", "explanation"],
+    "additionalProperties": False,
+}
+
+CONSTRAINT_SPEC_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "conventions": {"type": "object", "additionalProperties": {"type": "string"}},
+        "target_quantity": {"type": "string"},
+        "expected_symbols": {"type": "array", "items": {"type": "string"}},
+        "symbol_assumptions": {"type": "object", "additionalProperties": {"type": "string"}},
+        "checks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "dimensional",
+                            "symmetry",
+                            "limit",
+                            "positivity_causality",
+                            "empirical_bound",
+                        ],
+                    },
+                    "description": {"type": "string"},
+                    "sympy_code": {"type": "string"},
+                    "required": {"type": "boolean"},
+                },
+                "required": ["name", "category", "description", "sympy_code", "required"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": [
+        "title",
+        "conventions",
+        "target_quantity",
+        "expected_symbols",
+        "symbol_assumptions",
+        "checks",
+    ],
+    "additionalProperties": False,
+}
+
+LEMMA_PLAN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "conventions": {
+            "type": "object",
+            "properties": {
+                "metric_signature": {"type": "string"},
+                "units": {"type": "string"},
+                "conventions": {"type": "object", "additionalProperties": {"type": "string"}},
+                "symbol_definitions": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+            "required": ["metric_signature", "units", "conventions", "symbol_definitions"],
+            "additionalProperties": False,
+        },
+        "lemmas": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "lemma_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "statement": {"type": "string"},
+                    "depends_on": {"type": "array", "items": {"type": "string"}},
+                    "exported_expr_name": {"type": "string"},
+                },
+                "required": ["lemma_id", "title", "statement", "depends_on", "exported_expr_name"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["conventions", "lemmas"],
+    "additionalProperties": False,
+}
+
+
+def is_openai_strict_schema(schema: Any) -> bool:
+    """Return True if every object node in `schema` sets `additionalProperties: False` (OpenAI strict mode)."""
+    if not isinstance(schema, dict):
+        return True
+    if schema.get("type") == "object":
+        if schema.get("additionalProperties") is not False:
+            return False
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for child in props.values():
+                if not is_openai_strict_schema(child):
+                    return False
+    if schema.get("type") == "array" and "items" in schema:
+        if not is_openai_strict_schema(schema["items"]):
+            return False
+    return True

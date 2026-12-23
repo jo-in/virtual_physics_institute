@@ -99,7 +99,7 @@ async def test_fastapi_endpoints_and_report_export(tmp_path: Path) -> None:
     set_persistence_store(test_store, clear_cache=True)
     try:
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             idx = await client.get("/")
             assert idx.status_code == 200
             assert "Virtual Physics Institute" in idx.text
@@ -151,7 +151,9 @@ async def test_fastapi_endpoints_and_report_export(tmp_path: Path) -> None:
             assert md_resp.status_code == 200
             assert "ASD-STE100" in md_resp.text
             assert "Multi-Model Decorrelation:" in md_resp.text
-            assert "Appendix: Final Automated Multi-Prover Verification" in md_resp.text
+            assert "Appendix: Automated Script Checks — Script Passed" in md_resp.text
+            assert "Warning — Simulated Results:" in md_resp.text
+            assert "Warning — AI Can Make Mistakes:" in md_resp.text
             assert "Cadabra2 Tensor & Bianchi/Fierz Contraction Check" in md_resp.text
             assert (
                 "Lean 4 / PhysLean Formal Theorem Proof" in md_resp.text
@@ -173,7 +175,7 @@ async def test_persistent_event_store_restart_hydration_and_mcts_branching(
     set_persistence_store(test_store, clear_cache=True)
     try:
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             # 1. Create an MCTS session with tight equal quota B = 6 per agent
             created = await client.post(
                 "/api/sessions",

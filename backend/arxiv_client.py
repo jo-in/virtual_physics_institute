@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import xml.etree.ElementTree as ET  # nosec B405
+from dataclasses import dataclass
 from urllib.parse import quote_plus
 
 import httpx
@@ -12,6 +13,14 @@ from .llm_provider import get_shared_http_client
 from .schemas import ArxivPaper
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ArxivFetchResult:
+    """Outcome of a live arXiv Atom API query; `error` is set when the fetch failed."""
+
+    papers: list[ArxivPaper]
+    error: str | None = None
 
 # The Atom feed is remote input. `xml.etree` does not resolve external entities, but internal entity
 # expansion ("billion laughs") is still possible, so cap the size and refuse any DTD/entity declaration
@@ -184,13 +193,25 @@ def _parse_atom(text: str) -> ET.Element:
     return ET.fromstring(text)  # nosec B314
 
 
-async def fetch_arxiv_papers(
+def _describe_arxiv_error(exc: BaseException) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.HTTPError):
+        return f"network error ({type(exc).__name__})"
+    if isinstance(exc, ValueError):
+        return str(exc)
+    return type(exc).__name__
+
+
+async def fetch_arxiv_papers_ex(
     problem: str,
     max_results: int = 4,
     *,
     http_client: httpx.AsyncClient | None = None,
-) -> list[ArxivPaper]:
-    """Query live arXiv Atom API with a short timeout and fallback cleanly when offline."""
+) -> ArxivFetchResult:
+    """Query live arXiv Atom API; on failure return no papers and an explicit error reason."""
     cleaned = " ".join(w for w in problem.split() if len(w) > 2)[:140]
     url = (
         f"https://export.arxiv.org/api/query?search_query=all:{quote_plus(cleaned)}"
@@ -237,9 +258,19 @@ async def fetch_arxiv_papers(
                         url=raw_id or f"https://arxiv.org/abs/{arxiv_id}",
                     )
                 )
-        if papers:
-            return papers[:max_results]
-    except Exception as exc:  # offline, timeout, bad XML: fall back to the curated library
-        logger.info("arXiv fetch failed (%s); using the curated library", type(exc).__name__)
+        return ArxivFetchResult(papers=papers[:max_results], error=None)
+    except Exception as exc:  # noqa: BLE001 - never silently substitute irrelevant papers
+        reason = _describe_arxiv_error(exc)
+        logger.warning("arXiv fetch failed (%s); returning no auto-fetched papers", reason)
+        return ArxivFetchResult(papers=[], error=reason)
 
-    return _select_fallback(problem)[:max_results]
+
+async def fetch_arxiv_papers(
+    problem: str,
+    max_results: int = 4,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> list[ArxivPaper]:
+    """Query live arXiv Atom API; returns an empty list on failure (no irrelevant fallback)."""
+    result = await fetch_arxiv_papers_ex(problem, max_results=max_results, http_client=http_client)
+    return result.papers

@@ -16,7 +16,7 @@ from backend.persistence import PersistenceStore
 
 def _client(host: str = "127.0.0.1") -> httpx.AsyncClient:
     transport = httpx.ASGITransport(app=app, client=(host, 5000))
-    return httpx.AsyncClient(transport=transport, base_url="http://test")
+    return httpx.AsyncClient(transport=transport, base_url="http://localhost")
 
 
 @pytest.mark.asyncio
@@ -177,7 +177,7 @@ async def test_cookie_secure_and_hsts_headers(
         assert "strict-transport-security" not in http_resp.headers
 
     https_transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5000))
-    async with httpx.AsyncClient(transport=https_transport, base_url="https://test") as https_c:
+    async with httpx.AsyncClient(transport=https_transport, base_url="https://localhost") as https_c:
         https_resp = await https_c.get("/healthz")
         assert https_resp.headers.get("strict-transport-security") == "max-age=31536000; includeSubDomains"
 

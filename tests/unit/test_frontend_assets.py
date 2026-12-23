@@ -172,5 +172,14 @@ def test_phase_abc_ui_controls_sse_and_extraction_handlers_wired() -> None:
     assert 'id="delete-project-dialog"' in html
     assert 'id="delete-project-cascade-toggle"' in html
     assert 'id="btn-confirm-delete-project"' in html
+    assert 'id="test-connection-btn"' in html
+    assert 'id="test-connection-status"' in html
+    assert '"/api/llm/test"' in main_js
+    assert 'data-approve-spec="1"' in chalkboard_js
+    assert 'closest("[data-approve-spec]")' in main_js
+    assert 'case "constraint_spec_approved"' in sse_js
+    assert 'case "arxiv_fetch_failed"' in sse_js
+    assert "SCRIPT PASSED" in chalkboard_js
+    assert "SPEC_VERIFIED" in chalkboard_js
     assert "data-delete-project=" in state_js
     assert 'closest("[data-delete-project]")' in main_js

@@ -524,7 +524,9 @@ theorem unified_potential_center_symmetry (N k R Δ s1 : ℝ) (hN : N > 1) (hR :
   ring_nf
 """,
         },
-        "ste100_report": """### 1. What Problem We Studied
+        "ste100_report": """> **Simulated Results Warning:** This report comes from a pre-seeded benchmark simulation. No live AI model generated these derivations. Verify all results independently.
+
+### 1. What Problem We Studied
 Quarks and gluons bind together through narrow tubes of strong-force energy.
 When $k$ color charges pull apart in an $\\mathrm{SU}(N_c)$ gauge field, they form a combined flux tube called a $k$-string.
 Two famous mathematical models disagree on the energy per unit length of this $k$-string.
@@ -553,7 +555,9 @@ Researchers can measure static $k$-string potentials $V_k(R)$ in $\\mathrm{SU}(4
 First, compute the local slope $dV_k/dR$ and subtract the quantum vibration term $\\pi / (12 R^2)$.
 The remaining effective tension must decay exponentially from the Casimir value to the Sine value.
 The measured decay rate must equal the independently measured adjoint gluelump mass $\\Delta_G$.""",
-        "technical_paper": r"""### Abstract
+        "technical_paper": r"""> **Warning — Simulated Benchmark Results:** This manuscript is a pre-seeded benchmark simulation generated without live LLM reasoning. Attached verification scripts execute in the sandbox, but the derivations, debate, and conclusions are simulated demonstration outputs and must not be cited as original research.
+
+### Abstract
 We resolve the apparent tension between intermediate-distance Casimir scaling ($1/N_c$ corrections) and asymptotic Douglas–Shenker sine scaling ($1/N_c^2$ corrections) for confining $k$-strings in $(3+1)$-dimensional $\mathrm{SU}(N_c)$ pure Yang–Mills theory. Through an adversarial, symbolically verified multi-agent derivation, we disqualify non-conjugate power-law parametrizations, resum planar ladder denominators, and construct a scale-dependent effective worldsheet potential $V_k(R)$ governed by the adjoint gluelump mass gap $\Delta_G$ and universal Nambu–Goto Lüscher fluctuations.
 
 ### 1. Physical Regime, Symmetries, and Boundary Constraints
@@ -901,7 +905,9 @@ theorem unitary_page_peak_deficit (S0 γ : ℝ) (hγ : γ > 0) :
     _ = S0 / (1 + γ) := by ring
 """,
         },
-        "ste100_report": """### 1. What Problem We Studied
+        "ste100_report": """> **Simulated Results Warning:** This report comes from a pre-seeded benchmark simulation. No live AI model generated these derivations. Verify all results independently.
+
+### 1. What Problem We Studied
 Black holes emit quantum radiation and slowly lose mass.
 Stephen Hawking calculated that the radiation entropy grows until the black hole disappears.
 If entropy stays positive after the black hole vanishes, quantum information is lost.
@@ -928,7 +934,9 @@ Our `SymPy` checks verified that:
 Researchers can test this curve in holographic quantum simulators and analog acoustic black holes.
 Measure the subsystem entanglement entropy of emitted modes across the full decay lifetime.
 The entropy peak must occur at time fraction $1 - (\\gamma / (1 + \\gamma))^{3/2}$ rather than rising monotonically.""",
-        "technical_paper": r"""### Abstract
+        "technical_paper": r"""> **Warning — Simulated Benchmark Results:** This manuscript is a pre-seeded benchmark simulation generated without live LLM reasoning. Attached verification scripts execute in the sandbox, but the derivations, debate, and conclusions are simulated demonstration outputs and must not be cited as original research.
+
+### Abstract
 We derive and symbolically verify the time-dependent fine-grained radiation entropy $S_{\mathrm{rad}}(t)$ of an evaporating four-dimensional Schwarzschild black hole in the semiclassical regime $G_N M^2 \gg 1$. Combining replica-wormhole saddle dominance with near-horizon quantum extremal surface (QES) stationarity and greybody irreversible emission factors, we confirm unitary Page-curve boundary conditions $S_{\mathrm{rad}}(0) = S_{\mathrm{rad}}(t_{\mathrm{evap}}) = 0$ and exclude dimensionally inconsistent remnant formulations.
 
 ### 1. Generalized Entropy Functional and Dimensional Consistency
@@ -1285,7 +1293,9 @@ theorem qcd_dark_energy_phantom_crossing (α x : ℝ) (hα : α > 0) (hx : x = 1
     _ = -1 := by ring
 """,
         },
-        "ste100_report": """### 1. What Problem We Studied
+        "ste100_report": """> **Simulated Results Warning:** This report comes from a pre-seeded benchmark simulation. No live AI model generated these derivations. Verify all results independently.
+
+### 1. What Problem We Studied
 Cosmic expansion is accelerating today due to dark energy.
 Naive quantum vacuum estimates miss the observed dark energy density by 120 orders of magnitude.
 Recent DESI measurements also hint that dark energy may evolve over time.
@@ -1308,7 +1318,9 @@ Our `SymPy`, `Cadabra2`, and `Lean 4` checks verified three key properties:
 ### 4. How Scientists Can Test This Result
 Cosmologists can test this model with DESI baryon acoustic oscillations, supernovae, and cosmic microwave background data.
 Measurements must confirm a smooth transition across minus one near redshift 0.67 and no extra light particles.""",
-        "technical_paper": r"""### Abstract
+        "technical_paper": r"""> **Warning — Simulated Benchmark Results:** This manuscript is a pre-seeded benchmark simulation generated without live LLM reasoning. Attached verification scripts execute in the sandbox, but the derivations, debate, and conclusions are simulated demonstration outputs and must not be cited as original research.
+
+### Abstract
 We derive and symbolically verify a dynamical dark energy framework rooted in the non-perturbative topological structure of the Quantum Chromodynamics (QCD) vacuum in a spatially flat $3+1$D FLRW universe (`arXiv:2606.20036`, `arXiv:2506.14182`). Using Zel'dovich subtraction against flat Minkowski spacetime, we obtain the infrared vacuum scaling $\rho_{\mathrm{DE}} \sim H \Lambda_{\mathrm{QCD}}^3 \sim (2.3\,\mathrm{meV})^4$ without $10^{120}$ fine-tuning, and show how a smooth topological sector transition reproduces phantom-divide crossing ($w_{\mathrm{eff}} = -1$) near $z_t \sim 0.67$ without propagating ghost instabilities.
 
 ### 1. Zel'dovich Vacuum Subtraction and Dimensional Scaling

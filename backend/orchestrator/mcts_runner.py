@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Any
 from ..lemma_graph import build_lemma_prove_prompt, verify_lemma_node_async
 from ..logging_config import bind_session_id
 from ..mcts import compute_proposal_reward
-from ..payloads import MCTSScorePayload, coerce_payload
+from ..payloads import (
+    LEMMA_PROOF_JSON_SCHEMA,
+    LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
+    MCTS_SCORE_JSON_SCHEMA,
+    MCTSScorePayload,
+    coerce_payload,
+)
 from ..schemas import MCTSNodeCheckpoint, PhaseId, ZoneId
 from .prompts import build_mcts_expansion_prompt, build_mcts_fork_prompt
 
@@ -112,7 +118,7 @@ async def _score_verified_branch(
         "score": default_score,
         "rationale": f"Evaluated MCTS branch {pid} prover checks and limits.",
     }
-    sdata, _ = await session.llm.call_agent_json(
+    score_call = await session.llm.call_agent_json_ex(
         agent_id=referee_id,
         agent_Role_prompt=f"You are {referee.profile.name}, {referee.profile.role_title}.",
         phase=session.phase.value,
@@ -126,9 +132,15 @@ async def _score_verified_branch(
         ),
         fallback_payload=score_fallback,
         allow_reserve=False,
+        json_schema=MCTS_SCORE_JSON_SCHEMA,
+        schema_name="vpi_mcts_score",
     )
+    if referee_live and score_call.fallback_reason is not None:
+        referee.status_text = f"Scoring failed ({score_call.fallback_reason})"
+        session._check_live_llm_breaker("branch scoring")
+        return prop.average_score
     coerced_score = coerce_payload(
-        sdata,
+        score_call.data,
         MCTSScorePayload,
         score_fallback,
         context=f"mcts_score:{pid}",
@@ -155,7 +167,8 @@ async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
         and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
     ):
         await session._run_phase4_referee_gate_and_vote()
-    session.converged = True
+    if not session.llm.is_live_provider or session.winning_proposal_id is not None:
+        session.converged = True
 
 
 async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeCheckpoint | None:
@@ -215,7 +228,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         max_scratchpad_turns=session.max_scratchpad_turns,
         constraint_spec_contract=spec_contract,
     )
-    if not session.is_preset_scenario and author_live:
+    if author_live:
         fallback_tpl = checkpoint_fallback_template(
             session, selected, default_title=f"MCTS Branch #{r_idx} from {selected.node_id}"
         )
@@ -230,7 +243,8 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
             allow_reserve=False,
         )
         if exp_res.fallback_reason is not None:
-            author.status_text = f"MCTS rollout #{r_idx} skipped (provider fallback)"
+            author.status_text = f"MCTS rollout #{r_idx} failed ({exp_res.fallback_reason})"
+            session._check_live_llm_breaker(f"MCTS rollout #{r_idx}")
             return None
         data = exp_res.data
     else:
@@ -406,7 +420,7 @@ async def fork_from_checkpoint(
                     max_scratchpad_turns=session.max_scratchpad_turns,
                     constraint_spec_contract=spec_contract,
                 )
-                if not session.is_preset_scenario and author_live:
+                if author_live:
                     fork_res = await session._call_agent_with_scratchpad(
                         agent_id=author_id,
                         agent_role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
@@ -418,7 +432,9 @@ async def fork_from_checkpoint(
                         allow_reserve=allow_res,
                     )
                     if fork_res.fallback_reason is not None:
-                        raise RuntimeError(
+                        from .session import PhaseExecutionError
+
+                        raise PhaseExecutionError(
                             f"Checkpoint fork aborted: live LLM failed ({fork_res.fallback_reason})."
                         )
                     data = fork_res.data
@@ -560,8 +576,12 @@ async def _execute_lemma_repair_rollout(
         user_prompt=prompt,
         fallback_payload={},
         allow_reserve=False,
+        json_schema=LEMMA_PROOF_JSON_SCHEMA,
+        scratchpad_json_schema=LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
+        schema_name="vpi_lemma_proof",
     )
     if res.fallback_reason is not None or not isinstance(res.data, dict):
+        session._check_live_llm_breaker(f"MCTS lemma repair {lid}")
         return None
 
     target_node.author_id = author_id

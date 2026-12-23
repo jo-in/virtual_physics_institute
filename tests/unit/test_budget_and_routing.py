@@ -109,7 +109,7 @@ async def test_heterogeneous_multimodel_decorrelation_and_routing(
     overrides = {
         "theorist": LLMConfig(provider="gemini", model="gemini-2.5-pro", api_key=secret_key),
         "referee": LLMConfig(
-            provider="anthropic", model="claude-sonnet-4-20250514", api_key=secret_key
+            provider="anthropic", model="claude-sonnet-5-6", api_key=secret_key
         ),
         "computational": LLMConfig(
             provider="deepseek", model="deepseek-reasoner", api_key=secret_key
@@ -163,8 +163,8 @@ async def test_heterogeneous_multimodel_decorrelation_and_routing(
         user_prompt="{}",
         fallback_payload={"routed_to": "fallback"},
     )
-    assert out_ref["routed_to"] == "anthropic:claude-sonnet-4-20250514"
-    assert (rec_r.provider, rec_r.model) == ("anthropic", "claude-sonnet-4-20250514")
+    assert out_ref["routed_to"] == "anthropic:claude-sonnet-5-6"
+    assert (rec_r.provider, rec_r.model) == ("anthropic", "claude-sonnet-5-6")
 
     out_ds, rec_d = await client.call_agent_json(
         agent_id="computational",
@@ -192,7 +192,7 @@ async def test_heterogeneous_multimodel_decorrelation_and_routing(
 
     assert dispatched == [
         ("gemini", "gemini-2.5-pro"),
-        ("anthropic", "claude-sonnet-4-20250514"),
+        ("anthropic", "claude-sonnet-5-6"),
         ("deepseek", "deepseek-reasoner"),
         ("openai", "o3-mini"),
     ]

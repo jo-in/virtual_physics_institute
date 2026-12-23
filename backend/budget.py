@@ -21,6 +21,7 @@ DEFAULT_MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.0-flash": (0.10, 0.40),
     "claude-opus": (15.0, 75.0),
     "claude-sonnet": (3.0, 15.0),
+    "claude-haiku": (1.0, 5.0),
     "claude-3-7-sonnet": (3.0, 15.0),
     "gpt-4o": (2.50, 10.0),
     "gpt-4o-mini": (0.15, 0.60),

@@ -34,7 +34,9 @@ def compute_proposal_reward(proposal: Proposal) -> float:
             prover_bonus += 0.03
     if proposal.generation >= 2:
         prover_bonus += 0.03
-    if proposal.verification.trust_level == "TRIANGULATED_VERIFIED":
+    if proposal.verification.trust_level == "SPEC_VERIFIED":
+        prover_bonus += 0.09
+    elif proposal.verification.trust_level == "TRIANGULATED_VERIFIED":
         prover_bonus += 0.07
     elif proposal.verification.trust_level == "ADVERSARIALLY_VERIFIED":
         prover_bonus += 0.04

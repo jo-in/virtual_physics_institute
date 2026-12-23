@@ -47,13 +47,22 @@ def render_markdown_report(report: EvalReport) -> str:
     if not report.is_live_run:
         lines.extend(
             [
-                "> **Warning (Synthetic Dry-Run):** This report was executed with `provider=benchmark` "
-                "(non-live synthetic mode). It verifies harness plumbing and oracle checks, **not** "
-                "empirical live-LLM accuracy. Re-run with `--provider openai|anthropic|gemini|deepseek|ollama|openai_compatible` "
-                "for real evaluation measurements.",
+                "> **Warning (Synthetic Dry-Run):** These results are **simulated** — this report was executed "
+                "with `provider=benchmark` (non-live synthetic mode). It verifies harness plumbing and oracle "
+                "checks, **not** empirical live-LLM accuracy. Re-run with `--provider openai|anthropic|gemini|"
+                "deepseek|ollama|openai_compatible` for real evaluation measurements.",
                 "",
             ]
         )
+
+    lines.extend(
+        [
+            "> **Warning — AI Can Make Mistakes:** AI-generated physics derivations, critiques, and "
+            "evaluation outputs can contain errors or hallucinations. Inspect per-case transcripts and "
+            "oracle checks before drawing conclusions.",
+            "",
+        ]
+    )
 
     lines.extend(
         [

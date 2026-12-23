@@ -79,7 +79,7 @@ async def _expand_and_verify_candidate(
     )
     parent_node = session.mcts.nodes.get(parent_nid)
 
-    if not session.is_preset_scenario and author_live:
+    if author_live:
         fallback_tpl = checkpoint_fallback_template(
             session, parent_node, default_title=fallback_title
         )
@@ -94,7 +94,8 @@ async def _expand_and_verify_candidate(
             allow_reserve=False,
         )
         if res.fallback_reason is not None:
-            author.status_text = f"{purpose} skipped (provider fallback)"
+            author.status_text = f"{purpose} failed ({res.fallback_reason})"
+            session._check_live_llm_breaker(purpose)
             return None
         data = res.data
     else:
@@ -317,7 +318,8 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
         await session._run_phase4_referee_gate_and_vote()
 
     session._search_batch_completed = True
-    session.converged = True
+    if not session.llm.is_live_provider or session.winning_proposal_id is not None:
+        session.converged = True
     await session._flush_persistence()
 
 
@@ -436,5 +438,6 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
         )
 
     session._search_batch_completed = True
-    session.converged = True
+    if not session.llm.is_live_provider or session.winning_proposal_id is not None:
+        session.converged = True
     await session._flush_persistence()

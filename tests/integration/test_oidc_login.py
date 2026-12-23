@@ -127,7 +127,7 @@ def oidc_env(
 @pytest_asyncio.fixture
 async def client(oidc_env: FakeIdP) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app, client=("203.0.113.9", 5000))
-    async with httpx.AsyncClient(transport=transport, base_url="https://test") as c:
+    async with httpx.AsyncClient(transport=transport, base_url="https://localhost") as c:
         yield c
 
 
@@ -598,7 +598,7 @@ async def test_dev_mode_loopback_exception_applies_only_without_tokens_or_oidc(
         assert (await c.get("/api/auth/status")).json() == {"auth_required": False, "authenticated": True}
         # ...but never through a proxy (forwarding headers present) ...
         assert (await c.get("/api/provers", headers={"X-Forwarded-For": "203.0.113.9"})).status_code == 403
-    async with httpx.AsyncClient(transport=remote, base_url="http://vpi.example.com") as c:
+    async with httpx.AsyncClient(transport=remote, base_url="http://localhost") as c:
         assert (await c.get("/api/provers")).status_code == 403  # ... and never from a remote peer.
 
     monkeypatch.setenv("VPI_OIDC_ISSUER", ISSUER)  # turning SSO on removes the exception entirely

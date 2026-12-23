@@ -26,7 +26,12 @@ from pydantic import BaseModel, Field
 from .auth_sessions import AuthSessionStore, hash_secret
 from .budget import QuotaExhaustedError
 from .latex_extractor import LatexExtractionError, fetch_and_extract_arxiv_source
-from .llm_provider import DECORRELATION_PRESET_SPECS, close_shared_http_client
+from .llm_provider import (
+    DECORRELATION_PRESET_SPECS,
+    close_shared_http_client,
+    resolve_agent_llm_configs,
+    test_llm_connection,
+)
 from .logging_config import RequestCorrelationMiddleware, configure_logging
 from .metrics import (
     dec_sse_streams,
@@ -74,6 +79,7 @@ from .schemas import (
     ForkBranchRequest,
     MCTSRolloutRequest,
     PhaseId,
+    TestLLMConnectionRequest,
     UpdateProjectRequest,
 )
 from .security import (
@@ -81,6 +87,7 @@ from .security import (
     Principal,
     SecurityHeadersMiddleware,
     SlidingWindowRateLimiter,
+    TrustedHostGuardMiddleware,
     assert_session_access,
     auth_is_configured,
     authenticate_token,
@@ -184,6 +191,9 @@ _LOGIN_LIMITER = SlidingWindowRateLimiter(
 )
 _OIDC_LIMITER = SlidingWindowRateLimiter(
     max_events=30, window_seconds=60.0, namespace="auth_oidc", fail_closed=True
+)
+_LLM_TEST_LIMITER = SlidingWindowRateLimiter(
+    max_events=20, window_seconds=60.0, namespace="llm_test", fail_closed=False
 )
 OIDC_BINDING_COOKIE = "vpi_oidc_bind"
 OIDC_BINDING_PATH = "/api/auth/oidc"
@@ -1028,6 +1038,53 @@ async def get_provers() -> dict[str, Any]:
     return {"provers": provers}
 
 
+@api.post("/api/llm/test")
+async def test_llm_endpoint(
+    req: TestLLMConnectionRequest,
+    request: Request,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    """Pre-flight connectivity probe for the configured default LLM or active team matrix."""
+    await _LLM_TEST_LIMITER.check_async(extract_client_ip(request))
+    if req.test_team:
+        roster = (
+            await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
+            if STORE
+            else DEFAULT_ROSTER
+        )
+        if not roster:
+            roster = DEFAULT_ROSTER
+        resolved = resolve_agent_llm_configs(
+            default_config=req.llm_config,
+            decorrelation_preset=req.decorrelation_preset,
+            agent_overrides=req.agent_llm_overrides,
+            agent_ids=[a.agent_id for a in roster],
+            agent_roles={a.agent_id: a.role for a in roster},
+        )
+        grouped: dict[tuple[str, str, str, str, str], tuple[Any, list[str]]] = {}
+        for aid, cfg in resolved.items():
+            key = (
+                cfg.provider,
+                cfg.effective_model(),
+                cfg.base_url,
+                cfg.reasoning_effort,
+                cfg.api_key,
+            )
+            if key not in grouped:
+                grouped[key] = (cfg, [aid])
+            else:
+                grouped[key][1].append(aid)
+        entries = list(grouped.values())
+        probed = await asyncio.gather(*(test_llm_connection(cfg) for cfg, _ in entries))
+        results = [
+            {**res, "agent_ids": aids}
+            for res, (_, aids) in zip(probed, entries, strict=True)
+        ]
+    else:
+        results = [await test_llm_connection(req.llm_config)]
+    return {"ok": all(r["ok"] for r in results), "results": results}
+
+
 @api.get("/api/storage")
 async def get_storage(principal: CurrentPrincipal) -> dict[str, Any]:
     owner_filter = None if principal.is_admin else principal.user_id
@@ -1076,6 +1133,8 @@ async def create_session(
         if req.constraint_spec is not None
         else None
     )
+    if parsed_constraint_spec is not None:
+        parsed_constraint_spec.approved_by_user = True
     session = await asyncio.to_thread(
         DeliberationSession,
         problem=req.problem,
@@ -1331,6 +1390,23 @@ async def post_directive(
     return {"ok": True, "directives": session.directives}
 
 
+@api.post("/api/sessions/{session_id}/constraint-spec/approve")
+async def approve_session_constraint_spec(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    """Approve the Phase 0 Physics Constraint Spec so passing proposals qualify as SPEC_VERIFIED."""
+    session = await _get_or_restore_session_async(session_id, principal)
+    async with _session_mutation_lock(session_id):
+        if session.constraint_spec is None:
+            raise HTTPException(
+                status_code=404, detail="Session has no Phase 0 constraint spec to approve"
+            )
+        session.approve_constraint_spec()
+        await session._flush_persistence()
+        return session.snapshot()
+
+
 @api.get("/api/sessions/{session_id}/report.md")
 async def download_report_markdown(
     session_id: SessionIdPath,
@@ -1488,6 +1564,7 @@ def create_app() -> FastAPI:
     )
     created.add_middleware(SecurityHeadersMiddleware)
     created.add_middleware(RequestCorrelationMiddleware)
+    created.add_middleware(TrustedHostGuardMiddleware)
     created.include_router(public_api)
     created.include_router(api)
     if STATIC_DIR.exists():
