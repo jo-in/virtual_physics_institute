@@ -378,6 +378,7 @@ async def serve() -> None:
         timeout_graceful_shutdown=35,
         access_log=False,
     )
+    main_config.load()
     if main_config.ssl is not None:
         main_config.ssl.minimum_version = ssl.TLSVersion.TLSv1_2
     main_server = uvicorn.Server(main_config)
