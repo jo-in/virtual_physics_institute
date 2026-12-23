@@ -141,8 +141,14 @@ export function installAuthFetch() {
 /** Show a "Sign out" button and gate admin-only UI controls based on auth status. */
 export async function initAuthControls() {
   const status = await fetchAuthStatus();
-  if (status && status.auth_required && status.role !== "admin") {
-    for (const id of ["btn-toggle-add-researcher", "btn-restore-roster", "btn-toggle-new-project"]) {
+  state.isAdmin = !(status && status.auth_required && status.role !== "admin");
+  if (!state.isAdmin) {
+    for (const id of [
+      "btn-toggle-add-researcher",
+      "btn-restore-roster",
+      "btn-toggle-new-project",
+      "library-add-toolbar",
+    ]) {
       const el = document.getElementById(id);
       if (el) el.classList.add("hidden");
     }

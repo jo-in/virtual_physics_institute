@@ -58,6 +58,7 @@ export const TILE_META = [
 export const state = {
   projects: [],
   activeProjectId: null,
+  isAdmin: true,
   decorrelationPresets: {},
   provers: {},
   savedSessions: [],
@@ -72,6 +73,7 @@ export const state = {
   arxivFetchError: null,
   proposals: {},
   critiques: [],
+  auditFlags: [],
   leaderboard: [],
   winningProposalId: null,
   enablePhase0Spec: false,
@@ -171,16 +173,20 @@ export function renderProjectsList() {
           <div class="subtitle project-excerpt">${escapeHtml(p.core_question)}</div>
         </div>
         <div class="row-inline" style="gap:8px;align-items:center;flex-shrink:0;">
-          <select class="project-search-select" data-project-search-mode="${escapeHtml(p.project_id)}" aria-label="Default search strategy for ${escapeHtml(p.title)}">
+          ${
+            state.isAdmin
+              ? `<select class="project-search-select" data-project-search-mode="${escapeHtml(p.project_id)}" aria-label="Default search strategy for ${escapeHtml(p.title)}">
             ${optsHtml}
-          </select>
+          </select>`
+              : `<span class="badge">${escapeHtml(formatSearchMode(mode))}</span>`
+          }
           ${
             active
               ? ""
               : `<button type="button" class="btn btn-secondary" data-switch-project="${escapeHtml(p.project_id)}">Open →</button>`
           }
           ${
-            p.is_default
+            p.is_default || !state.isAdmin
               ? ""
               : `<button type="button" class="btn btn-ghost btn-sm"
                   data-delete-project="${escapeHtml(p.project_id)}"

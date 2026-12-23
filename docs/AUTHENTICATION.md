@@ -36,7 +36,7 @@ sequenceDiagram
 * Cookies are `HttpOnly`; `vpi_session` is `SameSite=Strict`, `Secure` over HTTPS (`VPI_COOKIE_SECURE`).
   The short-lived `vpi_oidc_bind` cookie is `SameSite=Lax` (it must accompany the redirect back from the IdP)
   and is scoped to `/api/auth/oidc`; it binds the login to the browser that started it (login CSRF).
-* Cookie-authenticated unsafe requests still pass the `Origin` check (an `Origin` header, when sent, must match `Host`).
+* Cookie-authenticated unsafe requests pass CSRF validation: `Sec-Fetch-Site: cross-site` is rejected, and `Origin` (or `Referer` when `Origin` is absent) must match the effective scheme (honoring `X-Forwarded-Proto` only from trusted proxies) and case-insensitive `Host`.
 * Logout (`POST /api/auth/logout`) deletes the server-side row: revocation is immediate.
 * `GET /api/auth/status` (unauthenticated) tells the UI whether authentication is required, whether the caller is
   signed in (`user_id`, `role`) and, when OIDC is on, the login URL (`/api/auth/oidc/login`).
@@ -122,16 +122,14 @@ Every `/api/*` route except the `/api/auth/*` endpoints requires a `Principal`; 
 
 * **Sessions:** each session records its `owner_id`. Users can list and access only their own sessions; admins can
   access all of them (`403` otherwise).
-* **Admin-only:** `POST`/`DELETE /api/researchers*`, `POST /api/researchers/restore-defaults`, `POST /api/projects`
-  and `GET /api/admin/readiness`.
+* **Admin-only:** `POST`/`DELETE /api/researchers*`, `POST /api/researchers/restore-defaults`, `POST`/`PATCH`/`DELETE /api/projects*`, `POST`/`DELETE /api/projects/{id}/references*`, `POST /api/projects/{id}/references/{ref_id}/extract`, `GET /api/admin/readiness`, and `GET /metrics`. Non-admin callers also receive redacted storage summaries without local filesystem paths.
 * **Run limits:** auto-runs are charged to the session owner against `VPI_MAX_ACTIVE_RUNS_PER_USER` and
   `VPI_MAX_ACTIVE_RUNS_GLOBAL`, and a client-requested `max_usd_budget` is capped by `VPI_MAX_USD_BUDGET`
   (see [`DEPLOYMENT.md`](DEPLOYMENT.md#4b-cost-abuse-and-rate-limits)).
 
 ### Rate limiting
 
-Limiters key on the client address (`X-Forwarded-For` only when `VPI_TRUST_PROXY_HEADERS=1`, using its right-most
-entry). Without `VPI_REDIS_URL` counters are per process; with it they are shared across replicas. If the shared
+Limiters key on the client address (`X-Forwarded-For` only from peers matching `VPI_TRUSTED_PROXIES`, or when `VPI_TRUST_PROXY_HEADERS=1`, using its right-most entry). Invalid `Authorization: Bearer` attempts are also throttled per IP via `VPI_BEARER_AUTH_FAILURES_PER_MINUTE` (default `20`). Without `VPI_REDIS_URL` counters are per process; with it they are shared across replicas. If the shared
 backend fails, the login and OIDC limiters answer `503` instead of falling back to per-process counters, while others
 (for example session creation) fall back and log a warning. `VPI_RATE_LIMIT_FAIL_MODE=closed|open` applies one
 behaviour to every limiter. The bundled nginx additionally limits `/api/auth/*` to 30 requests/min per address.

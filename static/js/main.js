@@ -65,7 +65,7 @@ installAuthFetch();
 document.addEventListener("DOMContentLoaded", async () => {
   captureEmptyStates();
   initTheme();
-  initAuthControls();
+  await initAuthControls();
   bindModalNavigation();
   bindControls();
   await loadPresets();
@@ -620,7 +620,8 @@ async function loadPresets() {
     if (stEl) stEl.textContent = stText;
     const descEl = document.getElementById("sessions-storage-desc");
     if (descEl) {
-      descEl.textContent = `Backend: ${stText} (${data.storage.location || ""}) — Rehydrate any session & budget ledger across restarts.`;
+      const loc = data.storage.location ? ` (${data.storage.location})` : "";
+      descEl.textContent = `Backend: ${stText}${loc} — Rehydrate any session & budget ledger across restarts.`;
     }
   }
 
