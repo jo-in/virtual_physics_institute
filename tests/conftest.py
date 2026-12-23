@@ -17,6 +17,7 @@ from __future__ import annotations
 import atexit
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable
 from typing import Any
@@ -92,3 +93,17 @@ def _cache_orchestrator_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "backend.orchestrator.run_verification_suite", _cached(verifier.run_verification_suite)
     )
+
+
+@pytest.fixture(autouse=True)
+def _reset_in_memory_rate_limiters() -> None:
+    """Prevent in-memory per-IP rate-limiter buckets from leaking across tests in a worker."""
+    sec = sys.modules.get("backend.security")
+    if sec is not None and hasattr(sec, "SESSION_CREATION_LIMITER"):
+        sec.SESSION_CREATION_LIMITER._events.clear()
+    app_mod = sys.modules.get("backend.app")
+    if app_mod is not None:
+        for attr in ("_LOGIN_LIMITER", "_OIDC_LIMITER"):
+            limiter = getattr(app_mod, attr, None)
+            if limiter is not None:
+                limiter._events.clear()

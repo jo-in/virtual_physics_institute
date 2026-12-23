@@ -130,7 +130,9 @@ export async function handleWorldEvent(ev) {
       break;
 
     case "constraint_spec_frozen":
+      state.enablePhase0Spec = true;
       state.constraintSpec = p.constraint_spec || null;
+      updatePhaseStepper(state.phase);
       renderConstraintSpecPanel();
       renderChalkboardPreview();
       markTileUnread("chalkboard");

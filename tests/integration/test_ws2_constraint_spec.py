@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,7 @@ from backend.mcts import compute_proposal_reward
 from backend.orchestrator import DeliberationSession
 from backend.orchestrator.constraint_spec import ConstraintCheckSpec, PhysicsConstraintSpec
 from backend.orchestrator.search_runners import _proposal_search_rank
+from backend.persistence import PersistenceStore
 from backend.schemas import ArxivPaper, DerivationStep, LLMConfig, PhaseId, Proposal, VerificationArtifact
 
 
@@ -223,11 +225,78 @@ async def test_phase0_spec_drafting_freezes_spec_and_injects_contract_into_phase
         )
 
     monkeypatch.setattr(session.llm, "_dispatch_provider", _fake_dispatch)
-    await session.advance_one_phase()
 
+    # First advance executes Phase 0 (SPEC_FORMALIZATION) and pauses before Phase 1 brainstorm.
+    await session.advance_one_phase()
+    assert session.phase == PhaseId.SPEC_FORMALIZATION
     assert session.constraint_spec is not None
     assert session.constraint_spec.frozen is True
     assert len(session.constraint_spec.checks) == 1
     assert any(e.event_type == "constraint_spec_frozen" for e in session.events)
+    assert phase1_prompts == []
+
+    # Second advance executes Phase 1 (GROUNDING_BRAINSTORM) with the frozen contract injected.
+    await session.advance_one_phase()
+    assert session.phase == PhaseId.GROUNDING_BRAINSTORM
     assert phase1_prompts
     assert all("RESULT_EXPR" in p and "vanishes_at_infinity" in p for p in phase1_prompts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_phase0_restore_from_store_and_conditional_skip_when_disabled(
+    tmp_path: Path,
+) -> None:
+    store = PersistenceStore(database_url=f"sqlite:///{tmp_path / 'phase0_state.db'}")
+    try:
+        # 1. With pre-built constraint_spec, IDLE -> SPEC_FORMALIZATION -> restore -> GROUNDING_BRAINSTORM
+        s_with_p0 = DeliberationSession(
+            problem="Derive the 3+1D Casimir energy E(a).",
+            scenario_key="qcd_k_string",
+            budget_per_agent=8,
+            max_generations=1,
+            search_mode="standard",
+            max_scratchpad_turns=0,
+            enable_phase0_spec=True,
+            constraint_spec=CASIMIR_SPEC,
+            llm_config=LLMConfig(provider="benchmark"),
+            pace_seconds=0.0,
+            store=store,
+            arxiv_fetcher=_no_arxiv,
+        )
+        await s_with_p0.advance_one_phase()
+        assert s_with_p0.phase == PhaseId.SPEC_FORMALIZATION
+        assert s_with_p0.constraint_spec is not None
+        assert s_with_p0.proposals == []
+
+        restored = DeliberationSession.restore_from_store(
+            s_with_p0.session_id, store, pace_seconds=0.0
+        )
+        assert restored is not None
+        assert restored.phase == PhaseId.SPEC_FORMALIZATION
+        assert restored.constraint_spec is not None
+        restored._arxiv_fetcher = _no_arxiv
+
+        await restored.advance_one_phase()
+        assert restored.phase == PhaseId.GROUNDING_BRAINSTORM
+        assert len(restored.proposals) >= 1
+
+        # 2. With enable_phase0_spec=False and no spec, IDLE skips directly to GROUNDING_BRAINSTORM
+        s_skip_p0 = DeliberationSession(
+            problem="Derive the 3+1D Casimir energy E(a).",
+            scenario_key="qcd_k_string",
+            budget_per_agent=8,
+            max_generations=1,
+            search_mode="standard",
+            max_scratchpad_turns=0,
+            enable_phase0_spec=False,
+            llm_config=LLMConfig(provider="benchmark"),
+            pace_seconds=0.0,
+            store=store,
+            arxiv_fetcher=_no_arxiv,
+        )
+        await s_skip_p0.advance_one_phase()
+        assert s_skip_p0.phase == PhaseId.GROUNDING_BRAINSTORM
+        assert len(s_skip_p0.proposals) >= 1
+    finally:
+        store.close()

@@ -24,6 +24,7 @@ export const ROOM_SLOTS = {
 };
 
 export const PHASE_ORDER = [
+  "spec_formalization",
   "grounding_and_brainstorm",
   "formalize_and_verify",
   "adversarial_debate",
@@ -66,6 +67,7 @@ export const state = {
   critiques: [],
   leaderboard: [],
   winningProposalId: null,
+  enablePhase0Spec: false,
   constraintSpec: null,
   triangulationSummary: null,
   lemmaGraph: null,
@@ -168,6 +170,15 @@ export function renderProjectsList() {
               ? ""
               : `<button type="button" class="btn btn-secondary" data-switch-project="${escapeHtml(p.project_id)}">Open →</button>`
           }
+          ${
+            p.is_default
+              ? ""
+              : `<button type="button" class="btn btn-ghost btn-sm"
+                  data-delete-project="${escapeHtml(p.project_id)}"
+                  data-delete-project-title="${escapeHtml(p.title)}"
+                  title="Delete project ${escapeHtml(p.title)}"
+                  style="color:var(--failed);">✕ Delete</button>`
+          }
         </div>
       </div>`;
     })
@@ -207,6 +218,7 @@ export function formatZoneName(z) {
 export function formatPhaseName(p) {
   const names = {
     idle: "Idle",
+    spec_formalization: "0. Constraint Spec",
     grounding_and_brainstorm: "1. Brainstorm",
     formalize_and_verify: "2. Formalize & Verify",
     adversarial_debate: "3. Adversarial Debate",
@@ -311,7 +323,7 @@ export function updatePhaseStepper(phase, opts = {}) {
   const currentIdx = PHASE_ORDER.indexOf(phase);
   document.querySelectorAll(".phase-step").forEach((el) => {
     const idx = PHASE_ORDER.indexOf(el.dataset.phase);
-    el.classList.remove("active", "done", "running", "failed");
+    el.classList.remove("active", "done", "running", "failed", "skipped");
     el.removeAttribute("aria-current");
     if (state.failedPhase && el.dataset.phase === state.failedPhase) {
       el.classList.add("failed");
@@ -321,7 +333,15 @@ export function updatePhaseStepper(phase, opts = {}) {
       if (state.phaseRunning) el.classList.add("running");
       el.setAttribute("aria-current", "step");
     } else if (currentIdx > idx || phase === "completed") {
-      el.classList.add("done");
+      if (
+        el.dataset.phase === "spec_formalization" &&
+        !state.enablePhase0Spec &&
+        !state.constraintSpec
+      ) {
+        el.classList.add("skipped");
+      } else {
+        el.classList.add("done");
+      }
     }
   });
 }

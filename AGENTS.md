@@ -5,21 +5,21 @@ Instructions and repository invariants for coding agents working in **Virtual Ph
 ## Overview
 
 Virtual Physics Institute is a multi-agent theoretical and observational physics deliberation platform consisting of:
-- **Backend (`backend/`)**: FastAPI ASGI application (`backend/app.py`), multi-generation 5-phase + UCT MCTS orchestrator (`backend/orchestrator/`), budget/LLM routing (`backend/budget.py`, `backend/llm_provider.py`), SQLite/PostgreSQL persistence (`backend/persistence.py`), and optional Redis pub/sub + external worker (`backend/pubsub.py`, `backend/worker.py`).
+- **Backend (`backend/`)**: FastAPI ASGI application (`backend/app.py`), multi-generation 6-phase (Phase 0–5) + UCT MCTS orchestrator (`backend/orchestrator/`), budget/LLM routing (`backend/budget.py`, `backend/llm_provider.py`), SQLite/PostgreSQL persistence (`backend/persistence.py`), and optional Redis pub/sub + external worker (`backend/pubsub.py`, `backend/worker.py`).
 - **Verification Sandbox (`backend/provers/`, `sandbox_service/`)**: Isolated SymPy, Lean 4, and Cadabra verification via locked-down subprocesses, container sandboxes, or the remote `sandbox_service` HTTP server.
 - **Frontend (`static/`)**: Zero-build vanilla HTML/CSS/ES-module UI (`static/index.html`, `static/styles.css`, `static/js/*.js`) with vendored KaTeX (`static/vendor/katex/`) and Server-Sent Events (`static/js/sse.js`).
 
 ## Repository Layout
 
 - `backend/` — FastAPI routes (`app.py`), auth/OIDC (`auth_sessions.py`, `oidc.py`, `security.py`), LLM router (`llm_provider.py`), persistence (`persistence.py`), URL/arXiv paper resolver & LaTeX extractor (`paper_resolver.py`, `latex_extractor.py`), verified lemma DAG (`lemma_graph.py`), scenarios (`scenarios.py`), schemas (`schemas.py`), evals harness (`evals/`), and background worker (`worker.py`).
-- `backend/orchestrator/` — 5-phase deliberation loop (`phases.py`, `session.py`), Phase 0 constraint specs (`constraint_spec.py`), cross-method triangulation (`triangulation.py`), MCTS & pluggable search runners (`mcts_runner.py`, `search_runners.py`), prompts (`prompts.py`), roles (`roles.py`), and report fallback (`report_fallback.py`).
+- `backend/orchestrator/` — 6-phase deliberation loop (`phases.py`, `session.py`), Phase 0 constraint specs (`constraint_spec.py`), cross-method triangulation (`triangulation.py`), MCTS & pluggable search runners (`mcts_runner.py`, `search_runners.py`), prompts (`prompts.py`), roles (`roles.py`), and report fallback (`report_fallback.py`).
 - `backend/provers/` — Verifier suite (`suite.py`), local/container sandbox (`sandbox.py`), formula-coupling & trust provenance (`coupling.py`), interactive Compute Lab scratchpad REPL (`scratchpad.py`), remote sandbox client (`remote_client.py`), and SymPy/Lean4/Cadabra provers.
 - `sandbox_service/` — Standalone containerized verifier service (`server.py`).
 - `static/` — Frontend HTML, CSS, `theme-init.js`, `js/` ES modules, and `vendor/katex/`.
 - `migrations/` — Sequentially numbered SQL migrations (`001_*.sql` …) run automatically at startup.
 - `tests/` — `tests/unit/` (`unit`, `static` markers) and `tests/integration/` (`integration`, `e2e` markers).
 - `scripts/` — Helper scripts such as `setup_native_provers.sh`.
-- `docs/` — Architecture, authentication, deployment, user guide, hard physics roadmap, and code review docs.
+- `docs/` — Architecture, authentication, deployment, user guide, and code review docs.
 
 ## Setup & Running Locally
 
@@ -82,5 +82,4 @@ Enforced by `tests/unit/test_frontend_assets.py` and `tests/unit/test_phase2_fro
 - [`docs/AUTHENTICATION.md`](docs/AUTHENTICATION.md) — OIDC, opaque sessions, and service tokens
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Docker Compose, PostgreSQL, nginx, limits, and observability
 - [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) — End-user guide and research playbook
-- [`docs/HARD_PHYSICS_ROADMAP.md`](docs/HARD_PHYSICS_ROADMAP.md) — Phases A–C hard physics architecture roadmap (WS-1 through WS-6)
 - [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) — Tracked code quality and architecture review items

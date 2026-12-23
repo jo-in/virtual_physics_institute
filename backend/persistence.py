@@ -1344,6 +1344,140 @@ class PersistenceStore:
                 return None
         return self.get_project(project_id)
 
+    def list_project_session_ids(self, project_id: str) -> list[str]:
+        """Return all persisted `session_id`s belonging to `project_id`."""
+        sql = self._q("SELECT session_id FROM vpi_sessions WHERE project_id = ?")
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, (project_id,))
+            return [str(r[0]) for r in cur.fetchall()]
+
+    def delete_project(self, project_id: str, *, cascade: bool = False) -> dict[str, Any]:
+        """Delete a non-default project, optionally cascading to all dependent artifacts.
+
+        When `cascade=True`, deletes all sessions (events, budgets, MCTS checkpoints, lemma graphs)
+        and pinned references/LaTeX extractions belonging to `project_id`.
+        When `cascade=False`, preserves existing sessions and non-conflicting references under the
+        `legacy` ('Unassigned Sessions') project.
+        """
+        project = self.get_project(project_id)
+        if project is None:
+            return {"status": "not_found"}
+        if project.is_default:
+            return {"status": "default_protected"}
+
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self._q("SELECT session_id FROM vpi_sessions WHERE project_id = ?"),
+                (project_id,),
+            )
+            session_ids = [str(r[0]) for r in cur.fetchall()]
+            cur.execute(
+                self._q(
+                    "SELECT reference_id, url FROM vpi_project_references WHERE project_id = ?"
+                ),
+                (project_id,),
+            )
+            ref_rows = [(str(r[0]), str(r[1])) for r in cur.fetchall()]
+
+            if cascade:
+                if session_ids:
+                    sid_params = [(sid,) for sid in session_ids]
+                    for stmt in _PRUNE_DELETE_STATEMENTS:
+                        cur.executemany(self._q(stmt), sid_params)
+                if ref_rows:
+                    cur.executemany(
+                        self._q("DELETE FROM vpi_reference_extractions WHERE reference_id = ?"),
+                        [(rid,) for rid, _ in ref_rows],
+                    )
+                    cur.execute(
+                        self._q("DELETE FROM vpi_project_references WHERE project_id = ?"),
+                        (project_id,),
+                    )
+                cur.execute(
+                    self._q("DELETE FROM vpi_projects WHERE project_id = ?"),
+                    (project_id,),
+                )
+                return {
+                    "status": "deleted",
+                    "cascade": True,
+                    "session_ids": session_ids,
+                    "deleted_sessions": len(session_ids),
+                    "deleted_references": len(ref_rows),
+                    "reassigned_sessions": 0,
+                    "reassigned_references": 0,
+                }
+
+            if project_id == "legacy" and (session_ids or ref_rows):
+                return {"status": "legacy_non_empty"}
+
+            if session_ids or ref_rows:
+                cur.execute(
+                    self._q(
+                        """
+                        INSERT INTO vpi_projects (
+                            project_id, title, core_question, boundary_conditions, symmetries,
+                            known_constraints, search_mode, is_default, created_at, updated_at
+                        ) VALUES (?, ?, ?, '', '', '', 'mcts', 0, ?, ?)
+                        ON CONFLICT (project_id) DO NOTHING
+                        """
+                    ),
+                    (
+                        "legacy",
+                        "Unassigned Sessions",
+                        "Sessions and references preserved from deleted or pre-project runs.",
+                        now,
+                        now,
+                    ),
+                )
+            if session_ids:
+                cur.execute(
+                    self._q("UPDATE vpi_sessions SET project_id = 'legacy' WHERE project_id = ?"),
+                    (project_id,),
+                )
+
+            reassigned_refs = 0
+            if ref_rows:
+                cur.execute(
+                    self._q("SELECT url FROM vpi_project_references WHERE project_id = 'legacy'")
+                )
+                existing_legacy_urls = {str(r[0]) for r in cur.fetchall()}
+                for rid, url in ref_rows:
+                    if url in existing_legacy_urls:
+                        cur.execute(
+                            self._q("DELETE FROM vpi_project_references WHERE reference_id = ?"),
+                            (rid,),
+                        )
+                        cur.execute(
+                            self._q("DELETE FROM vpi_reference_extractions WHERE reference_id = ?"),
+                            (rid,),
+                        )
+                    else:
+                        cur.execute(
+                            self._q(
+                                "UPDATE vpi_project_references SET project_id = 'legacy' WHERE reference_id = ?"
+                            ),
+                            (rid,),
+                        )
+                        existing_legacy_urls.add(url)
+                        reassigned_refs += 1
+
+            cur.execute(
+                self._q("DELETE FROM vpi_projects WHERE project_id = ?"),
+                (project_id,),
+            )
+            return {
+                "status": "deleted",
+                "cascade": False,
+                "session_ids": session_ids,
+                "deleted_sessions": 0,
+                "deleted_references": 0,
+                "reassigned_sessions": len(session_ids),
+                "reassigned_references": reassigned_refs,
+            }
+
     # -----------------------------------------------------------------------
     # Project References (URL-pinned papers)
     # -----------------------------------------------------------------------

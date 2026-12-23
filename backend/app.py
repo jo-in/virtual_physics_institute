@@ -739,6 +739,63 @@ async def update_project(
     return {"ok": True, "project": updated.model_dump()}
 
 
+@api.delete("/api/projects/{project_id}")
+async def delete_project(
+    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
+    principal: CurrentPrincipal,
+    cascade: bool = Query(default=False),
+) -> dict[str, Any]:
+    _require_admin(principal)
+    if not STORE:
+        raise HTTPException(status_code=503, detail="Persistence store not available")
+    project = await asyncio.to_thread(STORE.get_project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.is_default:
+        raise HTTPException(
+            status_code=400, detail="Default seeded projects cannot be deleted."
+        )
+    sids = await asyncio.to_thread(STORE.list_project_session_ids, project_id)
+    if any(_has_active_run_task(sid) for sid in sids):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete project while a session in this project is actively running. Cancel the run first.",
+        )
+    outcome = await asyncio.to_thread(STORE.delete_project, project_id, cascade=cascade)
+    status = outcome.get("status")
+    if status == "not_found":
+        raise HTTPException(status_code=404, detail="Project not found")
+    if status == "default_protected":
+        raise HTTPException(
+            status_code=400, detail="Default seeded projects cannot be deleted."
+        )
+    if status == "legacy_non_empty":
+        raise HTTPException(
+            status_code=400,
+            detail="Unassigned Sessions still contains sessions or references; enable cascade delete to remove them.",
+        )
+
+    affected_sids = outcome.get("session_ids") or []
+    for sid in affected_sids:
+        if cascade:
+            SESSIONS.pop(sid, None)
+        elif sid in SESSIONS:
+            SESSIONS[sid].project_id = "legacy"
+
+    projects = await asyncio.to_thread(STORE.list_projects)
+    return {
+        "ok": True,
+        "project_id": project_id,
+        "deleted": True,
+        "cascade": cascade,
+        "deleted_sessions": int(outcome.get("deleted_sessions", 0)),
+        "deleted_references": int(outcome.get("deleted_references", 0)),
+        "reassigned_sessions": int(outcome.get("reassigned_sessions", 0)),
+        "reassigned_references": int(outcome.get("reassigned_references", 0)),
+        "projects": [p.model_dump() for p in projects],
+    }
+
+
 @api.get("/api/projects/{project_id}/references")
 async def list_project_references(
     project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],

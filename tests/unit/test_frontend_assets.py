@@ -166,3 +166,11 @@ def test_phase_abc_ui_controls_sse_and_extraction_handlers_wired() -> None:
     assert "data-extract-latex=" in chalkboard_js
     assert 'closest("[data-inspect-extraction]")' in main_js
     assert 'closest("[data-extract-latex]")' in main_js
+    assert 'data-phase="spec_formalization"' in html
+    state_js = (JS_DIR / "state.js").read_text()
+    assert '"spec_formalization"' in state_js
+    assert 'id="delete-project-dialog"' in html
+    assert 'id="delete-project-cascade-toggle"' in html
+    assert 'id="btn-confirm-delete-project"' in html
+    assert "data-delete-project=" in state_js
+    assert 'closest("[data-delete-project]")' in main_js

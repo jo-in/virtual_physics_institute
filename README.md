@@ -2,13 +2,15 @@
 
 A self-contained multi-agent virtual world for frontier theoretical & observational physics deliberation across **Quantum Chromodynamics / Lattice Gauge Theory** (`qcd_k_string`), **Quantum Gravity / Black Hole Thermodynamics** (`black_hole_page_curve`), **Cosmology / Non-Perturbative QCD Vacuum Dark Energy** (`qcd_vacuum_dark_energy`), and custom research projects.
 
+> **Important Note on Deployment Scope:** Virtual Physics Institute is intended for **local (single-user) workstation use** today, and is suitable for a **trusted internal team** only. It is **not designed or hardened for public multi-tenant SaaS deployment** unless the open production and security items tracked in [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) are resolved first. 
+
 ## Key Features
 
 1. **Customizable Role-Based Epistemic Roster & Projects:**
    - Default 6-agent roster: **Dr. Emmy Noether** (*Formal Theorist* — Chalkboard Hall), **Dr. Lev Landau** (*Computational & Lattice Specialist* — Compute Lab), **Dr. Vera Rubin** (*Phenomenologist & Observationalist* — arXiv Library), **Dr. Wolfgang Pauli** (*Adversarial Referee* — Seminar Podium), **Maya Lin ★** (*PhD Scholar, Quantum Info & Geometry* — Scholars' Commons), and **Leo Alvarez ★** (*PhD Scholar, Emergent & Non-Perturbative* — Scholars' Commons).
    - Admins can manage custom researchers (`/api/researchers`, role assignments, soft delete, restore defaults) and top-level research **Projects** (`/api/projects`, `PATCH /api/projects/{project_id}`) with a persisted default search strategy.
-2. **5-Phase Deliberation + Pluggable Search Strategies & Branch Forking:**
-   - Multi-generation 5-phase loop (`grounding_and_brainstorm`, `formalize_and_verify`, `adversarial_debate`, `referee_gate_and_vote`, `synthesize_and_publish`) with four configurable search modes: **UCT MCTS** (`mcts`, default), **Verifier-Guided Beam Search** (`beam_search`, configurable `beam_width`), **Sequential Halving** (`sequential_halving`, successive elimination across escalating fidelity rounds), and **Linear Multi-Gen** (`standard`), plus checkpoint snapshots, manual branch forking, and live Chair directives.
+2. **6-Phase Deliberation (Phase 0–5) + Pluggable Search Strategies & Branch Forking:**
+   - Multi-generation 6-phase loop (optional Phase 0 `spec_formalization` for frozen physics constraint specs, followed by `grounding_and_brainstorm`, `formalize_and_verify`, `adversarial_debate`, `referee_gate_and_vote`, `synthesize_and_publish`) with four configurable search modes: **UCT MCTS** (`mcts`, default), **Verifier-Guided Beam Search** (`beam_search`, configurable `beam_width`), **Sequential Halving** (`sequential_halving`, successive elimination across escalating fidelity rounds), and **Linear Multi-Gen** (`standard`), plus checkpoint snapshots, manual branch forking, and live Chair directives.
 3. **Strict Per-Agent Call Quotas (`BudgetGuard`) & USD Ceilings:**
    - Supports `equal` (default: every agent receives the exact same hard call quota `B`, API range `4..250`, default `B = 25`; UI tiers `B = 5, 25, 100, 200`) and `compute_heavy` (80/20 role-weighted allocation concentrating calls on mathematical derivation, compute, and referee roles), plus optional `skip_ste100` to conserve calls. Attempts past an agent's cap raise `QuotaExhaustedError` and are hard-blocked alongside server-enforced USD cost ceilings (`VPI_DEFAULT_MAX_USD_BUDGET`, `VPI_MAX_USD_BUDGET`).
 4. **Heterogeneous Multi-LLM Routing & Decorrelation Presets:**
@@ -30,7 +32,6 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Docker Compose + PostgreSQL + nginx (TLS) + `vpi-sandbox`, cost limits, rate limits, retention and observability |
 | [`docs/KUBERNETES.md`](docs/KUBERNETES.md) | Reference manifests for Kubernetes / OpenShift (untested on a live cluster; read the constraints first) |
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Using the UI and running a research session |
-| [`docs/HARD_PHYSICS_ROADMAP.md`](docs/HARD_PHYSICS_ROADMAP.md) | Hard physics architecture roadmap (Phases A–C / WS-1 through WS-6) |
 | [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) | Tracked code quality and architecture review items |
 
 ## Quickstart

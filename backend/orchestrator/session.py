@@ -67,6 +67,7 @@ from .mcts_runner import (
 from .phases import (
     plan_debate_pairs,
     run_next_generation_evolution,
+    run_phase0_spec_formalization,
     run_phase1_grounding_and_brainstorm,
     run_phase2_formalize_and_verify,
     run_phase3_adversarial_debate,
@@ -579,6 +580,11 @@ class DeliberationSession:
                 pre_gen = self.generation
                 try:
                     if self.phase == PhaseId.IDLE:
+                        if self._should_run_phase0_spec():
+                            await self._run_phase0_spec_formalization()
+                        else:
+                            await self._run_phase1_grounding_and_brainstorm()
+                    elif self.phase == PhaseId.SPEC_FORMALIZATION:
                         await self._run_phase1_grounding_and_brainstorm()
                     elif self.phase == PhaseId.GROUNDING_BRAINSTORM:
                         await self._run_phase2_formalize_and_verify()
@@ -689,6 +695,12 @@ class DeliberationSession:
         return await fork_from_checkpoint(
             self, parent_node_id, branch_directive=branch_directive, author_id=author_id
         )
+
+    def _should_run_phase0_spec(self) -> bool:
+        return bool(self.enable_phase0_spec or self.constraint_spec is not None)
+
+    async def _run_phase0_spec_formalization(self) -> None:
+        await run_phase0_spec_formalization(self)
 
     async def _run_phase1_grounding_and_brainstorm(self) -> None:
         await run_phase1_grounding_and_brainstorm(self)
