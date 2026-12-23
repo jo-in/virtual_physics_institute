@@ -6,11 +6,6 @@ const _nativeFetch = window.fetch.bind(window);
 let _loginPromise = null;
 let _authInstalled = false;
 
-const OVERLAY_STYLE =
-  "position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:9999;";
-const CARD_STYLE =
-  "background:var(--bg-card,#1b1f27);color:var(--text,#e6e6e6);padding:20px;border-radius:8px;min-width:320px;max-width:420px;";
-
 const SSO_MESSAGES = {
   denied: "Your account is not authorised for this application. Ask an administrator for access.",
   failed: "Sign-in did not complete. Please try again.",
@@ -35,14 +30,15 @@ export async function fetchAuthStatus() {
 /** SSO sign-in card. Never redirects automatically (a failing IdP round-trip must not loop). */
 export function promptForSsoLogin(loginUrl) {
   return new Promise((resolve) => {
-    const overlay = makeEl("div");
-    overlay.style.cssText = OVERLAY_STYLE;
-    const card = makeEl("div");
-    card.style.cssText = CARD_STYLE;
+    const overlay = makeEl("div", { className: "auth-overlay" });
+    const card = makeEl("div", { className: "auth-card" });
     card.append(makeEl("h3", {}, "Sign in required"));
     const reason = new URLSearchParams(window.location.search).get("login_error");
-    const note = makeEl("p", {}, SSO_MESSAGES[reason] || "Your session has ended or you are not signed in.");
-    note.style.cssText = reason ? "color:#f87171;font-size:13px;" : "font-size:13px;";
+    const note = makeEl(
+      "p",
+      { className: reason ? "auth-note-error" : "auth-note" },
+      SSO_MESSAGES[reason] || "Your session has ended or you are not signed in."
+    );
     const next = encodeURIComponent(window.location.pathname + window.location.hash);
     const link = makeEl("a", { href: `${loginUrl}?next=${next}`, className: "btn btn-primary" }, "Sign in with SSO");
     const cancel = makeEl("button", { type: "button", className: "btn btn-secondary" }, "Cancel");
@@ -50,8 +46,7 @@ export function promptForSsoLogin(loginUrl) {
       overlay.remove();
       resolve(false);
     });
-    const row = makeEl("div");
-    row.style.cssText = "display:flex;gap:8px;margin-top:12px;";
+    const row = makeEl("div", { className: "auth-actions" });
     row.append(link, cancel);
     card.append(note, row);
     overlay.append(card);
@@ -63,18 +58,21 @@ export function promptForSsoLogin(loginUrl) {
 /** Token form for deployments that use service tokens instead of SSO (exchanged for an opaque session). */
 export function promptForApiToken() {
   return new Promise((resolve) => {
-    const overlay = makeEl("div");
-    overlay.style.cssText = OVERLAY_STYLE;
-    const form = makeEl("form");
-    form.style.cssText = CARD_STYLE;
+    const overlay = makeEl("div", { className: "auth-overlay" });
+    const form = makeEl("form", { className: "auth-card" });
     form.append(makeEl("h3", {}, "API access token required"));
-    const input = makeEl("input", { id: "vpi-token-input", type: "password", autocomplete: "off" });
-    input.style.cssText = "width:100%;margin-bottom:10px;";
-    const err = makeEl("div", { id: "vpi-token-error" });
-    err.style.cssText = "color:#f87171;font-size:12px;min-height:16px;";
+    const input = makeEl("input", {
+      id: "vpi-token-input",
+      type: "password",
+      autocomplete: "off",
+      className: "auth-input",
+    });
+    const err = makeEl("div", { id: "vpi-token-error", className: "auth-note-error" });
     const submit = makeEl("button", { type: "submit", className: "btn btn-primary" }, "Sign in");
     const cancel = makeEl("button", { type: "button", className: "btn btn-secondary", id: "vpi-token-cancel" }, "Cancel");
-    form.append(input, err, submit, cancel);
+    const row = makeEl("div", { className: "auth-actions" });
+    row.append(submit, cancel);
+    form.append(input, err, row);
     overlay.append(form);
     document.body.appendChild(overlay);
     input.focus();
@@ -105,25 +103,58 @@ async function promptForLogin() {
   return promptForApiToken();
 }
 
+export async function apiFetch(input, init) {
+  const resp = await _nativeFetch(input, init);
+  const url = typeof input === "string" ? input : input.url;
+  if (resp.status === 401 && url.startsWith("/api/") && !url.startsWith("/api/auth/")) {
+    _loginPromise = _loginPromise || promptForLogin().finally(() => (_loginPromise = null));
+    if (await _loginPromise) return _nativeFetch(input, init);
+  }
+  return resp;
+}
+
+export async function downloadAuthenticatedFile(url, filename) {
+  const resp = await apiFetch(url);
+  if (!resp.ok) {
+    throw new Error(`Download failed (HTTP ${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename || "report.md";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
 export function installAuthFetch() {
   if (_authInstalled) return;
   _authInstalled = true;
-  window.fetch = async (input, init) => {
-    const resp = await _nativeFetch(input, init);
-    const url = typeof input === "string" ? input : input.url;
-    if (resp.status === 401 && url.startsWith("/api/") && !url.startsWith("/api/auth/")) {
-      _loginPromise = _loginPromise || promptForLogin().finally(() => (_loginPromise = null));
-      if (await _loginPromise) return _nativeFetch(input, init);
-    }
-    return resp;
-  };
+  window.fetch = (input, init) => apiFetch(input, init);
 }
 
-/** Show a "Sign out" button when the deployment requires authentication and the user is signed in. */
+/** Show a "Sign out" button and gate admin-only UI controls based on auth status. */
 export async function initAuthControls() {
+  const status = await fetchAuthStatus();
+  state.isAdmin = !(status && status.auth_required && status.role !== "admin");
+  if (!state.isAdmin) {
+    for (const id of [
+      "btn-toggle-add-researcher",
+      "btn-restore-roster",
+      "btn-toggle-new-project",
+      "library-add-toolbar",
+    ]) {
+      const el = document.getElementById(id);
+      if (el) el.classList.add("hidden");
+    }
+  }
   const btn = document.getElementById("signout-btn");
   if (!btn) return;
-  const status = await fetchAuthStatus();
   if (!status || !status.auth_required || !status.authenticated || !status.user_id) return;
   btn.title = `Signed in as ${status.user_id} (${status.role}). Click to sign out.`;
   btn.classList.remove("hidden");
@@ -136,7 +167,8 @@ export async function initAuthControls() {
 export async function refreshCompressedBlackboard() {
   if (!state.sessionId) return;
   try {
-    const resp = await fetch(`/api/sessions/${state.sessionId}`);
+    const resp = await apiFetch(`/api/sessions/${state.sessionId}`);
+    if (!resp.ok) return;
     const snap = await resp.json();
     const el = document.getElementById("compressed-preview");
     if (el) {
@@ -149,7 +181,8 @@ export async function refreshSavedSessionsList() {
   try {
     const params = new URLSearchParams({ limit: "25" });
     if (state.activeProjectId) params.set("project_id", state.activeProjectId);
-    const resp = await fetch(`/api/sessions?${params.toString()}`);
+    const resp = await apiFetch(`/api/sessions?${params.toString()}`);
+    if (!resp.ok) return;
     const data = await resp.json();
     const list = data.sessions || [];
     state.savedSessions = list;

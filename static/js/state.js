@@ -58,6 +58,7 @@ export const TILE_META = [
 export const state = {
   projects: [],
   activeProjectId: null,
+  isAdmin: true,
   decorrelationPresets: {},
   provers: {},
   savedSessions: [],
@@ -72,6 +73,7 @@ export const state = {
   arxivFetchError: null,
   proposals: {},
   critiques: [],
+  auditFlags: [],
   leaderboard: [],
   winningProposalId: null,
   enablePhase0Spec: false,
@@ -171,16 +173,20 @@ export function renderProjectsList() {
           <div class="subtitle project-excerpt">${escapeHtml(p.core_question)}</div>
         </div>
         <div class="row-inline" style="gap:8px;align-items:center;flex-shrink:0;">
-          <select class="project-search-select" data-project-search-mode="${escapeHtml(p.project_id)}" aria-label="Default search strategy for ${escapeHtml(p.title)}">
+          ${
+            state.isAdmin
+              ? `<select class="project-search-select" data-project-search-mode="${escapeHtml(p.project_id)}" aria-label="Default search strategy for ${escapeHtml(p.title)}">
             ${optsHtml}
-          </select>
+          </select>`
+              : `<span class="badge">${escapeHtml(formatSearchMode(mode))}</span>`
+          }
           ${
             active
               ? ""
               : `<button type="button" class="btn btn-secondary" data-switch-project="${escapeHtml(p.project_id)}">Open →</button>`
           }
           ${
-            p.is_default
+            p.is_default || !state.isAdmin
               ? ""
               : `<button type="button" class="btn btn-ghost btn-sm"
                   data-delete-project="${escapeHtml(p.project_id)}"
@@ -203,10 +209,12 @@ export function escapeHtml(val) {
     .replace(/'/g, "&#39;");
 }
 
-/* Only http(s) URLs may reach an href; anything else (e.g. `javascript:`) becomes an inert "#". */
+/* Only http(s) URLs may reach an href; anything else (e.g. `javascript:` or control chars) becomes "#". */
 export function safeHttpUrl(val) {
+  const raw = String(val ?? "").trim();
+  if (!raw || /[\u0000-\u001F\u007F]/.test(raw)) return "#";
   try {
-    const u = new URL(String(val ?? ""), window.location.origin);
+    const u = new URL(raw, window.location.origin);
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : "#";
   } catch (_) {
     return "#";
@@ -262,10 +270,12 @@ export function formatInlineMd(str) {
 export function renderMarkdownToHtml(md) {
   if (!md) return "";
   const mathBlocks = [];
+  const sentinel = `VPIMATH${Math.random().toString(36).slice(2, 10)}X`;
+  const tokenExactRe = new RegExp(`^${sentinel}(\\d+)$`);
   const text = md.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => {
-    const token = `@@MATHBLOCK_${mathBlocks.length}@@`;
+    const token = `${sentinel}${mathBlocks.length}`;
     mathBlocks.push(`<div class="ansatz-box">$$${escapeHtml(expr)}$$</div>`);
-    return token;
+    return `\n${token}\n`;
   });
 
   const lines = text.split("\n");
@@ -281,7 +291,7 @@ export function renderMarkdownToHtml(md) {
       }
       continue;
     }
-    if (line.startsWith("@@MATHBLOCK_")) {
+    if (tokenExactRe.test(line)) {
       if (inList) {
         out.push("</ul>");
         inList = false;
@@ -314,7 +324,7 @@ export function renderMarkdownToHtml(md) {
 
   let html = out.join("\n");
   mathBlocks.forEach((block, idx) => {
-    html = html.replace(`@@MATHBLOCK_${idx}@@`, block);
+    html = html.replace(`${sentinel}${idx}`, () => block);
   });
   return html;
 }

@@ -234,7 +234,7 @@ export function buildAgentOverrideMatrix() {
           <input id="ovr-model-${prof.agent_id}" type="text" placeholder="model id" />
         </div>
         <input id="ovr-base-${prof.agent_id}" type="url" class="ovr-base hidden" maxlength="512" placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" />
-        <input id="ovr-key-${prof.agent_id}" type="password" placeholder="Optional per-agent API key" />
+        <input id="ovr-key-${escapeHtml(prof.agent_id)}" type="password" autocomplete="new-password" placeholder="Optional per-agent API key" />
       </div>`
     )
     .join("");
@@ -338,7 +338,7 @@ export function renderAgentRoster() {
   const container = document.getElementById("agent-roster");
   if (!container) return;
   container.innerHTML = "";
-  const canModify = !state.sessionId || state.phase === "idle" || state.phase === "completed";
+  const canModify = state.isAdmin && (!state.sessionId || state.phase === "idle" || state.phase === "completed");
   Object.values(state.agents).forEach((ag) => {
     const prof = ag.profile;
     const maxC = ag.max_calls || state.budgetPerAgent || 25;
@@ -465,16 +465,20 @@ export function renderArxivList() {
     .map((p) => {
       const authorsText = Array.isArray(p.authors) && p.authors.length ? p.authors.join(", ") : "";
       const metaLine = [authorsText, p.published].filter(Boolean).join(" · ");
-      const canRemove = Boolean(p.reference_id || state.sessionId);
+      const canRemove = p.reference_id ? state.isAdmin : Boolean(state.sessionId);
       const canExtract = isArxivReference(p);
       const isOpen = Boolean(p.reference_id && state.openExtractions[p.reference_id]);
       const extractBtns = canExtract
         ? `<button type="button" class="btn btn-ghost btn-sm"
             data-inspect-extraction="${escapeHtml(p.reference_id)}"
-            title="Inspect extracted LaTeX equations and conventions">${isOpen ? "▾ Hide Equations" : "📐 Equations"}</button>
+            title="Inspect extracted LaTeX equations and conventions">${isOpen ? "▾ Hide Equations" : "📐 Equations"}</button>${
+            state.isAdmin
+              ? `
            <button type="button" class="btn btn-ghost btn-sm"
             data-extract-latex="${escapeHtml(p.reference_id)}"
             title="Fetch and extract LaTeX equations from arXiv source">↻ Extract LaTeX</button>`
+              : ""
+          }`
         : "";
       const removeBtn = canRemove
         ? `<button type="button" class="btn btn-ghost btn-sm"

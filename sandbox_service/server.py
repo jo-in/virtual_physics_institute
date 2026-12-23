@@ -13,11 +13,12 @@ import signal
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from starlette.applications import Starlette
@@ -27,7 +28,7 @@ from starlette.routing import Route
 
 from backend.provers.cadabra_prover import run_cadabra_verification
 from backend.provers.lean4_prover import run_lean4_verification
-from backend.provers.sandbox import is_native_verifier_request
+from backend.provers.sandbox import is_native_verifier_request, mark_sandbox_server_process
 from backend.provers.suite import detect_prover_toolchains
 from backend.provers.sympy_prover import run_sympy_check
 
@@ -39,9 +40,21 @@ MAX_CODE_CHARS = 40_000
 _AUTH_TOKEN: bytes | None = None
 _ACTIVE_REQUESTS = 0
 _ACTIVE_NATIVE_REQUESTS = 0
+_CONCURRENCY_LOCK = threading.Lock()
 _TOTAL_REQUESTS = 0
 _MAX_REQUESTS_THRESHOLD = 0
 _DRAINING = False
+
+
+def _parse_int_env(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %d", name, raw, default)
+        return default
 
 
 def _apply_prctl_dumpable() -> None:
@@ -51,16 +64,27 @@ def _apply_prctl_dumpable() -> None:
             import ctypes
 
             libc = ctypes.CDLL("libc.so.6")
-            PR_SET_DUMPABLE = 19
-            libc.prctl(PR_SET_DUMPABLE, 0)
+            PR_SET_DUMPABLE = 4
+            libc.prctl.argtypes = [
+                ctypes.c_int,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+            ]
+            libc.prctl.restype = ctypes.c_int
+            rc = libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+            if rc != 0:
+                logger.warning("prctl(PR_SET_DUMPABLE, 0) returned non-zero status: %d", rc)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
+            logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
 
 
 def _init_security_and_auth() -> None:
     """Initialize security sandbox flags and read/scrub token from environment."""
     global _AUTH_TOKEN, _MAX_REQUESTS_THRESHOLD
 
+    mark_sandbox_server_process(True)
     os.environ["VPI_VERIFIER_MODE"] = "subprocess"
     _apply_prctl_dumpable()
 
@@ -86,14 +110,24 @@ def _init_security_and_auth() -> None:
 
     tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip()
     tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip()
+    tls_ca = os.environ.get("VPI_SANDBOX_TLS_CLIENT_CA_FILE", "").strip()
     allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
+
+    if bool(tls_cert) != bool(tls_key):
+        raise RuntimeError(
+            "Both VPI_SANDBOX_TLS_CERT_FILE and VPI_SANDBOX_TLS_KEY_FILE must be set together."
+        )
+    if tls_ca and not (tls_cert and tls_key):
+        raise RuntimeError(
+            "VPI_SANDBOX_TLS_CLIENT_CA_FILE requires VPI_SANDBOX_TLS_CERT_FILE and VPI_SANDBOX_TLS_KEY_FILE."
+        )
 
     if is_prod and not (tls_cert and tls_key) and not allow_insecure:
         raise RuntimeError(
             "TLS is required for sandbox service in production unless VPI_ALLOW_INSECURE_VERIFIER_URL=1."
         )
 
-    max_reqs = int(os.environ.get("VPI_SANDBOX_MAX_REQUESTS", "0"))
+    max_reqs = _parse_int_env("VPI_SANDBOX_MAX_REQUESTS", 0, minimum=0)
     if max_reqs > 0:
         # +/- 10% jitter
         _MAX_REQUESTS_THRESHOLD = int(max_reqs * random.uniform(0.9, 1.1))  # nosec B311
@@ -127,7 +161,7 @@ async def toolchains_endpoint(request: Request) -> Response:
     if not _check_auth(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
-    tcs = detect_prover_toolchains()
+    tcs = await asyncio.to_thread(detect_prover_toolchains)
     clean_tcs = {}
     for name, spec in tcs.items():
         entry = dict(spec)
@@ -171,51 +205,57 @@ async def verify_endpoint(request: Request) -> Response:
     except Exception as exc:
         return JSONResponse({"error": f"Invalid verification request: {exc}"}, status_code=400)
 
-    max_concurrent = int(os.environ.get("VPI_SANDBOX_MAX_CONCURRENT", "4"))
-    max_concurrent_native = int(os.environ.get("VPI_SANDBOX_MAX_CONCURRENT_NATIVE", "1"))
+    max_concurrent = _parse_int_env("VPI_SANDBOX_MAX_CONCURRENT", 4, minimum=1)
+    max_concurrent_native = _parse_int_env("VPI_SANDBOX_MAX_CONCURRENT_NATIVE", 1, minimum=1)
 
     is_native = is_native_verifier_request(req.prover, req.code)
 
-    # Atomic counter check (no await between check and increment)
-    if is_native:
-        if _ACTIVE_NATIVE_REQUESTS >= max_concurrent_native:
-            return JSONResponse(
-                {"error": "Sandbox saturated (native)"},
-                status_code=503,
-                headers={"Retry-After": "1"},
-            )
-        _ACTIVE_NATIVE_REQUESTS += 1
-    else:
+    # Atomic counter check (native requests also count against total concurrency cap)
+    with _CONCURRENCY_LOCK:
         if _ACTIVE_REQUESTS >= max_concurrent:
             return JSONResponse(
                 {"error": "Sandbox saturated"},
                 status_code=503,
                 headers={"Retry-After": "1"},
             )
+        if is_native and _ACTIVE_NATIVE_REQUESTS >= max_concurrent_native:
+            return JSONResponse(
+                {"error": "Sandbox saturated (native)"},
+                status_code=503,
+                headers={"Retry-After": "1"},
+            )
         _ACTIVE_REQUESTS += 1
+        if is_native:
+            _ACTIVE_NATIVE_REQUESTS += 1
+        _TOTAL_REQUESTS += 1
 
-    _TOTAL_REQUESTS += 1
     req_id = uuid.uuid4().hex[:8]
     code_sha = hashlib.sha256(req.code.encode("utf-8")).hexdigest()[:16]
     started = time.perf_counter()
 
+    def _run_in_worker() -> Any:
+        global _ACTIVE_REQUESTS, _ACTIVE_NATIVE_REQUESTS
+        try:
+            if req.prover == "sympy":
+                return run_sympy_check(
+                    req.code,
+                    timeout_seconds=req.timeout_seconds,
+                    require_assertion=req.require_assertion,
+                )
+            if req.prover == "cadabra2":
+                return run_cadabra_verification(req.code, timeout_seconds=req.timeout_seconds)
+            if req.prover == "lean4":
+                return run_lean4_verification(req.code, timeout_seconds=req.timeout_seconds)
+            return None
+        finally:
+            with _CONCURRENCY_LOCK:
+                _ACTIVE_REQUESTS = max(0, _ACTIVE_REQUESTS - 1)
+                if is_native:
+                    _ACTIVE_NATIVE_REQUESTS = max(0, _ACTIVE_NATIVE_REQUESTS - 1)
+
     try:
-        if req.prover == "sympy":
-            result = await asyncio.to_thread(
-                run_sympy_check,
-                req.code,
-                timeout_seconds=req.timeout_seconds,
-                require_assertion=req.require_assertion,
-            )
-        elif req.prover == "cadabra2":
-            result = await asyncio.to_thread(
-                run_cadabra_verification, req.code, timeout_seconds=req.timeout_seconds
-            )
-        elif req.prover == "lean4":
-            result = await asyncio.to_thread(
-                run_lean4_verification, req.code, timeout_seconds=req.timeout_seconds
-            )
-        else:
+        result = await asyncio.to_thread(_run_in_worker)
+        if result is None:
             return JSONResponse({"error": f"Unsupported prover: {req.prover}"}, status_code=400)
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -244,11 +284,6 @@ async def verify_endpoint(request: Request) -> Response:
         )
         return JSONResponse({"error": "Internal sandbox error"}, status_code=500)
     finally:
-        if is_native:
-            _ACTIVE_NATIVE_REQUESTS -= 1
-        else:
-            _ACTIVE_REQUESTS -= 1
-
         if _MAX_REQUESTS_THRESHOLD > 0 and _TOTAL_REQUESTS >= _MAX_REQUESTS_THRESHOLD and not _DRAINING:
             logger.info(
                 "Sandbox request threshold reached (%d/%d); initiating graceful self-recycle",
@@ -318,8 +353,8 @@ async def serve() -> None:
     import sympy  # type: ignore[import-untyped] # noqa: F401
 
     host = os.environ.get("VPI_SANDBOX_HOST", "0.0.0.0")  # nosec B104
-    port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
-    health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
+    port = _parse_int_env("VPI_SANDBOX_PORT", 8091, minimum=1)
+    health_port = _parse_int_env("VPI_SANDBOX_HEALTH_PORT", 8092, minimum=1)
 
     tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip() or None
     tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip() or None
@@ -339,10 +374,24 @@ async def serve() -> None:
         ssl_ca_certs=tls_ca,
         ssl_cert_reqs=ssl_cert_reqs,
         ssl_version=ssl.PROTOCOL_TLS_SERVER,
+        ssl_ciphers="ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM",
         timeout_graceful_shutdown=35,
         access_log=False,
     )
+    main_config.load()
+    if main_config.ssl is not None:
+        main_config.ssl.minimum_version = ssl.TLSVersion.TLSv1_2
     main_server = uvicorn.Server(main_config)
+
+    # Mark draining immediately on external SIGTERM/SIGINT so readiness flips to 503 right away.
+    orig_handle_exit = main_server.handle_exit
+
+    def _draining_handle_exit(sig: int, frame: Any) -> None:
+        global _DRAINING
+        _DRAINING = True
+        orig_handle_exit(sig, frame)
+
+    main_server.handle_exit = _draining_handle_exit  # type: ignore[method-assign]
 
     health_config = uvicorn.Config(
         health_app,
@@ -356,18 +405,20 @@ async def serve() -> None:
     # Health server should not install signal handlers
     health_server.install_signal_handlers = lambda: None  # type: ignore[attr-defined]
 
-    async def run_health_supervised() -> None:
-        # Wait a moment for main server to start first
-        await asyncio.sleep(0.1)
-        await health_server.serve()
-
-    async def watch_main_exit() -> None:
-        while not main_server.should_exit:
-            await asyncio.sleep(0.5)
+    main_task = asyncio.create_task(main_server.serve())
+    health_task: asyncio.Task[None] | None = None
+    try:
+        while not main_server.started and not main_task.done():
+            await asyncio.sleep(0.05)
+        if main_task.done():
+            await main_task
+            return
+        health_task = asyncio.create_task(health_server.serve())
+        await main_task
+    finally:
         health_server.should_exit = True
-
-    await asyncio.gather(
-        main_server.serve(),
-        run_health_supervised(),
-        watch_main_exit(),
-    )
+        if health_task is not None:
+            try:
+                await asyncio.wait_for(health_task, timeout=6.0)
+            except Exception:  # noqa: BLE001
+                health_task.cancel()

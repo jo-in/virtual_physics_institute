@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import io
 import logging
 import os
 import shutil
@@ -11,6 +12,7 @@ import subprocess  # nosec B404
 import sys
 import tempfile
 import time
+import tokenize
 import uuid
 from pathlib import Path
 from typing import TypeVar, cast
@@ -73,6 +75,8 @@ FORBIDDEN_SUBMODULES = frozenset(
         "numpy.f2py",
         "numpy.ctypeslib",
         "numpy.testing",
+        "sympy.external",
+        "sympy.external.importtools",
     }
 )
 
@@ -106,6 +110,11 @@ FORBIDDEN_NAMES = {
     "parse_expr",
     "parse_latex",
     "parse_mathematica",
+    "eval_expr",
+    "var",
+    "importtools",
+    "import_module",
+    "external",
     "lambdify",
     "autowrap",
     "ufuncify",
@@ -215,6 +224,31 @@ def get_sympy_python() -> str:
     return sys.executable
 
 
+def _check_ascii_identifier(ident: str | None) -> None:
+    if ident and not ident.isascii():
+        raise UnsafeVerificationCodeError(
+            f"Non-ASCII identifier '{ident}' is disallowed in verification scripts."
+        )
+
+
+def _check_dotted_module_path(dotted: str) -> None:
+    """Validate every segment and prefix of a dotted module/import path."""
+    _check_ascii_identifier(dotted)
+    parts = [p for p in dotted.split(".") if p]
+    for idx, seg in enumerate(parts):
+        if seg.startswith("__"):
+            raise UnsafeVerificationCodeError(f"Dunder module segment '{seg}' is disallowed.")
+        if seg in FORBIDDEN_NAMES:
+            raise UnsafeVerificationCodeError(
+                f"Forbidden module segment '{seg}' in '{dotted}' (string evaluation / file / OS access)."
+            )
+        prefix = ".".join(parts[: idx + 1])
+        if prefix in FORBIDDEN_SUBMODULES:
+            raise UnsafeVerificationCodeError(
+                f"Disallowed submodule import '{dotted}' (file/dataset/native/external I/O blocked)."
+            )
+
+
 def validate_verification_ast(code: str, require_assertion: bool = False) -> None:
     """Parse and validate Python verification code before subprocess execution.
 
@@ -224,52 +258,56 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
     if not code or not code.strip():
         raise UnsafeVerificationCodeError("Verification script is empty.")
 
+    # Reject non-ASCII identifiers before Python's parser NFKC-normalizes them (e.g. `import ｓｙｍｐｙ`).
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+            if tok.type == tokenize.NAME and not tok.string.isascii():
+                raise UnsafeVerificationCodeError(
+                    f"Non-ASCII identifier '{tok.string}' is disallowed in verification scripts."
+                )
+    except tokenize.TokenError:
+        pass
+
     try:
         tree = ast.parse(code, mode="exec")
     except SyntaxError as exc:
         raise UnsafeVerificationCodeError(f"SyntaxError in verification script: {exc}") from exc
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _check_ascii_identifier(node.name)
+        elif isinstance(node, ast.arg):
+            _check_ascii_identifier(node.arg)
+        elif isinstance(node, ast.keyword):
+            _check_ascii_identifier(node.arg)
+        elif isinstance(node, ast.Import):
             for alias in node.names:
+                _check_ascii_identifier(alias.name)
+                _check_ascii_identifier(alias.asname)
                 root = alias.name.split(".")[0]
                 if root not in ALLOWED_MODULES:
                     raise UnsafeVerificationCodeError(
                         f"Disallowed import '{alias.name}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
                     )
-                if any(
-                    alias.name == bad or alias.name.startswith(bad + ".")
-                    for bad in FORBIDDEN_SUBMODULES
-                ):
-                    raise UnsafeVerificationCodeError(
-                        f"Disallowed submodule import '{alias.name}' (file/dataset/native I/O blocked)."
-                    )
+                _check_dotted_module_path(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 raise UnsafeVerificationCodeError("Relative imports are disallowed.")
             mod_name = node.module or ""
+            _check_ascii_identifier(mod_name)
             root = mod_name.split(".")[0]
             if root not in ALLOWED_MODULES:
                 raise UnsafeVerificationCodeError(
                     f"Disallowed import from '{node.module}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
                 )
-            if any(
-                mod_name == bad or mod_name.startswith(bad + ".")
-                for bad in FORBIDDEN_SUBMODULES
-            ):
-                raise UnsafeVerificationCodeError(
-                    f"Disallowed submodule import from '{mod_name}' (file/dataset/native I/O blocked)."
-                )
+            _check_dotted_module_path(mod_name)
             for alias in node.names:
+                _check_ascii_identifier(alias.name)
+                _check_ascii_identifier(alias.asname)
                 qualified = f"{mod_name}.{alias.name}" if mod_name else alias.name
-                if alias.name in FORBIDDEN_NAMES or any(
-                    qualified == bad or qualified.startswith(bad + ".")
-                    for bad in FORBIDDEN_SUBMODULES
-                ):
-                    raise UnsafeVerificationCodeError(
-                        f"Forbidden import '{alias.name}' (string evaluation / file / OS access)."
-                    )
+                _check_dotted_module_path(qualified)
         elif isinstance(node, ast.Attribute):
+            _check_ascii_identifier(node.attr)
             if node.attr.startswith("__"):
                 raise UnsafeVerificationCodeError(
                     f"Dunder attribute access '{node.attr}' is disallowed."
@@ -288,6 +326,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 "`BaseException`, `AssertionError`) are disallowed: they can hide a failed assertion."
             )
         elif isinstance(node, ast.Name):
+            _check_ascii_identifier(node.id)
             if (
                 node.id in FORBIDDEN_BUILTINS
                 or node.id in FORBIDDEN_NAMES
@@ -508,7 +547,7 @@ def count_meaningful_assertions(code: str) -> int:
 # Runs inside the child interpreter (`python -I -B -c RUNNER <cpu_s> <mem_bytes>`), reading the
 # already AST-validated script from stdin.
 _SANDBOX_RUNNER = r'''
-import ast, os, re, sys
+import ast, os, re, sys, unicodedata
 
 try:
     import resource
@@ -556,9 +595,13 @@ def _setup_sandbox():
     _blocked_prefixes = _BLOCKED_PREFIXES
     _write_flags = _WRITE_FLAGS
     _allowed_roots = frozenset({"sympy", "math", "cmath", "fractions", "decimal", "numpy", "scipy", "mpmath", "itertools", "functools"})
-    _forbidden_submodules = frozenset({"scipy.io", "scipy.datasets", "numpy.f2py", "numpy.ctypeslib", "numpy.testing"})
+    _forbidden_submodules = frozenset({
+        "scipy.io", "scipy.datasets", "numpy.f2py", "numpy.ctypeslib", "numpy.testing",
+        "sympy.external", "sympy.external.importtools",
+    })
     _raw_builtins = __builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__
     _orig_import = _raw_builtins.get("__import__")
+    _sympy_guard_state = {"installed": False}
 
     def _under_allowed(path):
         try:
@@ -596,17 +639,25 @@ def _setup_sandbox():
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level != 0:
             raise PermissionError("sandbox: relative imports are blocked")
-        root = name.split(".")[0]
+        norm_name = unicodedata.normalize("NFKC", name)
+        root = norm_name.split(".")[0]
         if root not in _allowed_roots:
             raise PermissionError(f"sandbox: import of '{name}' is blocked")
-        if any(name == bad or name.startswith(bad + ".") for bad in _forbidden_submodules):
+        if any(norm_name == bad or norm_name.startswith(bad + ".") for bad in _forbidden_submodules):
             raise PermissionError(f"sandbox: submodule import '{name}' is blocked")
         if fromlist:
             for item in fromlist:
-                qual = f"{name}.{item}"
+                norm_item = unicodedata.normalize("NFKC", item)
+                qual = f"{norm_name}.{norm_item}"
                 if any(qual == bad or qual.startswith(bad + ".") for bad in _forbidden_submodules):
                     raise PermissionError(f"sandbox: submodule import '{qual}' is blocked")
-        return _orig_import(name, globals, locals, fromlist, level)
+        mod = _orig_import(norm_name, globals, locals, fromlist, level)
+        if root == "sympy" and not _sympy_guard_state["installed"]:
+            _sympy_guard_state["installed"] = True
+            _sp_mod = _orig_import("sympy", None, None, (), 0)
+            _sp_parser_mod = _orig_import("sympy.parsing.sympy_parser", None, None, ("eval_expr",), 0)
+            _setup_sympy_eval_guard(_sp_mod, _sp_parser_mod, _restricted)
+        return mod
 
     _allowed_names = (
         "print", "range", "len", "abs", "sum", "min", "max", "round", "pow", "divmod",
@@ -741,12 +792,6 @@ def _setup_sympy_eval_guard(_sp, _sp_parser, _restricted_builtins):
     _sp_parser.eval_expr = _guarded_eval_expr
 
 
-if "sympy" in _code:
-    import sympy as _sp
-    import sympy.parsing.sympy_parser as _sp_parser
-    _setup_sympy_eval_guard(_sp, _sp_parser, _RESTRICTED_BUILTINS)
-
-
 def _make_exec_namespace():
     return {
         "__name__": "__main__",
@@ -756,7 +801,7 @@ def _make_exec_namespace():
 
 _ns = _make_exec_namespace()
 for _g in list(globals().keys()):
-    if _g.startswith("_") and _g not in ("_code", "_ns", "_sp", "_sp_parser"):
+    if _g.startswith("_") and _g not in ("_code", "_ns", "_setup_sympy_eval_guard"):
         globals().pop(_g, None)
 
 try:
@@ -772,6 +817,17 @@ _SANDBOX_MEMORY_BYTES = 2 * 1024**3
 DEFAULT_VERIFIER_IMAGE = "vpi-verifier:latest"
 # Container-private ephemeral tmpfs mount (not a host /tmp file).
 _CONTAINER_TMPFS_SPEC = "/tmp:rw,noexec,nosuid,size=64m"  # nosec B108
+_INTERNAL_SANDBOX_SERVER = False
+
+
+def mark_sandbox_server_process(enabled: bool = True) -> None:
+    """Mark the current process as the dedicated `vpi-sandbox` HTTP service."""
+    global _INTERNAL_SANDBOX_SERVER
+    _INTERNAL_SANDBOX_SERVER = enabled
+
+
+def _is_sandbox_server_process() -> bool:
+    return _INTERNAL_SANDBOX_SERVER
 
 
 def _is_production() -> bool:
@@ -781,11 +837,16 @@ def _is_production() -> bool:
 def is_native_verifier_request(prover: str, code: str) -> bool:
     """Return True if this verification request will execute a native binary (vs SymPy bridge)."""
     if prover == "cadabra2":
-        from .cadabra_prover import _BRIDGE_ONLY_DIRECTIVES, _resolve_cadabra_binary
+        from .cadabra_prover import (
+            _BRIDGE_ONLY_DIRECTIVES,
+            _resolve_cadabra_binary,
+            _strip_cadabra_comments,
+        )
 
         resolver = resolve_verifier_hook("_resolve_cadabra_binary", _resolve_cadabra_binary)
         cdb_bin = resolver()
-        has_bridge = any(d in code for d in _BRIDGE_ONLY_DIRECTIVES)
+        uncommented = _strip_cadabra_comments(code)
+        has_bridge = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
         return bool(cdb_bin and not has_bridge)
     if prover == "lean4":
         from .lean4_prover import _resolve_lean4_binary
@@ -798,6 +859,8 @@ def is_native_verifier_request(prover: str, code: str) -> bool:
 
 def get_verifier_mode() -> str:
     """Return active verification isolation mode: `subprocess`, `remote`, or `container`."""
+    if _is_sandbox_server_process():
+        return "subprocess"
     raw = os.environ.get("VPI_VERIFIER_MODE", "").strip().lower()
     is_prod = _is_production()
     require_container = os.environ.get("VPI_REQUIRE_CONTAINER_SANDBOX", "").strip().lower() in {
@@ -880,12 +943,21 @@ def validate_verifier_settings() -> None:
             )
 
     if mode == "remote":
+        from urllib.parse import urlparse
+
         url = get_verifier_url()
         if not url:
             raise RuntimeError("VPI_VERIFIER_MODE=remote requires VPI_VERIFIER_URL to be set.")
-        if not (url.startswith("http://") or url.startswith("https://")):
-            raise RuntimeError(f"VPI_VERIFIER_URL must start with http:// or https:// (got {url!r})")
-        if "@" in url:
+        try:
+            parsed_url = urlparse(url)
+            _ = parsed_url.port
+        except ValueError as exc:
+            raise RuntimeError(f"VPI_VERIFIER_URL is malformed: {exc}") from exc
+        if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
+            raise RuntimeError(
+                f"VPI_VERIFIER_URL must be a valid http:// or https:// URL with a hostname (got {url!r})"
+            )
+        if parsed_url.username or parsed_url.password or "@" in url:
             raise RuntimeError("VPI_VERIFIER_URL must not contain embedded credentials.")
 
         if is_prod:
@@ -983,6 +1055,7 @@ def _run_container_contained(
     pids_limit: int = 64,
     readonly_workdir: bool = False,
     extra_mounts: list[tuple[str, str, str]] | None = None,
+    max_output_bytes: int = 64 * 1024,
 ) -> subprocess.CompletedProcess[str]:
     runtime_fn = resolve_verifier_hook("_resolve_container_runtime", _resolve_container_runtime)
     runtime = runtime_fn()
@@ -1001,17 +1074,15 @@ def _run_container_contained(
         container_name=cname,
         extra_mounts=extra_mounts,
     )
-    # Hardened rootless/no-network container CLI invocation (bandit B603).
+    bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)
     try:
-        return subprocess.run(  # nosec B603
+        return bounded_runner(
             argv,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
+            input_text=stdin_text,
+            timeout_seconds=timeout_seconds,
+            max_output_bytes=max_output_bytes,
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, SandboxOutputLimitError):
         try:
             subprocess.run(  # nosec B603
                 [runtime, "rm", "-f", cname],
@@ -1051,6 +1122,13 @@ try:
     ):
         try:
             resource.setrlimit(_which, (_val, _val))
+        except (ValueError, OSError):
+            pass
+    if hasattr(resource, "RLIMIT_NPROC") and sys.platform.startswith("linux"):
+        try:
+            _cur_soft, _cur_hard = resource.getrlimit(resource.RLIMIT_NPROC)
+            _nproc = 64 if _cur_hard == resource.RLIM_INFINITY else min(64, _cur_hard)
+            resource.setrlimit(resource.RLIMIT_NPROC, (_nproc, _nproc))
         except (ValueError, OSError):
             pass
     if _mem > 0 and sys.platform.startswith("linux"):
@@ -1096,7 +1174,7 @@ def _run_bounded_subprocess(
     env: dict[str, str] | None = None,
     max_output_bytes: int = 64 * 1024,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a subprocess with bounded stdout/stderr and process group termination on timeout or limit."""
+    """Run a subprocess with bounded binary chunk reads and process group termination on timeout or limit."""
     import signal
     import threading
 
@@ -1106,15 +1184,16 @@ def _run_bounded_subprocess(
         stdin=subprocess.PIPE if input_text is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=False,
         cwd=cwd,
         env=env,
         start_new_session=is_posix,
     )
 
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
     limit_exceeded = threading.Event()
+    _CHUNK_SIZE = 4096
 
     def _kill_proc_group() -> None:
         if is_posix:
@@ -1131,7 +1210,7 @@ def _run_bounded_subprocess(
     def _feed_stdin() -> None:
         if proc.stdin is not None and input_text is not None:
             try:
-                proc.stdin.write(input_text)
+                proc.stdin.write(input_text.encode("utf-8"))
                 proc.stdin.flush()
             except (BrokenPipeError, OSError):
                 pass
@@ -1141,20 +1220,21 @@ def _run_bounded_subprocess(
                 except (BrokenPipeError, OSError):
                     pass
 
-    def _read_stream(stream, chunks: list[str]) -> None:
+    def _read_stream(stream, chunks: list[bytes]) -> None:
         if stream is None:
             return
         total_bytes = 0
         try:
-            for line in iter(stream.readline, ""):
-                if limit_exceeded.is_set():
+            while not limit_exceeded.is_set():
+                chunk = stream.read(_CHUNK_SIZE)
+                if not chunk:
                     break
-                total_bytes += len(line.encode("utf-8", errors="replace"))
+                total_bytes += len(chunk)
                 if total_bytes > max_output_bytes:
                     limit_exceeded.set()
                     _kill_proc_group()
                     break
-                chunks.append(line)
+                chunks.append(chunk)
         except Exception:  # nosec B110
             pass
         finally:
@@ -1189,8 +1269,8 @@ def _run_bounded_subprocess(
     return subprocess.CompletedProcess(
         args=argv,
         returncode=proc.returncode,
-        stdout="".join(stdout_chunks),
-        stderr="".join(stderr_chunks),
+        stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+        stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
     )
 
 
@@ -1200,8 +1280,10 @@ def _run_native_contained(
     timeout_seconds: float,
     cwd: str,
     memory_bytes: int = _NATIVE_CADABRA_MEMORY_BYTES,
+    home_dir: str | None = None,
+    readonly_workdir: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a native prover binary (absolute path in `cmd[0]`) with scratch cwd, scrubbed env, and rlimits."""
+    """Run a native prover binary (absolute path in `cmd[0]`) with scratch cwd/HOME, scrubbed env, and rlimits."""
     if get_verifier_mode() == "remote":
         raise RemoteModeLocalExecutionError(
             "Local native execution is disallowed when VPI_VERIFIER_MODE=remote."
@@ -1222,6 +1304,10 @@ def _run_native_contained(
                     dest_dir = f"/work-input-{idx}"
                     extra_mounts.append((parent_real, dest_dir, "ro"))
                     inner_cmd.append(f"{dest_dir}/{basename}")
+                elif os.path.isdir(arg_real):
+                    dest_dir = f"/work-ro-{idx}"
+                    extra_mounts.append((arg_real, dest_dir, "ro"))
+                    inner_cmd.append(dest_dir)
                 else:
                     inner_cmd.append(arg)
             except Exception:  # noqa: BLE001
@@ -1230,20 +1316,16 @@ def _run_native_contained(
         container_runner = resolve_verifier_hook(
             "_run_container_contained", _run_container_contained
         )
+        run_kwargs: dict[str, object] = {
+            "timeout_seconds": timeout_seconds,
+            "workdir": cwd,
+            "memory_limit": f"{mem_gb}g",
+        }
+        if readonly_workdir:
+            run_kwargs["readonly_workdir"] = True
         if extra_mounts:
-            return container_runner(
-                inner_cmd,
-                timeout_seconds=timeout_seconds,
-                workdir=cwd,
-                memory_limit=f"{mem_gb}g",
-                extra_mounts=extra_mounts,
-            )
-        return container_runner(
-            inner_cmd,
-            timeout_seconds=timeout_seconds,
-            workdir=cwd,
-            memory_limit=f"{mem_gb}g",
-        )
+            run_kwargs["extra_mounts"] = extra_mounts
+        return container_runner(inner_cmd, **run_kwargs)  # type: ignore[arg-type]
 
     argv = [
         get_sympy_python(),
@@ -1261,7 +1343,7 @@ def _run_native_contained(
         argv,
         timeout_seconds=timeout_seconds,
         cwd=cwd,
-        env=_native_env(cmd[0], home_dir=cwd),
+        env=_native_env(cmd[0], home_dir=home_dir or cwd),
     )
 
 

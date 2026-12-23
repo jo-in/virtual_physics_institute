@@ -67,6 +67,7 @@ def checkpoint_fallback_template(
         "sympy_code": verif.get("code", ""),
         "cadabra_code": verif.get("cadabra_code", ""),
         "lean4_code": verif.get("lean4_code", ""),
+        "_from_parent_snapshot": True,
     }
 
 
@@ -153,11 +154,14 @@ async def _score_verified_branch(
 
 async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
     """Run remaining configured automated UCT MCTS rollouts before Phase 5 synthesis."""
-    session.generation += 1
     created = 0
     while session._can_run_more_mcts_rollouts():
+        if created == 0:
+            session.generation += 1
         node = await execute_single_mcts_rollout(session)
         if node is None:
+            if created == 0:
+                session.generation = max(1, session.generation - 1)
             break
         created += 1
         await session._pause()

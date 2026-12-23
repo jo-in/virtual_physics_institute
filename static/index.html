@@ -617,7 +617,7 @@
                   derivations, symmetry proofs, literature citations, and <strong>Appendix A: Executable Verification
                     Scripts</strong>.</li>
               </ul>
-              <p>Click <strong>Download Markdown (.md)</strong> to save the manuscript for archival or compilation.</p>
+              <p>Click <strong>⬇ Download Full .md Report</strong> to save the manuscript for archival or compilation.</p>
             </div>
 
             <!-- 10. Persistence & Resumption -->
@@ -786,7 +786,7 @@
                 <div class="row-inline">
                   <input id="model-input" type="text"
                     placeholder="Default model (e.g. claude-sonnet-5-6, gemini-2.5-pro, o3-mini)" />
-                  <input id="apikey-input" type="password"
+                  <input id="apikey-input" type="password" autocomplete="new-password"
                     placeholder="API Key (optional if set in env or local proxy)" />
                 </div>
                 <div id="baseurl-wrap" class="hidden">
@@ -892,7 +892,7 @@
           <div class="team-modal-stack">
             <div>
               <div class="row-between" style="margin-bottom:8px;align-items:center;">
-                <h3 style="font-size:14px;margin:0;">Researcher Roster &amp; Equal Call Quotas</h3>
+                <h3 style="font-size:14px;margin:0;">Researcher Roster &amp; Call Quotas</h3>
                 <div class="row-inline" style="gap:8px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-add-researcher">➕ Add
                     Researcher</button>
@@ -1107,7 +1107,7 @@
 
         <!-- 8. ARXIV LIBRARY MODAL -->
         <section class="modal-panel" data-modal="library">
-          <div class="library-toolbar">
+          <div id="library-add-toolbar" class="library-toolbar">
             <div>
               <strong>Add Reference Paper by URL</strong>
               <div class="subtitle">Paste an arXiv, DOI, or publisher URL — title, authors, date, and abstract are

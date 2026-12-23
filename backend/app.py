@@ -484,8 +484,17 @@ async def readiness_details(principal: CurrentPrincipal) -> JSONResponse:
     return JSONResponse(status_code=200 if db_ok else 503, content=payload)
 
 
+def _safe_storage_summary(principal: Principal | None) -> dict[str, Any]:
+    """Return full storage diagnostics for admins, and redacted backend-only info for non-admins."""
+    desc = STORE.describe()
+    if principal is not None and principal.is_admin:
+        return desc
+    return {"backend": desc.get("backend", "sqlite")}
+
+
 @api.get("/metrics")
-async def get_metrics() -> Response:
+async def get_metrics(principal: CurrentPrincipal) -> Response:
+    _require_admin(principal)
     if not metrics_enabled():
         raise HTTPException(status_code=404, detail="Metrics disabled")
     set_active_sessions(len(SESSIONS))
@@ -978,7 +987,7 @@ async def delete_session_paper(
 
 
 @api.get("/api/presets")
-async def get_presets() -> dict[str, Any]:
+async def get_presets(principal: CurrentPrincipal) -> dict[str, Any]:
     active_roster = (
         await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
         if STORE
@@ -1028,7 +1037,7 @@ async def get_presets() -> dict[str, Any]:
             for key, spec in DECORRELATION_PRESET_SPECS.items()
         },
         "provers": await asyncio.to_thread(detect_prover_toolchains),
-        "storage": STORE.describe(),
+        "storage": _safe_storage_summary(principal),
     }
 
 
@@ -1092,7 +1101,7 @@ async def get_storage(principal: CurrentPrincipal) -> dict[str, Any]:
         STORE.list_sessions, limit=100, owner_id=owner_filter
     )
     return {
-        "storage": STORE.describe(),
+        "storage": _safe_storage_summary(principal),
         "saved_sessions_count": len(saved_sessions),
     }
 
@@ -1108,7 +1117,7 @@ async def list_persisted_sessions(
         STORE.list_sessions, limit=limit, owner_id=owner_filter, project_id=project_id
     )
     return {
-        "storage": STORE.describe(),
+        "storage": _safe_storage_summary(principal),
         "sessions": sessions,
     }
 
@@ -1441,9 +1450,10 @@ async def stream_session_events(
     session_id: SessionIdPath,
     request: Request,
     principal: CurrentPrincipal,
+    after_seq: int = Query(default=0, ge=0),
 ) -> StreamingResponse:
     session = await _get_or_restore_session_async(session_id, principal)
-    last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
+    last_event_id = max(_parse_last_event_id(request.headers.get("last-event-id")), after_seq)
     pubsub = EVENT_PUBSUB
     if pubsub is not None:
         try:

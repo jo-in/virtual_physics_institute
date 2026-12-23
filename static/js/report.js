@@ -100,10 +100,10 @@ export function renderFinalReport() {
           Co-Authors: ${escapeHtml(r.contributors.join(", "))} ·
           Generations: ${r.generations_completed} ·
           Total Budgeted LLM Calls: ${r.total_llm_calls_used} ·
-          Final Check Status: <strong style="color:var(--verified)">${escapeHtml(statusLabel)}</strong>
+          Final Check Status: <span class="status-pill status-${escapeHtml(r.final_verification.status)}">${escapeHtml(statusLabel)}</span>
         </div>
       </div>
-      <a href="${downloadUrl}" class="btn btn-primary" style="text-decoration:none;">⬇ Download Full .md Report</a>
+      <button type="button" class="btn btn-primary" data-download-report="${escapeHtml(downloadUrl)}" data-download-filename="physics_institute_${escapeHtml(state.sessionId || "session")}_report.md">⬇ Download Full .md Report</button>
     </div>
 
     ${simulatedBanner}
@@ -145,12 +145,12 @@ export function renderFinalReport() {
                     <span class="status-pill status-${c.status}">${escapeHtml(cLabel)}</span>
                   </div>
                   <pre class="code-block">${escapeHtml(c.code)}\n\n# Output:\n${escapeHtml(
-                  c.stdout || c.stderr || "(script passed)"
+                  c.stdout || c.stderr || "(no output)"
                 )}</pre>
                 </div>`;
               })
               .join("")
-          : `<pre class="code-block">${escapeHtml(r.final_verification.code)}\n\n# Execution Output (${escapeHtml(statusLabel)}, ${r.final_verification.duration_ms} ms):\n${escapeHtml(r.final_verification.stdout)}</pre>`
+          : `<pre class="code-block">${escapeHtml(r.final_verification.code)}\n\n# Execution Output (${escapeHtml(statusLabel)}, ${r.final_verification.duration_ms} ms):\n${escapeHtml(r.final_verification.stdout || r.final_verification.stderr || "(no output)")}</pre>`
       }
     </div>
   `;

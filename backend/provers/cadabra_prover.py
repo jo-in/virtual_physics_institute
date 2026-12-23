@@ -43,6 +43,38 @@ def _resolve_cadabra_binary() -> str | None:
     return None
 
 
+def _strip_cadabra_comments(cdb_code: str) -> str:
+    """Strip `# ...` comments outside string literals so directives cannot be smuggled in comments."""
+    out: list[str] = []
+    i = 0
+    n = len(cdb_code)
+    in_quote: str | None = None
+    while i < n:
+        ch = cdb_code[i]
+        if in_quote is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(cdb_code[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and cdb_code[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def validate_cadabra_code(cdb_code: str) -> None:
     """Validate Cadabra2 script against forbidden system/dunder tokens and required checks."""
     if not cdb_code or not cdb_code.strip():
@@ -51,8 +83,9 @@ def validate_cadabra_code(cdb_code: str) -> None:
         raise UnsafeVerificationCodeError("Non-ASCII characters are disallowed in Cadabra2 scripts.")
     if _FORBIDDEN_CDB_PATTERNS.search(cdb_code):
         raise UnsafeVerificationCodeError("Forbidden system/dunder token in Cadabra2 script.")
+    uncommented = _strip_cadabra_comments(cdb_code)
     if not any(
-        tok in cdb_code
+        tok in uncommented
         for tok in ("assert_zero", "fierz_chiral_check", "fierz_lr_check", "canonicalise")
     ):
         raise UnsafeVerificationCodeError(
@@ -141,6 +174,21 @@ def _parse_tensor_poly(expr: str) -> str:
     return " ".join(py_terms)
 
 
+_RESERVED_BRIDGE_NAMES = frozenset(
+    {
+        "sp",
+        "L_space",
+        "TensorHead",
+        "TensorIndexType",
+        "TensorSymmetry",
+        "tensor_indices",
+        "canon_bp",
+        "riemann_cyclic",
+        "mgamma",
+    }
+)
+
+
 def _transpile_cadabra_to_python(cdb_code: str) -> str:
     """Compile Cadabra2 (.cdb) tensor declarations, Bianchi projections, and Fierz checks to SymPy.tensor."""
     validate_cadabra_code(cdb_code)
@@ -154,6 +202,7 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
 
     declared_indices: set[str] = set()
     declared_tensors: set[str] = set()
+    has_assertion = False
 
     for raw_line in cdb_code.splitlines():
         line = raw_line.split("#", 1)[0].strip()
@@ -204,6 +253,10 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
             else:
                 raise UnsafeVerificationCodeError(f"Unsupported property: {prop}")
 
+            if tname in _RESERVED_BRIDGE_NAMES:
+                raise UnsafeVerificationCodeError(
+                    f"Tensor name '{tname}' shadows a reserved Cadabra2 bridge identifier."
+                )
             declared_tensors.add(tname)
             spaces = ", ".join(["L_space"] * rank)
             py_lines.append(f"{tname} = TensorHead('{tname}', [{spaces}], {sym_expr})")
@@ -212,6 +265,10 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
         m_assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*(.+?)[.;]?$", line)
         if m_assign:
             varname, rhs = m_assign.group(1), m_assign.group(2)
+            if varname in _RESERVED_BRIDGE_NAMES:
+                raise UnsafeVerificationCodeError(
+                    f"Variable name '{varname}' shadows a reserved Cadabra2 bridge identifier."
+                )
             for grp in re.findall(r"[\^_]\{([^}]+)\}", rhs):
                 for sl in [t for t in re.split(r"[\s,]+", grp.strip()) if t]:
                     cn = f"idx_{_clean_idx_name(sl)}"
@@ -237,6 +294,7 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
                 py_lines.append(f"{arg} = canon_bp(riemann_cyclic({arg}))")
                 py_lines.append(f"print('Cadabra2 young_project_tensor({arg}) ->', {arg})")
             elif fn == "bianchi_ym_cyclic_check":
+                has_assertion = True
                 py_lines.append(
                     "A_op, B_op, C_op = sp.symbols('A_op B_op C_op', commutative=False)\n"
                     "comm = lambda X, Y: X*Y - Y*X\n"
@@ -245,6 +303,7 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
                     "print('Cadabra2 Yang-Mills covariant Bianchi [D_mu,[D_nu,D_rho]] + cyc == 0 VERIFIED')"
                 )
             elif fn == "fierz_chiral_check":
+                has_assertion = True
                 coeff_val = arg or "-1"
                 if not re.fullmatch(r"[+-]?\d+(?:/\d+)?", coeff_val):
                     raise UnsafeVerificationCodeError(f"Invalid Fierz coefficient '{coeff_val}'")
@@ -265,6 +324,7 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
                     "print('Cadabra2 4D Chiral Vector Fierz (256/256 spinor components) VERIFIED')"
                 )
             elif fn == "fierz_lr_check":
+                has_assertion = True
                 coeff_val = arg or "2"
                 if not re.fullmatch(r"[+-]?\d+(?:/\d+)?", coeff_val):
                     raise UnsafeVerificationCodeError(f"Invalid Fierz LR coefficient '{coeff_val}'")
@@ -286,6 +346,7 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
                     "print('Cadabra2 4D Left-Right Scalar Fierz (256/256 spinor components) VERIFIED')"
                 )
             elif fn == "assert_zero":
+                has_assertion = True
                 py_lines.append(
                     f"assert {arg} == 0, f'Cadabra2 tensor residual non-zero: {{{arg}}}'"
                 )
@@ -295,6 +356,11 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
             continue
 
         raise UnsafeVerificationCodeError(f"Unrecognized Cadabra2 statement: '{line}'")
+
+    if not has_assertion:
+        py_lines.append(
+            "print('WARNING: Cadabra2 canonicalise completed without an explicit assert_zero identity check.')"
+        )
 
     return "\n".join(py_lines)
 
@@ -331,8 +397,9 @@ def run_cadabra_verification(
 
     resolver = resolve_verifier_hook("_resolve_cadabra_binary", _resolve_cadabra_binary)
     cdb_bin = resolver()
-    has_bridge_directives = any(d in cdb_code for d in _BRIDGE_ONLY_DIRECTIVES)
-    if cdb_bin:
+    uncommented = _strip_cadabra_comments(cdb_code)
+    has_bridge_directives = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
+    if cdb_bin and not has_bridge_directives:
         with tempfile.TemporaryDirectory(prefix="vpi-cadabra-") as scratch:
             script_path = Path(scratch) / "check.cdb"
             script_path.write_text(cdb_code)
@@ -345,19 +412,15 @@ def run_cadabra_verification(
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 out = (proc.stdout or "").strip()
                 err = (proc.stderr or "").strip()
-                if proc.returncode == 0 or not (
-                    has_bridge_directives
-                    and any(tok in err for tok in ("NameError", "SyntaxError", "not defined"))
-                ):
-                    return ProverCheckResult(
-                        prover="cadabra2",
-                        engine_used="cadabra2-native",
-                        code=cdb_code,
-                        status="VERIFIED" if proc.returncode == 0 else "FAILED",
-                        stdout=out[:3000],
-                        stderr=err[:3000],
-                        duration_ms=round(elapsed_ms, 2),
-                    )
+                return ProverCheckResult(
+                    prover="cadabra2",
+                    engine_used="cadabra2-native",
+                    code=cdb_code,
+                    status="VERIFIED" if proc.returncode == 0 else "FAILED",
+                    stdout=out[:3000],
+                    stderr=err[:3000],
+                    duration_ms=round(elapsed_ms, 2),
+                )
             except subprocess.TimeoutExpired:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 return ProverCheckResult(
@@ -378,6 +441,17 @@ def run_cadabra_verification(
                     status="FAILED",
                     stdout="",
                     stderr="Cadabra2 output exceeded 64 KiB limit.",
+                    duration_ms=round(elapsed_ms, 2),
+                )
+            except RuntimeError as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return ProverCheckResult(
+                    prover="cadabra2",
+                    engine_used="cadabra2-native",
+                    code=cdb_code,
+                    status="FAILED",
+                    stdout="",
+                    stderr=f"Cadabra2 Sandbox Error: {exc}",
                     duration_ms=round(elapsed_ms, 2),
                 )
 

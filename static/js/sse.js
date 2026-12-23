@@ -35,15 +35,30 @@ import {
   updateSpeechBanner,
 } from "./state.js";
 
-export function connectSSE(sessionId) {
-  const es = new EventSource(`/api/sessions/${sessionId}/events`);
+export function connectSSE(sessionId, afterSeq = 0) {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  const startSeq = Math.max(0, Number(afterSeq) || 0);
+  const url =
+    startSeq > 0
+      ? `/api/sessions/${sessionId}/events?after_seq=${encodeURIComponent(String(startSeq))}`
+      : `/api/sessions/${sessionId}/events`;
+  const es = new EventSource(url);
   state.eventSource = es;
-  state.lastEventSeq = 0;
+  state.lastEventSeq = startSeq;
 
   // The server tags each event with `id: <seq>`, so the browser sends Last-Event-ID on
   // auto-reconnect. Dedupe by seq as well in case a replay overlaps already-handled events.
   es.onmessage = async (msg) => {
-    const ev = JSON.parse(msg.data);
+    if (state.eventSource !== es) return;
+    let ev;
+    try {
+      ev = JSON.parse(msg.data);
+    } catch (_) {
+      return;
+    }
     if (ev.seq <= state.lastEventSeq) return;
     state.lastEventSeq = ev.seq;
     handleWorldEvent(ev);
@@ -57,8 +72,11 @@ export function connectSSE(sessionId) {
   };
 
   es.onerror = () => {
-    if (state.phase === "completed" && state.eventSource) {
-      state.eventSource.close();
+    if (state.eventSource !== es) return;
+    if (state.phase === "completed") {
+      es.close();
+    } else {
+      updateLiveTicker("Live event stream reconnecting…");
     }
   };
 }
@@ -345,6 +363,27 @@ export async function handleWorldEvent(ev) {
         p.reason || "Verification check could not run due to sandbox service outage.",
         false
       );
+      renderLabPreview();
+      markTileUnread("lab");
+      updateLiveTicker(`Verification sandbox unavailable: ${p.reason || "outage"}`);
+      break;
+
+    case "final_verification_signed_off":
+      appendFeedItem(
+        `Computational Sign-off (${p.subject || "appendix"}) → ${p.verified ? "APPROVED" : "NOTED"}`,
+        p.summary || "",
+        false
+      );
+      markTileUnread("lab");
+      break;
+
+    case "manuscript_signed_off":
+      appendFeedItem(
+        `Referee Manuscript Sign-off → ${p.approved ? "APPROVED" : "WITH RESERVATIONS"}`,
+        Array.isArray(p.caveats) && p.caveats.length ? p.caveats.join(" · ") : "Validity boundaries reviewed.",
+        false
+      );
+      markTileUnread("report");
       break;
 
     case "llm_fallback":
@@ -362,6 +401,8 @@ export async function handleWorldEvent(ev) {
       {
         const failedPhase = p.failed_in_phase || state.phase;
         updatePhaseStepper(failedPhase, { running: false, failedPhase });
+        const stepBtn = document.getElementById("step-btn");
+        if (stepBtn && state.phase !== "completed") stepBtn.disabled = false;
       }
       setLaunchError(p.reason || "Session stopped by an internal error");
       appendFeedItem(

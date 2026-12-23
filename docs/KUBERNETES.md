@@ -48,9 +48,9 @@ What replaces the Compose services:
 |---|---|---|
 | **Replicas** | Auto-run tasks, the session cache, the SSE fan-out and (without Redis) rate limits live in process memory. | Run **one** `vpi-app` replica with `strategy: Recreate` unless you adopt section 8 (Redis + external workers + PostgreSQL). |
 | **Database** | SQLite is the default and writes to `/app/data`, which is not writable under an arbitrary UID or a read-only root filesystem. | Always set `DATABASE_URL` to PostgreSQL. Migrations run at startup under a PostgreSQL advisory lock, so concurrent pods are safe. |
-| **Verifier isolation** | `VPI_VERIFIER_MODE=container` shells out to the `docker` or `podman` CLI (`backend/provers/sandbox.py`). | Not usable inside a pod, and mounting a container-runtime socket would defeat pod isolation. Use `subprocess` mode and **do not** set `VPI_REQUIRE_CONTAINER_SANDBOX` (it makes subprocess mode fail). See section 3. |
+| **Verifier isolation** | `VPI_VERIFIER_MODE=remote` delegates verification to the standalone TLS-enabled `vpi-sandbox` service (`deploy/k8s/vpi-sandbox.yaml`). `VPI_VERIFIER_MODE=container` shells out to `docker`/`podman` and is deprecated. | Deploy `vpi-sandbox` with TLS (`VPI_VERIFIER_URL=https://vpi-sandbox.vpi.svc.cluster.local:8091`, `VPI_VERIFIER_CA_BUNDLE`, and `vpi-sandbox-token`). Keep `VPI_VERIFIER_MODE=subprocess` + `VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1` as a break-glass fallback only. See section 3. |
 | **TLS** | The app speaks plain HTTP on 8090 and binds `0.0.0.0` inside the pod (documented exception in the `Dockerfile`). | Terminate TLS at the Route/Ingress; expose the app only through a `ClusterIP` Service and restrict who may reach it with a `NetworkPolicy`. |
-| **Client IP** | Rate limits key on the right-most `X-Forwarded-For` entry, honoured only if `VPI_TRUST_PROXY_HEADERS=1` and the peer is in `VPI_FORWARDED_ALLOW_IPS` (uvicorn accepts IPs and CIDR ranges). | Set `VPI_FORWARDED_ALLOW_IPS` to the router/ingress pods' address range, never `*` unless a `NetworkPolicy` guarantees only the router can connect. |
+| **Client IP** | Rate limits and proxy-aware scheme detection key on the right-most `X-Forwarded-For` / `X-Forwarded-Proto` entry, honoured only when the peer matches `VPI_TRUSTED_PROXIES` (CIDR allowlist) or when `VPI_TRUST_PROXY_HEADERS=1` is set and the peer is in `VPI_FORWARDED_ALLOW_IPS`. | Set `VPI_TRUSTED_PROXIES` and `VPI_FORWARDED_ALLOW_IPS` to the router/ingress pods' address range, never `*` unless a `NetworkPolicy` guarantees only the router can connect. |
 | **Cookies / HSTS** | `VPI_COOKIE_SECURE=true` forces `Secure` cookies and HSTS. | Required, because the pod itself only sees HTTP. |
 | **Temp files** | Each verification uses a scratch directory from `tempfile` (`/tmp`). | With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`. |
 | **Non-root user** | The image declares `USER vpi` by name. | OpenShift assigns a random UID, which works because the application files are world-readable. On Kubernetes, `runAsNonRoot` cannot verify a named user, so set a numeric `runAsUser`. |
@@ -67,7 +67,7 @@ tested here.
 ## 3. Verification Sandbox on a Cluster
 
 In Kubernetes and OpenShift environments, verification isolation is achieved by deploying the dedicated `vpi-sandbox`
-service (`deploy/k8s/vpi-sandbox.yaml`) and configuring `VPI_VERIFIER_MODE=remote` and `VPI_VERIFIER_URL=http://vpi-sandbox:8091`.
+service (`deploy/k8s/vpi-sandbox.yaml`) and configuring `VPI_VERIFIER_MODE=remote` and `VPI_VERIFIER_URL=https://vpi-sandbox.vpi.svc.cluster.local:8091`.
 
 The `vpi-sandbox` pod runs with minimal privileges:
 * Non-root UID/GID `65532:65532`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`, read-only root filesystem;
@@ -117,7 +117,10 @@ data:
   VPI_COOKIE_SECURE: "true"
   # Address range of the router / ingress pods (see section 6). Example only.
   VPI_FORWARDED_ALLOW_IPS: "10.128.0.0/14"
-  VPI_VERIFIER_MODE: "subprocess"
+  VPI_VERIFIER_MODE: "remote"
+  VPI_VERIFIER_URL: "https://vpi-sandbox.vpi.svc.cluster.local:8091"
+  VPI_SANDBOX_AUTH_TOKEN_FILE: "/var/run/vpi/sandbox/token"
+  VPI_VERIFIER_CA_BUNDLE: "/var/run/vpi/sandbox-tls/ca.crt"
   VPI_MAX_CONCURRENT_VERIFICATIONS: "4"
   VPI_DB_POOL_MIN: "2"
   VPI_DB_POOL_MAX: "10"
@@ -176,9 +179,10 @@ spec:
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
-        # Kubernetes only: the image's USER is a name, so give a numeric UID.
-        # OpenShift: delete this line; the restricted SCC assigns the UID.
-        runAsUser: 10001
+        # Kubernetes only: match the image's numeric UID/GID (65532) so 0440 Secret mounts are readable.
+        # OpenShift (restricted-v2 SCC): delete runAsUser and fsGroup; the cluster assigns UID/GID.
+        runAsUser: 65532
+        fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: vpi-app
@@ -212,9 +216,19 @@ spec:
             limits: {cpu: "2", memory: 4Gi}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
+            - {name: sandbox-token, mountPath: /var/run/vpi/sandbox, readOnly: true}
+            - {name: sandbox-tls, mountPath: /var/run/vpi/sandbox-tls, readOnly: true}
       volumes:
         - name: tmp
           emptyDir: {sizeLimit: 256Mi}
+        - name: sandbox-token
+          secret:
+            secretName: vpi-sandbox-token
+            defaultMode: 0440
+        - name: sandbox-tls
+          secret:
+            secretName: vpi-sandbox-tls
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service
@@ -238,7 +252,7 @@ Notes:
   were started with client-supplied API keys cannot be resumed unless the same provider keys exist in `vpi-secrets`
   (the API answers `409`).
 * Logs are JSON on stdout (`VPI_LOG_FORMAT=json`); collect them with the cluster logging stack. `GET /metrics` needs
-  authentication, so scrape it with a bearer token or through an authenticated sidecar rather than anonymously.
+  **admin** authentication (`role="admin"`), so scrape it with an admin bearer token or through an authenticated sidecar rather than anonymously.
 
 ---
 
@@ -340,6 +354,11 @@ spec:
         # OpenShift DNS also listens on 5353
         - {protocol: UDP, port: 5353}
         - {protocol: TCP, port: 5353}
+    - to:                       # vpi-sandbox verification service (TLS)
+        - podSelector:
+            matchLabels: {app: vpi-sandbox}
+      ports:
+        - {protocol: TCP, port: 8091}
     - to:                       # PostgreSQL; adjust selector or use an ipBlock for a managed service
         - podSelector:
             matchLabels: {app.kubernetes.io/name: postgresql}
@@ -459,7 +478,9 @@ its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTU
          terminationGracePeriodSeconds: 60
          securityContext:
            runAsNonRoot: true
-           runAsUser: 10001              # Kubernetes only; delete on OpenShift
+           # Kubernetes only; delete runAsUser and fsGroup on OpenShift (restricted-v2 SCC)
+           runAsUser: 65532
+           fsGroup: 65532
            seccompProfile: {type: RuntimeDefault}
          containers:
            - name: vpi-worker
@@ -479,9 +500,19 @@ its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTU
                limits: {cpu: "2", memory: 4Gi}
              volumeMounts:
                - {name: tmp, mountPath: /tmp}
+               - {name: sandbox-token, mountPath: /var/run/vpi/sandbox, readOnly: true}
+               - {name: sandbox-tls, mountPath: /var/run/vpi/sandbox-tls, readOnly: true}
          volumes:
            - name: tmp
              emptyDir: {sizeLimit: 256Mi}
+           - name: sandbox-token
+             secret:
+               secretName: vpi-sandbox-token
+               defaultMode: 0440
+           - name: sandbox-tls
+             secret:
+               secretName: vpi-sandbox-tls
+               defaultMode: 0440
    ```
 
    The worker exposes no port and has no health endpoint, so the manifest has no probes or Service. Give it the same

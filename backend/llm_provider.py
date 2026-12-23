@@ -31,6 +31,7 @@ from .schemas import (
 from .security import (
     UnsafeEndpointError,
     assert_endpoint_resolves_safely,
+    configured_ollama_base_url,
     server_key_allowed_for,
     validate_llm_base_url,
 )
@@ -155,6 +156,23 @@ def _record_call_usage(usage: tuple[int, int]) -> None:
         box[0] = usage
 
 
+class _PinnedIPAsyncTransport(httpx.AsyncHTTPTransport):
+    """AsyncHTTPTransport that pins TCP dialing to a pre-validated IP while preserving Host & TLS SNI."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        pinned_ip = request.extensions.get("vpi_pinned_ip")
+        if isinstance(pinned_ip, str) and pinned_ip:
+            orig_url = request.url
+            orig_host = orig_url.host
+            if orig_host:
+                orig_netloc = orig_url.netloc.decode("ascii")
+                dial_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+                request.url = orig_url.copy_with(host=dial_host)
+                request.headers["host"] = orig_netloc
+                request.extensions["sni_hostname"] = orig_host
+        return await super().handle_async_request(request)
+
+
 def get_shared_http_client() -> httpx.AsyncClient:
     """Return a loop-local pooled httpx.AsyncClient reused across LLM and arXiv requests."""
     global _SHARED_HTTP_CLIENT, _SHARED_HTTP_CLIENT_LOOP, _SHARED_HTTP_CLIENT_CLS
@@ -165,13 +183,36 @@ def get_shared_http_client() -> httpx.AsyncClient:
         or _SHARED_HTTP_CLIENT_LOOP is not loop
         or _SHARED_HTTP_CLIENT_CLS is not httpx.AsyncClient
     ):
+        limits = httpx.Limits(max_connections=50, max_keepalive_connections=20)
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+            transport=_PinnedIPAsyncTransport(limits=limits),
+            limits=limits,
             timeout=httpx.Timeout(get_llm_timeout_seconds(), connect=10.0),
+            follow_redirects=False,
         )
         _SHARED_HTTP_CLIENT_LOOP = loop
         _SHARED_HTTP_CLIENT_CLS = httpx.AsyncClient
     return _SHARED_HTTP_CLIENT
+
+
+def _post_kwargs(
+    client: Any,
+    *,
+    timeout: float,
+    pinned_ips: list[str],
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, Any],
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "json": json_body,
+        "timeout": timeout,
+        "follow_redirects": False,
+    }
+    if headers is not None:
+        kwargs["headers"] = headers
+    if pinned_ips and isinstance(client, httpx.AsyncClient):
+        kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
+    return kwargs
 
 
 async def close_shared_http_client() -> None:
@@ -212,7 +253,15 @@ def get_llm_timeout_seconds() -> float:
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+    if isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+        ),
+    ):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in _RETRYABLE_STATUS
@@ -874,6 +923,8 @@ class BudgetedLLMClient:
                     attempt_prompt = f"{user_prompt}\n\n[FORMAT REPAIR RETRY: {retry_hint}]"
                     continue
                 break
+            except UnsafeEndpointError:
+                raise
             except Exception as exc:  # noqa: BLE001 - provider failure recorded without canned substitution
                 pt, ct = usage_box[0]
                 if pt or ct:
@@ -973,7 +1024,7 @@ class BudgetedLLMClient:
     ) -> str:
         api_key = _resolve_api_key(cfg, "GEMINI_API_KEY")
         base = (cfg.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-        await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
+        pinned_ips = await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
         model = cfg.effective_model()
         opts = _get_call_options()
         # Key travels in a header, never in the URL (URLs leak into logs and exception messages).
@@ -995,9 +1046,13 @@ class BudgetedLLMClient:
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
             url,
-            json=body,
-            headers={"x-goog-api-key": api_key},
-            timeout=timeout,
+            **_post_kwargs(
+                client,
+                timeout=timeout,
+                pinned_ips=pinned_ips,
+                headers={"x-goog-api-key": api_key},
+                json_body=body,
+            ),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -1030,7 +1085,7 @@ class BudgetedLLMClient:
     ) -> str:
         api_key = _resolve_api_key(cfg, "ANTHROPIC_API_KEY")
         base = (cfg.base_url or "https://api.anthropic.com").rstrip("/")
-        await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
+        pinned_ips = await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
         model = cfg.effective_model()
         opts = _get_call_options()
         profile = _anthropic_model_profile(model)
@@ -1073,7 +1128,14 @@ class BudgetedLLMClient:
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
-            f"{base}/v1/messages", headers=headers, json=body, timeout=timeout
+            f"{base}/v1/messages",
+            **_post_kwargs(
+                client,
+                timeout=timeout,
+                pinned_ips=pinned_ips,
+                headers=headers,
+                json_body=body,
+            ),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -1097,7 +1159,7 @@ class BudgetedLLMClient:
     ) -> str:
         api_key = _resolve_api_key(cfg, "OPENAI_API_KEY")
         base = (cfg.base_url or "https://api.openai.com/v1").rstrip("/")
-        await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
+        pinned_ips = await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
         model = cfg.effective_model()
         opts = _get_call_options()
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -1134,7 +1196,14 @@ class BudgetedLLMClient:
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
-            f"{base}/chat/completions", headers=headers, json=body, timeout=timeout
+            f"{base}/chat/completions",
+            **_post_kwargs(
+                client,
+                timeout=timeout,
+                pinned_ips=pinned_ips,
+                headers=headers,
+                json_body=body,
+            ),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -1142,7 +1211,10 @@ class BudgetedLLMClient:
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
             raise LLMResponseTruncatedError("openai response truncated (finish_reason=length)")
-        return choice["message"]["content"]
+        content = choice["message"].get("content")
+        if content is None:
+            raise ValueError("openai returned null message content")
+        return str(content)
 
     async def _call_deepseek(
         self,
@@ -1152,7 +1224,7 @@ class BudgetedLLMClient:
     ) -> str:
         api_key = _resolve_api_key(cfg, "DEEPSEEK_API_KEY")
         base = (cfg.base_url or "https://api.deepseek.com/v1").rstrip("/")
-        await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
+        pinned_ips = await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
         model = cfg.effective_model()
         opts = _get_call_options()
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -1174,7 +1246,14 @@ class BudgetedLLMClient:
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
-            f"{base}/chat/completions", headers=headers, json=body, timeout=timeout
+            f"{base}/chat/completions",
+            **_post_kwargs(
+                client,
+                timeout=timeout,
+                pinned_ips=pinned_ips,
+                headers=headers,
+                json_body=body,
+            ),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -1182,7 +1261,10 @@ class BudgetedLLMClient:
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
             raise LLMResponseTruncatedError("deepseek response truncated (finish_reason=length)")
-        return choice["message"]["content"]
+        content = choice["message"].get("content")
+        if content is None:
+            raise ValueError("deepseek returned null message content")
+        return str(content)
 
     async def _call_ollama(
         self,
@@ -1190,8 +1272,9 @@ class BudgetedLLMClient:
         system_prompt: str,
         user_prompt: str,
     ) -> str:
-        base = (cfg.base_url or "http://localhost:11434").rstrip("/")
-        await assert_endpoint_resolves_safely(cfg.provider, cfg.base_url)
+        raw_base = cfg.base_url or configured_ollama_base_url() or "http://localhost:11434"
+        base = validate_llm_base_url(cfg.provider, raw_base).rstrip("/")
+        pinned_ips = await assert_endpoint_resolves_safely(cfg.provider, base)
         model = cfg.effective_model()
         opts = _get_call_options()
         is_r1 = "deepseek-r1" in model.lower() or "qwq" in model.lower()
@@ -1208,14 +1291,18 @@ class BudgetedLLMClient:
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
-            f"{base}/api/chat", json=body, timeout=timeout
+            f"{base}/api/chat",
+            **_post_kwargs(client, timeout=timeout, pinned_ips=pinned_ips, json_body=body),
         )
         resp.raise_for_status()
         data = resp.json()
         _record_call_usage(extract_token_usage("ollama", data))
         if data.get("done_reason") == "length":
             raise LLMResponseTruncatedError("Ollama response truncated (done_reason=length)")
-        return data["message"]["content"]
+        content = data.get("message", {}).get("content")
+        if content is None:
+            raise ValueError("ollama returned null message content")
+        return str(content)
 
     async def _call_openai_compatible(
         self,
@@ -1229,7 +1316,7 @@ class BudgetedLLMClient:
                 "Missing base_url for openai_compatible (set Base URL or OPENAI_COMPATIBLE_BASE_URL)"
             )
         base = validate_llm_base_url(cfg.provider, raw_base).rstrip("/")
-        await assert_endpoint_resolves_safely(cfg.provider, base)
+        pinned_ips = await assert_endpoint_resolves_safely(cfg.provider, base)
         opts = _get_call_options()
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -1277,13 +1364,27 @@ class BudgetedLLMClient:
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
-            endpoint, headers=headers, json=body, timeout=timeout
+            endpoint,
+            **_post_kwargs(
+                client,
+                timeout=timeout,
+                pinned_ips=pinned_ips,
+                headers=headers,
+                json_body=body,
+            ),
         )
         # Some OpenAI-compatible gateways/models reject response_format with 400/422.
         if resp.status_code in {400, 422} and "response_format" in body:
             retry_body = {k: v for k, v in body.items() if k != "response_format"}
             resp = await client.post(
-                endpoint, headers=headers, json=retry_body, timeout=timeout
+                endpoint,
+                **_post_kwargs(
+                    client,
+                    timeout=timeout,
+                    pinned_ips=pinned_ips,
+                    headers=headers,
+                    json_body=retry_body,
+                ),
             )
         resp.raise_for_status()
         data = resp.json()
@@ -1293,7 +1394,9 @@ class BudgetedLLMClient:
             raise LLMResponseTruncatedError(
                 "openai_compatible response truncated (finish_reason=length)"
             )
-        content = choice["message"]["content"]
+        content = choice["message"].get("content")
+        if content is None:
+            raise ValueError("openai_compatible returned null message content")
         if isinstance(content, list):
             parts = [
                 str(part.get("text", ""))

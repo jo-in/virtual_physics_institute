@@ -11,9 +11,12 @@ openssl rand -hex 24   # POSTGRES_PASSWORD
 openssl rand -hex 32   # VPI_API_TOKEN
 # TLS certificate and key for nginx (see section 2); the stack does not start without them
 mkdir -p certs && chmod 700 certs
-# Build optional hardened container verifier image
-docker compose --profile verifier-build build vpi-verifier
-# Start PostgreSQL + app
+# Shared authentication token between vpi-app and vpi-sandbox (both run as GID 65532)
+mkdir -p secrets && chmod 750 secrets
+openssl rand -hex 32 > secrets/sandbox_token && chmod 640 secrets/sandbox_token
+# On Linux hosts, give GID 65532 read access so both vpi-app and vpi-sandbox can read the secret:
+# sudo chgrp 65532 secrets secrets/sandbox_token
+# Start PostgreSQL + vpi-sandbox + app + nginx
 docker compose up -d --build
 ```
 
@@ -75,7 +78,10 @@ Set:
 - `VPI_ENV=production` (disables `/docs`, `/redoc`, `/openapi.json` by default unless `VPI_ENABLE_DOCS=1`, and defaults `VPI_LOG_FORMAT=json`)
 - `VPI_TRUST_PROXY_HEADERS=1` (rate limiters key on the right-most `X-Forwarded-For` entry, i.e. the address your single trusted proxy saw; the proxy must overwrite, not append to, client-supplied `X-Forwarded-For`)
 - `VPI_COOKIE_SECURE=true` (forces `Secure` login cookies and emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`)
+- `VPI_TRUSTED_PROXIES=172.28.0.10/32` (optional comma-separated CIDR allowlist of reverse proxies trusted to supply `X-Forwarded-For` and `X-Forwarded-Proto`; falls back to `VPI_TRUST_PROXY_HEADERS=1` when unset)
 - `VPI_ALLOWED_HOSTS=vpi.example.com` (optional comma-separated trusted `Host` header allowlist; enforced automatically as `localhost`/`127.0.0.1`/`::1` in unauthenticated local mode to prevent DNS rebinding)
+- `VPI_OLLAMA_BASE_URL=http://127.0.0.1:11434` (required to permit loopback Ollama endpoints in authenticated or production mode)
+- `VPI_BEARER_AUTH_FAILURES_PER_MINUTE=20` (fail-closed per-IP rate limit on invalid `Authorization: Bearer` tokens)
 
 ---
 
@@ -97,7 +103,7 @@ Browser users should sign in through OIDC; tokens are for scripts and CI. Both p
 ## 4. Verification Sandbox Isolation
 
 - **Production Mode (`VPI_VERIFIER_MODE=remote`):** Untrusted verification scripts run in a separate, dedicated `vpi-sandbox` container service reachable over an internal network with zero egress (`internal: true`).
-  - Authentication: `X-Sandbox-Token` configured via `VPI_SANDBOX_AUTH_TOKEN` or `VPI_SANDBOX_AUTH_TOKEN_FILE`.
+  - Authentication & TLS: `X-Sandbox-Token` configured via `VPI_SANDBOX_AUTH_TOKEN` or `VPI_SANDBOX_AUTH_TOKEN_FILE`. `vpi-sandbox` enforces TLS 1.2+ when TLS is configured, and both server and client fail closed on half-configured TLS/mTLS (e.g. cert without key).
   - Resilience: Outages report `UNAVAILABLE` status, skipping LLM repair loops; consecutive outages trip the sustained-outage circuit breaker (`VPI_SANDBOX_BREAKER_THRESHOLD`, default `3`) with phase and generation rollback.
   - Observability: `vpi_sandbox_up` gauge reflects live readiness and verification outcomes; alert on `vpi_sandbox_up == 0` or `vpi_prover_runs_total{status="UNAVAILABLE"}`.
   - Break-Glass: In emergency scenarios without sandbox connectivity, `VPI_VERIFIER_MODE=subprocess` with `VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1` allows in-process fallback.
@@ -133,7 +139,7 @@ When `VPI_REDIS_URL` is set, rate limits are shared across replicas through Redi
 - **PostgreSQL Pool:** `DATABASE_URL=postgresql://...` enables `psycopg_pool.ConnectionPool` (`VPI_DB_POOL_MIN=2`, `VPI_DB_POOL_MAX=10`). Versioned SQL migrations under `migrations/` run automatically on startup and are recorded in `vpi_schema_migrations`.
 - **SQLite file permissions:** a new SQLite database directory is created `0700` and the database file is forced to `0600` on startup (SQLite gives `-wal`/`-shm` the same mode). Use PostgreSQL in production.
 - **Retention Pruning:** Configure `VPI_SESSION_RETENTION_DAYS` and invoke `PersistenceStore.prune_expired_sessions()` on a cron/maintenance schedule.
-- **Metrics & Logging:** `GET /metrics` (gated by `VPI_ENABLE_METRICS=1`, protected by `require_api_access`) serves Prometheus text exposition; `VPI_LOG_FORMAT=json` emits redacted single-line JSON logs with `request_id` (`X-Request-ID`) and `session_id`.
+- **Metrics & Logging:** `GET /metrics` (gated by `VPI_ENABLE_METRICS=1`, protected by admin auth `_require_admin`) serves Prometheus text exposition; storage locations are redacted on non-admin routes. `VPI_LOG_FORMAT=json` emits redacted single-line JSON logs with `request_id` (`X-Request-ID`) and `session_id`.
 
 ---
 
@@ -145,5 +151,5 @@ The CI workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/
 
 ## 7. Kubernetes / OpenShift
 
-See [`KUBERNETES.md`](KUBERNETES.md) for reference manifests and the constraints that differ from Compose (PostgreSQL required, subprocess-only verification sandbox, single replica unless Redis and workers are added).
+See [`KUBERNETES.md`](KUBERNETES.md) for reference manifests and the constraints that differ from Compose (PostgreSQL required, TLS-enabled `vpi-sandbox` remote verifier service in `deploy/k8s/vpi-sandbox.yaml`, single replica unless Redis and workers are added).
 

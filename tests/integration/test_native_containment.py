@@ -94,7 +94,7 @@ def test_cadabra_native_runs_in_scratch_dir_with_scrubbed_env(
 ) -> None:
     binary = _fake_binary(tmp_path, "cadabra2", _REPORT_SCRIPT)
     monkeypatch.setattr(verifier, "_resolve_cadabra_binary", lambda: binary)
-    cdb = get_benchmark_blueprint("qcd_k_string", "x")["gen2_refined_proposal"]["cadabra_code"]
+    cdb = "{a, b, c, d}::Indices.\nR_{a b c d}::RiemannTensor.\nex := R_{a b c d} + R_{a c d b} + R_{a d b c};\ncanonicalise(ex);\nassert_zero(ex);\n"
 
     result = verifier.run_cadabra_verification(cdb)
 
@@ -115,7 +115,7 @@ def test_cadabra_native_timeout_is_reported_as_failure(
 ) -> None:
     binary = _fake_binary(tmp_path, "cadabra2", "import time\ntime.sleep(30)\n")
     monkeypatch.setattr(verifier, "_resolve_cadabra_binary", lambda: binary)
-    cdb = get_benchmark_blueprint("qcd_k_string", "x")["gen2_refined_proposal"]["cadabra_code"]
+    cdb = "{a, b, c, d}::Indices.\nR_{a b c d}::RiemannTensor.\nex := R_{a b c d};\ncanonicalise(ex);\nassert_zero(ex);\n"
 
     result = verifier.run_cadabra_verification(cdb, timeout_seconds=1.0)
 

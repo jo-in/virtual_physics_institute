@@ -9,16 +9,24 @@ matching fallback value for any field that is missing or invalid, so one bad fie
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
 
 logger = logging.getLogger(__name__)
 
 _MAX_TEXT = 20_000
 _MAX_CODE = 40_000
 _MAX_LIST = 40
+_MAX_LIST_ITEM = 2_000
+
+_ShortItem = Annotated[str, Field(max_length=_MAX_LIST_ITEM)]
+_NonEmptyTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+_NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=_MAX_TEXT)]
+_NonEmptyCode = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=_MAX_CODE)]
+_NonEmptyId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
 class _Payload(BaseModel):
@@ -32,13 +40,13 @@ class StepPayload(_Payload):
 
 
 class ProposalPayload(_Payload):
-    title: str = Field(min_length=1, max_length=500)
+    title: _NonEmptyTitle
     physical_regime: str = Field(max_length=_MAX_TEXT)
-    assumptions: list[str] = Field(max_length=_MAX_LIST)
+    assumptions: list[_ShortItem] = Field(max_length=_MAX_LIST)
     core_ansatz_latex: str = Field(max_length=_MAX_TEXT)
-    limiting_cases: list[str] = Field(max_length=_MAX_LIST)
+    limiting_cases: list[_ShortItem] = Field(max_length=_MAX_LIST)
     falsifiable_prediction: str = Field(max_length=_MAX_TEXT)
-    sympy_code: str = Field(min_length=1, max_length=_MAX_CODE)
+    sympy_code: _NonEmptyCode
     cadabra_code: str = Field(max_length=_MAX_CODE)
     lean4_code: str = Field(max_length=_MAX_CODE)
 
@@ -46,7 +54,7 @@ class ProposalPayload(_Payload):
 class CritiquePayload(_Payload):
     target_step_number: int = Field(ge=1, le=1000)
     severity: Literal["FATAL", "MAJOR", "MINOR", "SYNTHESIS_IDEA"]
-    objection: str = Field(min_length=1, max_length=_MAX_TEXT)
+    objection: _NonEmptyText
     suggested_fix_latex: str = Field(max_length=_MAX_TEXT)
     rebuttal: str = Field(max_length=_MAX_TEXT)
     resolved: bool
@@ -66,9 +74,9 @@ class BallotPayload(_Payload):
 
 
 class RepairPatchPayload(_Payload):
-    explanation: str = Field(min_length=1, max_length=_MAX_TEXT)
+    explanation: _NonEmptyText
     new_ansatz_latex: str = Field(max_length=_MAX_TEXT)
-    patched_sympy_code: str = Field(min_length=1, max_length=_MAX_CODE)
+    patched_sympy_code: _NonEmptyCode
     patched_cadabra_code: str = Field(default="", max_length=_MAX_CODE)
     patched_lean4_code: str = Field(default="", max_length=_MAX_CODE)
 
@@ -79,25 +87,30 @@ class MCTSScorePayload(_Payload):
 
 
 class AdversarialCheckSpec(_Payload):
-    target_proposal_id: str = Field(min_length=1, max_length=64)
+    target_proposal_id: _NonEmptyId
     rationale: str = Field(default="", max_length=_MAX_TEXT)
-    sympy_code: str = Field(min_length=1, max_length=_MAX_CODE)
+    sympy_code: _NonEmptyCode
 
 
 class AuditPayload(_Payload):
-    fatal_flags: list[str] = Field(max_length=_MAX_LIST)
-    summary: str = Field(min_length=1, max_length=_MAX_TEXT)
-    suspicious_proposal_ids: list[str] = Field(default_factory=list, max_length=_MAX_LIST)
+    fatal_flags: list[_ShortItem] = Field(max_length=_MAX_LIST)
+    summary: _NonEmptyText
+    suspicious_proposal_ids: list[_ShortItem] = Field(default_factory=list, max_length=_MAX_LIST)
 
 
 class BridgePayload(_Payload):
-    bridge_idea: str = Field(min_length=1, max_length=_MAX_TEXT)
+    bridge_idea: _NonEmptyText
     suggested_ansatz_latex: str = Field(default="", max_length=_MAX_TEXT)
 
 
 class SignoffPayload(_Payload):
     approved: bool
-    caveats: list[str] = Field(max_length=_MAX_LIST)
+    caveats: list[_ShortItem] = Field(max_length=_MAX_LIST)
+
+
+class CompSignoffPayload(_Payload):
+    verified: bool
+    summary: _NonEmptyText
 
 
 _ADAPTERS: dict[tuple[type[BaseModel], str], TypeAdapter[Any]] = {}
@@ -145,28 +158,33 @@ def coerce_payload(
                     extra={"payload": model.__name__, "field": name, "context": context},
                 )
         if name in fallback:
-            out[name] = fallback[name]
+            out[name] = copy.deepcopy(fallback[name])
     return out
 
 
 def coerce_steps(raw: Any, fallback_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Validate a `steps` list entry by entry; drop invalid entries, fall back if none survive."""
     if not isinstance(raw, list):
-        return list(fallback_steps)
+        return copy.deepcopy(list(fallback_steps))
     steps: list[dict[str, Any]] = []
     for idx, item in enumerate(raw[:_MAX_LIST]):
         if not isinstance(item, dict):
             continue
-        candidate = {"step_number": idx + 1, **item}
+        cleaned_item = dict(item)
+        if cleaned_item.get("latex") is None:
+            cleaned_item["latex"] = ""
+        candidate = {"step_number": idx + 1, **cleaned_item}
         try:
             steps.append(StepPayload.model_validate(candidate).model_dump())
         except ValidationError:
             # A bad `step_number` alone should not drop the step: renumber and retry once.
             try:
-                steps.append(StepPayload.model_validate({**item, "step_number": idx + 1}).model_dump())
+                steps.append(
+                    StepPayload.model_validate({**cleaned_item, "step_number": idx + 1}).model_dump()
+                )
             except ValidationError:
                 continue
-    return steps or list(fallback_steps)
+    return steps or copy.deepcopy(list(fallback_steps))
 
 
 def coerce_adversarial_checks(raw: Any) -> list[dict[str, str]]:

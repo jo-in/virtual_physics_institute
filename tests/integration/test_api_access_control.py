@@ -237,3 +237,44 @@ async def test_trust_proxy_headers_uses_forwarded_ip_for_rate_limiting(
     finally:
         set_persistence_store(prev_store, clear_cache=True)
         test_store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_p0_7_bearer_auth_failures_are_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VPI_API_TOKEN", "real-secret-token")
+    monkeypatch.setattr(
+        security,
+        "BEARER_AUTH_FAILURE_LIMITER",
+        security.SlidingWindowRateLimiter(max_events=2, namespace="bearer_auth_fail", fail_closed=True),
+    )
+    async with _client("127.0.0.1") as c:
+        assert (await c.get("/api/presets", headers={"Authorization": "Bearer wrong1"})).status_code == 401
+        assert (await c.get("/api/presets", headers={"Authorization": "Bearer wrong2"})).status_code == 401
+        resp = await c.get("/api/presets", headers={"Authorization": "Bearer wrong3"})
+        assert resp.status_code == 429
+        # Valid token is not penalized by the failure limiter
+        assert (await c.get("/api/presets", headers={"Authorization": "Bearer real-secret-token"})).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "header_name,header_val",
+    [
+        ("X-Real-IP", "203.0.113.5"),
+        ("X-Forwarded-Host", "evil.example.com"),
+        ("X-Forwarded-Proto", "https"),
+        ("CF-Connecting-IP", "203.0.113.9"),
+    ],
+)
+async def test_p0_7_unauthenticated_loopback_rejects_all_proxy_headers(
+    monkeypatch: pytest.MonkeyPatch, header_name: str, header_val: str
+) -> None:
+    monkeypatch.delenv("VPI_API_TOKEN", raising=False)
+    monkeypatch.delenv("VPI_API_TOKENS", raising=False)
+    monkeypatch.delenv("VPI_OIDC_ISSUER", raising=False)
+    async with _client("127.0.0.1") as c:
+        resp = await c.get("/api/presets", headers={header_name: header_val})
+        assert resp.status_code == 403
+

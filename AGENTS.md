@@ -42,7 +42,7 @@ Run the relevant checks before finishing any change:
 - **Lint**: `.venv/bin/ruff check .`
   - Line length is `120`; `E501` and `UP042` are ignored in `pyproject.toml` — keep existing `class Foo(str, Enum)` definitions rather than converting to `StrEnum`.
 - **Type-check**: `.venv/bin/mypy` (or `.venv/bin/mypy --cache-dir=/dev/null` if the cache directory is read-only; covers `backend/` and `sandbox_service/`).
-- **SAST**: `.venv/bin/bandit -q -r backend -c pyproject.toml`
+- **SAST**: `.venv/bin/bandit -q -r backend sandbox_service -c pyproject.toml`
   - Reviewed false positives must carry an inline `# nosec Bxxx` comment with the justification on the line above.
 - **Fast tests (unit + static + integration)**: `.venv/bin/pytest -m "not e2e"`
 - **Unit & static tests only**: `.venv/bin/pytest tests/unit`
