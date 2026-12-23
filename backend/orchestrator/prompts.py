@@ -20,9 +20,10 @@ def scratchpad_instruction(max_turns: int) -> str:
     return (
         f"\nOptional Compute Lab Scratchpad (up to {max_turns} exploratory turns): "
         "Before committing your final proposal JSON, you may run exploratory Python calculations "
-        "using `sympy`, `numpy`, `scipy` (no `scipy.io`/`scipy.datasets`), or `mpmath` by returning "
-        'JSON: {"action": "compute", "note": "<what you are computing>", "code": "<python with print(...)>"}. '
-        "You will receive exact sandbox stdout/stderr and can iterate before returning the final proposal JSON."
+        "using `sympy`, `numpy`, `scipy` (no `scipy.io`/`scipy.datasets`), or `mpmath` by setting "
+        '`"action": "compute"`, `"note": "<what you are computing>"`, and `"code": "<python with print(...)>"` '
+        "(leaving proposal fields empty). You will receive exact sandbox stdout/stderr and can iterate; "
+        'when ready to submit your final proposal, set `"action": "proposal"` and populate all proposal fields.'
     )
 
 

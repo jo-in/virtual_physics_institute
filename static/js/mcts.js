@@ -1,5 +1,6 @@
 /* MCTS tree renderer, preview tile, rollout requests, and manual checkpoint branch forking. */
 
+import { formatVerificationStatus } from "./chalkboard.js";
 import { escapeHtml, state } from "./state.js";
 
 export function setMctsControlsEnabled(enabled) {
@@ -88,7 +89,12 @@ export function renderMctsTree() {
           <span class="badge">N=${n.visits}</span>
           <span class="badge">Q=${n.mean_value.toFixed(3)}</span>
           <span class="badge">UCT=${n.uct_score >= 0 ? n.uct_score.toFixed(3) : "pruned"}</span>
-          <span class="status-pill status-${n.verification_status}">${n.verification_status}</span>
+          <span class="status-pill status-${escapeHtml(n.verification_status)}">${escapeHtml(
+            formatVerificationStatus(
+              n.verification_status,
+              (n.proposal_id && state.proposals[n.proposal_id]?.verification?.trust_level) || ""
+            )
+          )}</span>
           ${
             !n.pruned
               ? `<button type="button" class="btn btn-ghost" style="padding:3px 8px;font-size:11px;" data-select-node="${escapeHtml(
@@ -150,8 +156,15 @@ export async function forkSelectedCheckpoint() {
       const data = await resp.json();
       state.mctsTree = data.mcts_tree;
       document.getElementById("fork-directive-input").value = "";
+      const forkTrust =
+        (data.forked_node.proposal_id &&
+          state.proposals[data.forked_node.proposal_id]?.verification?.trust_level) ||
+        "";
       document.getElementById("mcts-status-note").textContent =
-        `Forked ${data.forked_node.node_id} from ${parentId} (Status: ${data.forked_node.verification_status}).`;
+        `Forked ${data.forked_node.node_id} from ${parentId} (Status: ${formatVerificationStatus(
+          data.forked_node.verification_status,
+          forkTrust
+        )}).`;
       renderMctsTree();
       renderMctsPreview();
     }

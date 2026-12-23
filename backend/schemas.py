@@ -37,6 +37,7 @@ VerificationTrustLevel = Literal[
     "SELF_VERIFIED",
     "ADVERSARIALLY_VERIFIED",
     "TRIANGULATED_VERIFIED",
+    "SPEC_VERIFIED",
 ]
 MethodologyTrack = Literal[
     "analytical_perturbative",
@@ -315,6 +316,13 @@ class VerificationArtifact(BaseModel):
     patched_by: str | None = None
     checks: list[ProverCheckResult] = Field(default_factory=list)
 
+    @property
+    def display_status(self) -> str:
+        """Human-facing verification status: reserve VERIFIED for user-approved Phase 0 specs."""
+        if self.status == "VERIFIED":
+            return "VERIFIED" if self.trust_level == "SPEC_VERIFIED" else "SCRIPT_PASSED"
+        return self.status
+
 
 class Proposal(BaseModel):
     proposal_id: str
@@ -404,7 +412,7 @@ class RubricVote(BaseModel):
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "benchmark": "benchmark-sim",
     "gemini": "gemini-2.5-pro",
-    "anthropic": "claude-sonnet-4-20250514",
+    "anthropic": "claude-sonnet-5-6",
     "openai": "gpt-4o",
     "deepseek": "deepseek-reasoner",
     "ollama": "llama3.1",
@@ -494,6 +502,21 @@ class DecorrelationSummary(BaseModel):
     agent_assignments: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
+DEFAULT_AI_DISCLAIMER = (
+    "AI can make mistakes. Automated physics derivations, interpretations, citations, and "
+    "self-authored verification scripts (even those marked Script Passed) may contain subtle "
+    "errors, unstated assumptions, or hallucinations. Independently verify all equations, "
+    "physical limits, and code before relying on or citing these results."
+)
+
+DEFAULT_SIMULATED_REPORT_NOTICE = (
+    "Simulated benchmark results: this session ran with the keyless benchmark simulator "
+    "replaying a pre-seeded demonstration scenario rather than live LLM reasoning. Although "
+    "prover scripts execute in the sandbox, the proposals, critiques, and report prose are "
+    "simulated."
+)
+
+
 class DualFormatReport(BaseModel):
     title: str
     winning_proposal_id: str
@@ -506,16 +529,39 @@ class DualFormatReport(BaseModel):
     # Which derivation the appendix actually verified, and a visible warning when it is NOT the winner's.
     final_verification_subject: str = ""
     final_verification_caveat: str = ""
+    is_simulated: bool = False
+    simulated_notice: str = ""
+    ai_disclaimer: str = DEFAULT_AI_DISCLAIMER
     decorrelation: DecorrelationSummary | None = None
     generated_at: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
     def to_combined_markdown(self) -> str:
-        appendix_blocks = [
-            f"### Appendix: Final Automated Multi-Prover Verification "
-            f"(`{self.final_verification.status}` · `{self.final_verification.trust_level}`)\n"
-        ]
+        if self.final_verification.status == "VERIFIED" and self.final_verification.trust_level == "SPEC_VERIFIED":
+            appendix_heading = (
+                "### Appendix: Spec-Verified Multi-Prover Verification "
+                f"(`{self.final_verification.status}` · `{self.final_verification.trust_level}`)\n"
+            )
+        elif self.final_verification.status == "VERIFIED":
+            appendix_heading = (
+                "### Appendix: Automated Script Checks — Script Passed "
+                f"(`{self.final_verification.status}` · `{self.final_verification.trust_level}`)\n"
+            )
+        else:
+            appendix_heading = (
+                "### Appendix: Final Automated Multi-Prover Verification "
+                f"(`{self.final_verification.status}` · `{self.final_verification.trust_level}`)\n"
+            )
+        appendix_blocks = [appendix_heading]
+        if (
+            self.final_verification.status == "VERIFIED"
+            and self.final_verification.trust_level != "SPEC_VERIFIED"
+        ):
+            appendix_blocks.append(
+                "> **Verification Scope:** Automated self-authored scripts passed, but no "
+                "user-written or user-approved Phase 0 Physics Constraint Spec verified this derivation.\n"
+            )
         if self.final_verification_caveat:
             appendix_blocks.append(f"> **Caveat:** {self.final_verification_caveat}\n")
         if self.final_verification.verification_warnings:
@@ -577,14 +623,22 @@ class DualFormatReport(BaseModel):
                 f"Diversity Index: `{self.decorrelation.pairwise_diversity_index:.2f}`  \n"
             )
 
+        notice_blocks: list[str] = []
+        if self.is_simulated or self.simulated_notice:
+            sim_text = (self.simulated_notice or DEFAULT_SIMULATED_REPORT_NOTICE).strip()
+            notice_blocks.append(f"> **Warning — Simulated Results:** {sim_text}\n\n")
+        disclaimer_text = (self.ai_disclaimer or DEFAULT_AI_DISCLAIMER).strip()
+        notice_blocks.append(f"> **Warning — AI Can Make Mistakes:** {disclaimer_text}\n\n")
+
         return (
             f"# {self.title}\n\n"
             f"**Contributors:** {', '.join(self.contributors)}  \n"
             f"{decorr_line}"
             f"**Evolutionary Generations:** {self.generations_completed} | "
             f"**Total Budgeted LLM Calls Used:** {self.total_llm_calls_used} | "
-            f"**Final Verification Suite:** `{self.final_verification.status}`\n\n"
-            f"---\n\n"
+            f"**Final Verification Suite:** `{self.final_verification.display_status}`\n\n"
+            + "".join(notice_blocks)
+            + f"---\n\n"
             f"## Part I — Plain Simplified Technical English Report (ASD-STE100)\n\n"
             f"{self.ste100_plain_english_markdown.strip()}\n\n"
             f"---\n\n"
@@ -656,6 +710,13 @@ class MCTSRolloutRequest(BaseModel):
 
 class ChairDirectiveRequest(BaseModel):
     directive: str = Field(min_length=1, max_length=2000)
+
+
+class TestLLMConnectionRequest(BaseModel):
+    llm_config: LLMConfig = Field(default_factory=LLMConfig)
+    decorrelation_preset: DecorrelationPresetName = "uniform"
+    agent_llm_overrides: dict[str, LLMConfig] = Field(default_factory=dict)
+    test_team: bool = False
 
 
 class WorldEvent(BaseModel):

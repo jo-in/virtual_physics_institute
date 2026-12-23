@@ -46,8 +46,9 @@ async def test_redirects_are_not_followed() -> None:
         return httpx.Response(302, headers={"Location": "https://evil.example/feed"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        papers = await arxiv_client.fetch_arxiv_papers("black hole page curve", http_client=client)
+        res = await arxiv_client.fetch_arxiv_papers_ex("black hole page curve", http_client=client)
 
     assert seen == ["export.arxiv.org"]
-    assert papers == arxiv_client._select_fallback("black hole page curve")[:4]
+    assert res.papers == []
+    assert res.error == "HTTP 302"
 

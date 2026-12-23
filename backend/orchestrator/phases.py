@@ -6,6 +6,12 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
+from ..arxiv_client import (
+    fetch_arxiv_papers as _default_fetch_arxiv_papers,
+)
+from ..arxiv_client import (
+    fetch_arxiv_papers_ex,
+)
 from ..latex_extractor import format_literature_grounding_block
 from ..lemma_graph import (
     LemmaGraph,
@@ -16,6 +22,21 @@ from ..lemma_graph import (
 )
 from ..mcts import compute_proposal_reward
 from ..payloads import (
+    BALLOTS_JSON_SCHEMA,
+    BRIDGE_JSON_SCHEMA,
+    COMP_SIGNOFF_JSON_SCHEMA,
+    CONSTRAINT_SPEC_JSON_SCHEMA,
+    CRITIQUE_JSON_SCHEMA,
+    LEMMA_PLAN_JSON_SCHEMA,
+    LEMMA_PROOF_JSON_SCHEMA,
+    LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
+    PHASE2_AUDIT_JSON_SCHEMA,
+    PROPOSAL_JSON_SCHEMA,
+    REBUTTAL_JSON_SCHEMA,
+    REFEREE_SIGNOFF_JSON_SCHEMA,
+    REPAIR_PATCH_JSON_SCHEMA,
+    STE100_JSON_SCHEMA,
+    TECHNICAL_PAPER_JSON_SCHEMA,
     AuditPayload,
     BridgePayload,
     CritiquePayload,
@@ -28,6 +49,7 @@ from ..payloads import (
 )
 from ..provers.coupling import apply_verification_strength
 from ..schemas import (
+    DEFAULT_AI_DISCLAIMER,
     DerivationStep,
     DualFormatReport,
     PhaseId,
@@ -72,7 +94,8 @@ async def _ensure_literature_grounded(session: DeliberationSession) -> str:
             session.project_id
         )
 
-    if not session.papers:
+    if not session._literature_grounded and not session.papers:
+        session._literature_grounded = True
         librarian_id = next(
             (aid for aid, ag in session.agents.items() if ag.profile.home_zone == ZoneId.LIBRARY),
             next(iter(session.agents.keys())),
@@ -88,17 +111,39 @@ async def _ensure_literature_grounded(session: DeliberationSession) -> str:
             if session.store and session.project_id
             else []
         )
+        fetch_error: str | None = None
+        fetched = []
         if session._arxiv_fetcher is not None:
-            fetched = await session._arxiv_fetcher(session.problem, 4)
+            try:
+                fetched = await session._arxiv_fetcher(session.problem, 4)
+            except Exception as exc:  # noqa: BLE001
+                fetch_error = type(exc).__name__
+        elif orch_pkg.fetch_arxiv_papers is _default_fetch_arxiv_papers:
+            res = await fetch_arxiv_papers_ex(session.problem, max_results=4)
+            fetched = res.papers
+            fetch_error = res.error
         else:
-            fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+            try:
+                fetched = await orch_pkg.fetch_arxiv_papers(session.problem, max_results=4)
+            except Exception as exc:  # noqa: BLE001
+                fetch_error = type(exc).__name__
+
+        session.arxiv_fetch_error = fetch_error
         seen_urls = {p.url for p in pinned_refs}
         seen_ids = {p.arxiv_id for p in pinned_refs if p.arxiv_id}
         merged = list(pinned_refs) + [
             p for p in fetched if p.url not in seen_urls and p.arxiv_id not in seen_ids
         ]
         session.papers = merged
-        session._emit("arxiv_loaded", {"papers": [p.model_dump() for p in session.papers]})
+        if fetch_error is not None:
+            session._emit(
+                "arxiv_fetch_failed",
+                {"reason": fetch_error, "pinned_count": len(pinned_refs)},
+            )
+        session._emit(
+            "arxiv_loaded",
+            {"papers": [p.model_dump() for p in session.papers], "fetch_error": fetch_error},
+        )
         session.mcts.ensure_root(session.problem, session._blackboard_dict())
         await session._pause()
 
@@ -143,6 +188,8 @@ async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
                 ),
                 fallback_payload={},
                 allow_reserve=False,
+                json_schema=CONSTRAINT_SPEC_JSON_SCHEMA,
+                schema_name="vpi_constraint_spec",
             )
             if spec_res.fallback_reason is None:
                 parsed_spec = parse_constraint_spec_payload(
@@ -154,6 +201,8 @@ async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
                         "constraint_spec_frozen",
                         {"constraint_spec": parsed_spec.model_dump()},
                     )
+            else:
+                session._check_live_llm_breaker("Phase 0")
             await session._pause()
     elif session.constraint_spec is not None:
         session._emit(
@@ -294,8 +343,8 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
             fallback_payload=tpl,
             allow_reserve=False,
         )
-        if not session.is_preset_scenario and is_live and call_res.fallback_reason is not None:
-            agent.status_text = "Drafting failed (provider fallback)"
+        if is_live and call_res.fallback_reason is not None:
+            agent.status_text = f"Drafting failed ({call_res.fallback_reason})"
             return None
 
         prop = session._build_proposal_from_data(
@@ -319,15 +368,19 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
 
     drafted = await asyncio.gather(*[_draft_one(t) for t in all_draft_targets])
     if (
-        not session.is_preset_scenario
-        and session.llm.is_live_provider
+        session.llm.is_live_provider
         and not any(p is not None for p in drafted)
         and not session.proposals
     ):
         from .session import PhaseExecutionError
 
+        last_reason = (
+            session.live_llm_failures[-1].get("reason", "provider error")
+            if session.live_llm_failures
+            else "provider error"
+        )
         raise PhaseExecutionError(
-            "Phase 1 failed: no live agent produced a valid proposal for this custom problem."
+            f"Phase 1 failed: no live agent produced a valid proposal ({last_reason})."
         )
     priors = {"P1": 0.86, "P2": 0.78, "P3": 0.62, "P4": 0.84}
     for prop in drafted:
@@ -434,6 +487,8 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         user_prompt=build_repair_patch_prompt(compressed, prop),
                         fallback_payload=live_fallback,
                         allow_reserve=False,
+                        json_schema=REPAIR_PATCH_JSON_SCHEMA,
+                        schema_name="vpi_repair_patch",
                     )
                     if patch_call.fallback_reason is not None:
                         session._emit(
@@ -445,6 +500,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                                 "attempt": attempt,
                             },
                         )
+                        session._check_live_llm_breaker("Phase 2 repair")
                         await session._pause()
                         break
 
@@ -621,7 +677,8 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
         lit_block = format_literature_grounding_block(
             session.paper_extractions, session.problem
         )
-        audit_data, _ = await session.llm.call_agent_json(
+        audit_referee_live = session.llm.is_live_for_agent(audit_referee_id)
+        audit_call = await session.llm.call_agent_json_ex(
             agent_id=audit_referee_id,
             agent_Role_prompt=(
                 f"You are {audit_referee.profile.name}, {audit_referee.profile.role_title}."
@@ -635,137 +692,147 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             ),
             fallback_payload=audit_fallback,
             allow_reserve=False,
+            json_schema=PHASE2_AUDIT_JSON_SCHEMA,
+            schema_name="vpi_phase2_audit",
         )
-        audit = coerce_payload(
-            audit_data,
-            AuditPayload,
-            audit_fallback,
-            context="phase2:referee_audit",
-        )
-        active_by_id = {p.proposal_id: p for p in active}
-        adversarial_outcomes: list[dict[str, str]] = []
-
-        # Execute independent adversarial SymPy checks authored by the Referee.
-        for spec in coerce_adversarial_checks(audit_data.get("adversarial_checks")):
-            target_pid = spec["target_proposal_id"]
-            target_prop = active_by_id.get(target_pid)
-            if target_prop is None or target_prop.verification.status not in ("VERIFIED", "WARNING"):
-                continue
-
-            adv_artifact = await session._run_verification(
-                spec["sympy_code"],
-                "",
-                "",
-                None,
-                0,
-                audit_referee.profile.name,
+        if audit_referee_live and audit_call.fallback_reason is not None:
+            audit_referee.status_text = f"Audit failed ({audit_call.fallback_reason})"
+            session._check_live_llm_breaker("Phase 2 audit")
+        else:
+            audit_data = audit_call.data
+            audit = coerce_payload(
+                audit_data,
+                AuditPayload,
+                audit_fallback,
+                context="phase2:referee_audit",
             )
-            adv_check = ProverCheckResult(
-                prover="sympy",
-                engine_used="referee-adversarial-sympy",
-                code=spec["sympy_code"],
-                status=adv_artifact.status,
-                stdout=adv_artifact.stdout,
-                stderr=adv_artifact.stderr,
-                duration_ms=adv_artifact.duration_ms,
-            )
+            active_by_id = {p.proposal_id: p for p in active}
+            adversarial_outcomes: list[dict[str, str]] = []
 
-            if adv_artifact.status == "VERIFIED":
-                target_prop.verification.adversarial_check = adv_check
-                if target_prop.verification.status == "VERIFIED":
-                    target_prop.verification.trust_level = "ADVERSARIALLY_VERIFIED"
-                outcome = "CORROBORATED"
-            elif (
-                adv_artifact.status == "FAILED"
-                and "AssertionError" in adv_artifact.stderr
-                and "AST Sandbox Rejection" not in adv_artifact.stderr
-            ):
-                target_prop.verification.adversarial_check = adv_check
-                target_prop.verification.status = "FAILED"
-                target_prop.verification.trust_level = "UNVERIFIED"
-                falsif_note = (
-                    f"[REFEREE ADVERSARIAL FALSIFICATION] {spec['rationale'] or 'Independent check failed'}: "
-                    f"{adv_artifact.stderr[:240]}"
+            # Execute independent adversarial SymPy checks authored by the Referee.
+            for spec in coerce_adversarial_checks(audit_data.get("adversarial_checks")):
+                target_pid = spec["target_proposal_id"]
+                target_prop = active_by_id.get(target_pid)
+                if target_prop is None or target_prop.verification.status not in ("VERIFIED", "WARNING"):
+                    continue
+
+                adv_artifact = await session._run_verification(
+                    spec["sympy_code"],
+                    "",
+                    "",
+                    None,
+                    0,
+                    audit_referee.profile.name,
                 )
-                target_prop.verification.stderr = (
-                    f"{target_prop.verification.stderr}\n{falsif_note}".strip()
-                    if target_prop.verification.stderr
-                    else falsif_note
+                adv_check = ProverCheckResult(
+                    prover="sympy",
+                    engine_used="referee-adversarial-sympy",
+                    code=spec["sympy_code"],
+                    status=adv_artifact.status,
+                    stdout=adv_artifact.stdout,
+                    stderr=adv_artifact.stderr,
+                    duration_ms=adv_artifact.duration_ms,
                 )
-                if falsif_note not in session.audit_flags:
-                    session.audit_flags.append(falsif_note)
-                outcome = "FALSIFIED"
-            else:
-                adv_check.status = (
-                    "UNAVAILABLE" if adv_artifact.status == "UNAVAILABLE" else "WARNING"
-                )
-                target_prop.verification.adversarial_check = adv_check
-                outcome = "SCRIPT_ERROR"
 
-            nid = f"N-{target_prop.proposal_id}"
-            if nid in session.mcts.nodes:
-                session.mcts.update_node_from_proposal(nid, target_prop, session._blackboard_dict())
-            adversarial_outcomes.append(
-                {
-                    "proposal_id": target_pid,
-                    "outcome": outcome,
-                    "status": target_prop.verification.status,
-                    "trust_level": target_prop.verification.trust_level,
-                }
-            )
-            session._emit(
-                "adversarial_verification_completed",
-                {
-                    "proposal_id": target_pid,
-                    "referee_name": audit_referee.profile.name,
-                    "rationale": spec["rationale"],
-                    "outcome": outcome,
-                    "proposal_status": target_prop.verification.status,
-                    "trust_level": target_prop.verification.trust_level,
-                    "adversarial_check": adv_check.model_dump(),
-                },
-            )
+                if adv_artifact.status == "VERIFIED":
+                    target_prop.verification.adversarial_check = adv_check
+                    if (
+                        target_prop.verification.status == "VERIFIED"
+                        and target_prop.verification.trust_level != "SPEC_VERIFIED"
+                    ):
+                        target_prop.verification.trust_level = "ADVERSARIALLY_VERIFIED"
+                    outcome = "CORROBORATED"
+                elif (
+                    adv_artifact.status == "FAILED"
+                    and "AssertionError" in adv_artifact.stderr
+                    and "AST Sandbox Rejection" not in adv_artifact.stderr
+                ):
+                    target_prop.verification.adversarial_check = adv_check
+                    target_prop.verification.status = "FAILED"
+                    target_prop.verification.trust_level = "UNVERIFIED"
+                    falsif_note = (
+                        f"[REFEREE ADVERSARIAL FALSIFICATION] {spec['rationale'] or 'Independent check failed'}: "
+                        f"{adv_artifact.stderr[:240]}"
+                    )
+                    target_prop.verification.stderr = (
+                        f"{target_prop.verification.stderr}\n{falsif_note}".strip()
+                        if target_prop.verification.stderr
+                        else falsif_note
+                    )
+                    if falsif_note not in session.audit_flags:
+                        session.audit_flags.append(falsif_note)
+                    outcome = "FALSIFIED"
+                else:
+                    adv_check.status = (
+                        "UNAVAILABLE" if adv_artifact.status == "UNAVAILABLE" else "WARNING"
+                    )
+                    target_prop.verification.adversarial_check = adv_check
+                    outcome = "SCRIPT_ERROR"
 
-        # Mechanically downgrade VERIFIED proposals flagged as weak/uncoupled by the Referee.
-        suspicious_ids: list[str] = []
-        for raw_pid in audit.get("suspicious_proposal_ids", []):
-            pid = str(raw_pid).strip()
-            target_prop = active_by_id.get(pid)
-            if (
-                target_prop is not None
-                and target_prop.verification.status == "VERIFIED"
-                and target_prop.verification.trust_level != "ADVERSARIALLY_VERIFIED"
-            ):
-                target_prop.verification.status = "WARNING"
-                target_prop.verification.trust_level = "SELF_VERIFIED_WEAK"
-                warn_msg = "Flagged by Adversarial Referee as weak or uncoupled self-verification."
-                if warn_msg not in target_prop.verification.verification_warnings:
-                    target_prop.verification.verification_warnings.append(warn_msg)
-                flag_msg = f"{pid} downgraded to WARNING by Adversarial Referee ({warn_msg})"
-                if flag_msg not in session.audit_flags:
-                    session.audit_flags.append(flag_msg)
                 nid = f"N-{target_prop.proposal_id}"
                 if nid in session.mcts.nodes:
-                    session.mcts.update_node_from_proposal(
-                        nid, target_prop, session._blackboard_dict()
-                    )
-                suspicious_ids.append(pid)
+                    session.mcts.update_node_from_proposal(nid, target_prop, session._blackboard_dict())
+                adversarial_outcomes.append(
+                    {
+                        "proposal_id": target_pid,
+                        "outcome": outcome,
+                        "status": target_prop.verification.status,
+                        "trust_level": target_prop.verification.trust_level,
+                    }
+                )
+                session._emit(
+                    "adversarial_verification_completed",
+                    {
+                        "proposal_id": target_pid,
+                        "referee_name": audit_referee.profile.name,
+                        "rationale": spec["rationale"],
+                        "outcome": outcome,
+                        "proposal_status": target_prop.verification.status,
+                        "trust_level": target_prop.verification.trust_level,
+                        "adversarial_check": adv_check.model_dump(),
+                    },
+                )
 
-        for flag in audit["fatal_flags"]:
-            cleaned_flag = str(flag).strip()
-            if cleaned_flag and cleaned_flag not in session.audit_flags:
-                session.audit_flags.append(cleaned_flag)
-        audit_referee.last_speech = str(audit["summary"])
-        session._emit(
-            "verification_audited",
-            {
-                "generation": session.generation,
-                "fatal_flags": list(audit["fatal_flags"]),
-                "suspicious_proposal_ids": suspicious_ids,
-                "adversarial_outcomes": adversarial_outcomes,
-                "summary": str(audit["summary"]),
-            },
-        )
+            # Mechanically downgrade VERIFIED proposals flagged as weak/uncoupled by the Referee.
+            suspicious_ids: list[str] = []
+            for raw_pid in audit.get("suspicious_proposal_ids", []):
+                pid = str(raw_pid).strip()
+                target_prop = active_by_id.get(pid)
+                if (
+                    target_prop is not None
+                    and target_prop.verification.status == "VERIFIED"
+                    and target_prop.verification.trust_level != "ADVERSARIALLY_VERIFIED"
+                ):
+                    target_prop.verification.status = "WARNING"
+                    target_prop.verification.trust_level = "SELF_VERIFIED_WEAK"
+                    warn_msg = "Flagged by Adversarial Referee as weak or uncoupled self-verification."
+                    if warn_msg not in target_prop.verification.verification_warnings:
+                        target_prop.verification.verification_warnings.append(warn_msg)
+                    flag_msg = f"{pid} downgraded to WARNING by Adversarial Referee ({warn_msg})"
+                    if flag_msg not in session.audit_flags:
+                        session.audit_flags.append(flag_msg)
+                    nid = f"N-{target_prop.proposal_id}"
+                    if nid in session.mcts.nodes:
+                        session.mcts.update_node_from_proposal(
+                            nid, target_prop, session._blackboard_dict()
+                        )
+                    suspicious_ids.append(pid)
+
+            for flag in audit["fatal_flags"]:
+                cleaned_flag = str(flag).strip()
+                if cleaned_flag and cleaned_flag not in session.audit_flags:
+                    session.audit_flags.append(cleaned_flag)
+            audit_referee.last_speech = str(audit["summary"])
+            session._emit(
+                "verification_audited",
+                {
+                    "generation": session.generation,
+                    "fatal_flags": list(audit["fatal_flags"]),
+                    "suspicious_proposal_ids": suspicious_ids,
+                    "adversarial_outcomes": adversarial_outcomes,
+                    "summary": str(audit["summary"]),
+                },
+            )
 
     # Optional WS-3 Cross-Method Triangulation across surviving VERIFIED proposals
     if session.enable_triangulation:
@@ -788,7 +855,11 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
         active_lookup = {p.proposal_id: p for p in active}
         for pid in tri_summary.triangulated_proposal_ids:
             tri_prop = active_lookup.get(pid)
-            if tri_prop is not None and tri_prop.verification.status == "VERIFIED":
+            if (
+                tri_prop is not None
+                and tri_prop.verification.status == "VERIFIED"
+                and tri_prop.verification.trust_level != "SPEC_VERIFIED"
+            ):
                 tri_prop.verification.trust_level = "TRIANGULATED_VERIFIED"
                 nid = f"N-{tri_prop.proposal_id}"
                 if nid in session.mcts.nodes:
@@ -992,7 +1063,7 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                 compressed, target_prop, r, prior_for_target
             )
 
-            if rev_live and not session.is_preset_scenario:
+            if rev_live:
                 call_res = await session.llm.call_agent_json_ex(
                     agent_id=rev_id,
                     agent_Role_prompt=f"You are {reviewer.profile.name}, {reviewer.profile.role_title}.",
@@ -1002,9 +1073,12 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                     user_prompt=critique_prompt,
                     fallback_payload=ct,
                     allow_reserve=False,
+                    json_schema=CRITIQUE_JSON_SCHEMA,
+                    schema_name="vpi_critique",
                 )
                 if call_res.fallback_reason is not None:
-                    reviewer.status_text = "Critique skipped (provider fallback)"
+                    reviewer.status_text = f"Critique failed ({call_res.fallback_reason})"
+                    session._check_live_llm_breaker("Phase 3 critique")
                     continue
                 raw_cdata = call_res.data
             else:
@@ -1033,7 +1107,7 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                     objection_text,
                 )
 
-            rebuttal_text = str(cdata.get("rebuttal", ct["rebuttal"]))
+            rebuttal_text = str(cdata.get("rebuttal", "" if rev_live else ct["rebuttal"]))
             if (
                 target_prop.author_id != rev_id
                 and session.budget.can_spend(target_prop.author_id, allow_reserve=False)
@@ -1049,31 +1123,58 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                     f"Rebutting {reviewer.profile.name}",
                     pre_author_speech,
                 )
-                reb_data, _ = await session.llm.call_agent_json(
-                    agent_id=target_prop.author_id,
-                    agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
-                    phase=session.phase.value,
-                    generation=session.generation,
-                    purpose=f"Gen-{session.generation} Round-{r} Author Rebuttal for {target_prop.proposal_id}",
-                    user_prompt=build_rebuttal_prompt(target_prop, severity_val, objection_text),
-                    fallback_payload={"rebuttal": rebuttal_text, "resolved": resolved_flag},
-                    allow_reserve=False,
-                )
-                reb_data = coerce_payload(
-                    reb_data,
-                    RebuttalPayload,
-                    {"rebuttal": rebuttal_text, "resolved": resolved_flag},
-                    context=f"rebuttal:{target_prop.proposal_id}",
-                )
-                rebuttal_text = str(reb_data.get("rebuttal", rebuttal_text))
-                resolved_flag = bool(reb_data.get("resolved", resolved_flag))
                 if author_live:
-                    session._move_agent(
-                        target_prop.author_id,
-                        ZoneId.PODIUM,
-                        f"Rebutted {reviewer.profile.name}",
-                        rebuttal_text,
+                    reb_call = await session.llm.call_agent_json_ex(
+                        agent_id=target_prop.author_id,
+                        agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose=f"Gen-{session.generation} Round-{r} Author Rebuttal for {target_prop.proposal_id}",
+                        user_prompt=build_rebuttal_prompt(target_prop, severity_val, objection_text),
+                        fallback_payload={},
+                        allow_reserve=False,
+                        json_schema=REBUTTAL_JSON_SCHEMA,
+                        schema_name="vpi_rebuttal",
                     )
+                    if reb_call.fallback_reason is not None:
+                        author.status_text = f"Rebuttal failed ({reb_call.fallback_reason})"
+                        rebuttal_text = ""
+                        resolved_flag = False
+                        session._check_live_llm_breaker("Phase 3 rebuttal")
+                    else:
+                        reb_data = coerce_payload(
+                            reb_call.data,
+                            RebuttalPayload,
+                            {"rebuttal": "", "resolved": False},
+                            context=f"rebuttal:{target_prop.proposal_id}",
+                        )
+                        rebuttal_text = str(reb_data.get("rebuttal", ""))
+                        resolved_flag = bool(reb_data.get("resolved", False))
+                        session._move_agent(
+                            target_prop.author_id,
+                            ZoneId.PODIUM,
+                            f"Rebutted {reviewer.profile.name}",
+                            rebuttal_text,
+                        )
+                else:
+                    reb_data, _ = await session.llm.call_agent_json(
+                        agent_id=target_prop.author_id,
+                        agent_Role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose=f"Gen-{session.generation} Round-{r} Author Rebuttal for {target_prop.proposal_id}",
+                        user_prompt=build_rebuttal_prompt(target_prop, severity_val, objection_text),
+                        fallback_payload={"rebuttal": rebuttal_text, "resolved": resolved_flag},
+                        allow_reserve=False,
+                    )
+                    reb_data = coerce_payload(
+                        reb_data,
+                        RebuttalPayload,
+                        {"rebuttal": rebuttal_text, "resolved": resolved_flag},
+                        context=f"rebuttal:{target_prop.proposal_id}",
+                    )
+                    rebuttal_text = str(reb_data.get("rebuttal", rebuttal_text))
+                    resolved_flag = bool(reb_data.get("resolved", resolved_flag))
 
             critique = StepCritique(
                 critique_id=f"C-G{session.generation}-R{r}-{idx+1}",
@@ -1114,6 +1215,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
     compressed = json.dumps(session._blackboard_dict())
 
     gen_votes: list[RubricVote] = []
+    live_vote_failures = 0
     for voter_id, voter in session.agents.items():
         if not session.budget.can_spend(voter_id, allow_reserve=False):
             continue
@@ -1128,17 +1230,39 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         if not eligible_targets:
             continue
 
+        voter_live = session.llm.is_live_for_agent(voter_id)
         default_ballot = {"ballots": [session._default_rubric_scores(p) for p in eligible_targets]}
-        vdata, _ = await session.llm.call_agent_json(
-            agent_id=voter_id,
-            agent_Role_prompt=f"You are {voter.profile.name}, {voter.profile.role_title}.",
-            phase=session.phase.value,
-            generation=session.generation,
-            purpose=f"Gen-{session.generation} 4-Axis Rubric Ballot",
-            user_prompt=build_rubric_ballot_prompt(compressed, eligible_targets),
-            fallback_payload=default_ballot,
-            allow_reserve=False,
-        )
+        if voter_live:
+            vote_call = await session.llm.call_agent_json_ex(
+                agent_id=voter_id,
+                agent_Role_prompt=f"You are {voter.profile.name}, {voter.profile.role_title}.",
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose=f"Gen-{session.generation} 4-Axis Rubric Ballot",
+                user_prompt=build_rubric_ballot_prompt(compressed, eligible_targets),
+                fallback_payload={},
+                allow_reserve=False,
+                json_schema=BALLOTS_JSON_SCHEMA,
+                schema_name="vpi_rubric_ballots",
+            )
+            if vote_call.fallback_reason is not None:
+                live_vote_failures += 1
+                voter.status_text = f"Ballot failed ({vote_call.fallback_reason})"
+                session._check_live_llm_breaker("Phase 4 vote")
+                await session._pause()
+                continue
+            vdata = vote_call.data
+        else:
+            vdata, _ = await session.llm.call_agent_json(
+                agent_id=voter_id,
+                agent_Role_prompt=f"You are {voter.profile.name}, {voter.profile.role_title}.",
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose=f"Gen-{session.generation} 4-Axis Rubric Ballot",
+                user_prompt=build_rubric_ballot_prompt(compressed, eligible_targets),
+                fallback_payload=default_ballot,
+                allow_reserve=False,
+            )
 
         by_target = coerce_ballots(
             vdata.get("ballots"),
@@ -1146,6 +1270,8 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         )
         for target in eligible_targets:
             if target.author_id == voter_id:
+                continue
+            if voter_live and target.proposal_id not in by_target:
                 continue
             b = by_target.get(target.proposal_id, session._default_rubric_scores(target))
             vote = RubricVote(
@@ -1162,6 +1288,23 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
             session.votes.append(vote)
             gen_votes.append(vote)
         await session._pause()
+
+    if (
+        session.llm.is_live_provider
+        and active
+        and not gen_votes
+        and (live_vote_failures > 0 or any(p.verification.status != "FAILED" for p in active))
+    ):
+        from .session import PhaseExecutionError
+
+        last_reason = (
+            session.live_llm_failures[-1].get("reason", "provider error")
+            if session.live_llm_failures
+            else "no live ballots submitted"
+        )
+        raise PhaseExecutionError(
+            f"Phase 4 failed: no live agent submitted a valid rubric ballot ({last_reason})."
+        )
 
     leaderboard: list[dict[str, Any]] = []
     bb_now = session._blackboard_dict()
@@ -1283,7 +1426,7 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             ),
             "suggested_ansatz_latex": "",
         }
-        bridge_raw, _ = await session.llm.call_agent_json(
+        bridge_call = await session.llm.call_agent_json_ex(
             agent_id=scholar_id,
             agent_Role_prompt=f"You are {scholar_profile.name}, {scholar_profile.role_title}.",
             phase=session.phase.value,
@@ -1297,21 +1440,29 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             ),
             fallback_payload=bridge_fallback,
             allow_reserve=False,
+            json_schema=BRIDGE_JSON_SCHEMA,
+            schema_name="vpi_scholar_bridge",
         )
-        bridge_data = coerce_payload(
-            bridge_raw,
-            BridgePayload,
-            bridge_fallback,
-            context=f"gen{session.generation}:scholar_bridge",
-        )
-        session.agents[scholar_id].last_speech = str(bridge_data["bridge_idea"])
-        if scholar_live:
-            session._move_agent(
-                scholar_id,
-                ZoneId.CHALKBOARD,
-                f"Proposed Gen-{session.generation} bridge",
-                str(bridge_data["bridge_idea"]),
+        if scholar_live and bridge_call.fallback_reason is not None:
+            session.agents[scholar_id].status_text = (
+                f"Bridge failed ({bridge_call.fallback_reason})"
             )
+            session._check_live_llm_breaker("Gen evolution bridge")
+        else:
+            bridge_data = coerce_payload(
+                bridge_call.data,
+                BridgePayload,
+                bridge_fallback,
+                context=f"gen{session.generation}:scholar_bridge",
+            )
+            session.agents[scholar_id].last_speech = str(bridge_data["bridge_idea"])
+            if scholar_live:
+                session._move_agent(
+                    scholar_id,
+                    ZoneId.CHALKBOARD,
+                    f"Proposed Gen-{session.generation} bridge",
+                    str(bridge_data["bridge_idea"]),
+                )
 
     theorist_live = session.llm.is_live_for_agent(theorist_id)
     pre_theorist_speech = (
@@ -1333,7 +1484,7 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             f"Scholar Bridge Idea: {bridge_data['bridge_idea']}\n"
             f"Suggested Bridge Ansatz: {bridge_data['suggested_ansatz_latex']}\n"
         )
-    data, _ = await session.llm.call_agent_json(
+    synth_call = await session.llm.call_agent_json_ex(
         agent_id=theorist_id,
         agent_Role_prompt=f"You are {theorist.profile.name}, {theorist.profile.role_title}.",
         phase=session.phase.value,
@@ -1349,7 +1500,14 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
         ),
         fallback_payload=synth_tpl,
         allow_reserve=False,
+        json_schema=PROPOSAL_JSON_SCHEMA,
+        schema_name="vpi_proposal",
     )
+    if theorist_live and synth_call.fallback_reason is not None:
+        theorist.status_text = f"Synthesis failed ({synth_call.fallback_reason})"
+        session._check_live_llm_breaker("Gen evolution synthesis")
+        return
+    data = synth_call.data
 
     evolved = session._build_proposal_from_data(
         proposal_id=pid,
@@ -1393,7 +1551,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
     winner = session._select_winner()
     session.winning_proposal_id = winner.proposal_id
     g2_tpl = session._blueprint["gen2_refined_proposal"]
-    is_custom_live = (not session.is_preset_scenario) and session.llm.is_live_provider
+    is_custom_live = session.llm.is_live_provider
 
     if is_custom_live:
         final_code = winner.verification.code
@@ -1460,6 +1618,11 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             final_verif.status = "WARNING"
             final_verif.trust_level = "SELF_VERIFIED_WEAK"
         elif (
+            winner.verification.trust_level == "SPEC_VERIFIED"
+            and final_verif.status == "VERIFIED"
+        ):
+            final_verif.trust_level = "SPEC_VERIFIED"
+        elif (
             winner.verification.trust_level == "TRIANGULATED_VERIFIED"
             and final_verif.status == "VERIFIED"
         ):
@@ -1518,7 +1681,8 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "verified": final_verif.status == "VERIFIED",
             "summary": f"Final multi-prover suite status: {final_verif.status}.",
         }
-        comp_data, _ = await session.llm.call_agent_json(
+        comp_live = session.llm.is_live_for_agent(comp_id)
+        comp_call = await session.llm.call_agent_json_ex(
             agent_id=comp_id,
             agent_Role_prompt=f"You are {comp_agent.profile.name}, {comp_agent.profile.role_title}.",
             phase=session.phase.value,
@@ -1531,21 +1695,28 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             ),
             fallback_payload=comp_fallback,
             allow_reserve=True,
+            json_schema=COMP_SIGNOFF_JSON_SCHEMA,
+            schema_name="vpi_comp_signoff",
         )
-        comp_summary = (
-            str(comp_data.get("summary", "")).strip()
-            or str(comp_fallback["summary"])
-        )
-        comp_agent.last_speech = comp_summary
-        session._emit(
-            "final_verification_signed_off",
-            {
-                "subject": appendix_subject,
-                "status": final_verif.status,
-                "verified": bool(comp_data.get("verified", comp_fallback["verified"])),
-                "summary": comp_summary,
-            },
-        )
+        if comp_live and comp_call.fallback_reason is not None:
+            comp_agent.status_text = f"Sign-off failed ({comp_call.fallback_reason})"
+            session._check_live_llm_breaker("Phase 5 verification sign-off")
+        else:
+            comp_data = comp_call.data
+            comp_summary = (
+                str(comp_data.get("summary", "")).strip()
+                or str(comp_fallback["summary"])
+            )
+            comp_agent.last_speech = comp_summary
+            session._emit(
+                "final_verification_signed_off",
+                {
+                    "subject": appendix_subject,
+                    "status": final_verif.status,
+                    "verified": bool(comp_data.get("verified", comp_fallback["verified"])),
+                    "summary": comp_summary,
+                },
+            )
 
     ste_fallback = (
         build_custom_ste100_fallback(session, winner, final_verif)
@@ -1582,7 +1753,11 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             ),
             fallback_payload={"ste100_markdown": ste_fallback},
             allow_reserve=True,
+            json_schema=STE100_JSON_SCHEMA,
+            schema_name="vpi_ste100_report",
         )
+        if ste_call.fallback_reason is not None:
+            session._check_live_llm_breaker("Phase 5 STE-100 report")
         raw_ste = ste_call.data.get("ste100_markdown")
         if is_custom_live and (
             ste_call.fallback_reason is not None
@@ -1640,7 +1815,11 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                 "technical_paper_markdown": paper_fallback,
             },
             allow_reserve=True,
+            json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
+            schema_name="vpi_technical_paper",
         )
+        if paper_call.fallback_reason is not None:
+            session._check_live_llm_breaker("Phase 5 technical paper")
         raw_paper = paper_call.data.get("technical_paper_markdown")
         raw_title = paper_call.data.get("title")
         if is_custom_live and (
@@ -1696,7 +1875,8 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "approved": final_verif.status == "VERIFIED",
             "caveats": [],
         }
-        signoff_raw, _ = await session.llm.call_agent_json(
+        signoff_live = session.llm.is_live_for_agent(signoff_referee_id)
+        signoff_call = await session.llm.call_agent_json_ex(
             agent_id=signoff_referee_id,
             agent_Role_prompt=(
                 f"You are {signoff_referee.profile.name}, {signoff_referee.profile.role_title}."
@@ -1711,33 +1891,54 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             ),
             fallback_payload=signoff_fallback,
             allow_reserve=True,
+            json_schema=REFEREE_SIGNOFF_JSON_SCHEMA,
+            schema_name="vpi_referee_signoff",
         )
-        signoff = coerce_payload(
-            signoff_raw,
-            SignoffPayload,
-            signoff_fallback,
-            context="phase5:referee_signoff",
-        )
-        ref_caveats = [str(c).strip() for c in signoff["caveats"] if str(c).strip()]
-        if ref_caveats:
-            for cav in ref_caveats:
-                if cav not in caveat_parts:
-                    caveat_parts.append(cav)
-            bullets = "\n".join(f"- {cav}" for cav in ref_caveats)
-            tech_paper_md = f"{tech_paper_md.rstrip()}\n\n### Referee Sign-Off Caveats\n{bullets}\n"
-            status_word = "approved" if signoff["approved"] else "conditional"
-            signoff_referee.last_speech = (
-                f"Referee sign-off ({status_word}): {'; '.join(ref_caveats)[:220]}"
+        if signoff_live and signoff_call.fallback_reason is not None:
+            signoff_referee.status_text = f"Sign-off failed ({signoff_call.fallback_reason})"
+            caveat_parts.append(
+                f"Final referee sign-off did not complete ({signoff_call.fallback_reason})."
             )
+            session._check_live_llm_breaker("Phase 5 referee sign-off")
         else:
-            signoff_referee.last_speech = (
-                "Verified validity boundaries, limiting cases, and STE-100 clarity."
-                if signoff["approved"]
-                else "Referee sign-off completed with reservations."
+            signoff = coerce_payload(
+                signoff_call.data,
+                SignoffPayload,
+                signoff_fallback,
+                context="phase5:referee_signoff",
             )
-        session._emit(
-            "manuscript_signed_off",
-            {"approved": bool(signoff["approved"]), "caveats": ref_caveats},
+            ref_caveats = [str(c).strip() for c in signoff["caveats"] if str(c).strip()]
+            if ref_caveats:
+                for cav in ref_caveats:
+                    if cav not in caveat_parts:
+                        caveat_parts.append(cav)
+                bullets = "\n".join(f"- {cav}" for cav in ref_caveats)
+                tech_paper_md = f"{tech_paper_md.rstrip()}\n\n### Referee Sign-Off Caveats\n{bullets}\n"
+                status_word = "approved" if signoff["approved"] else "conditional"
+                signoff_referee.last_speech = (
+                    f"Referee sign-off ({status_word}): {'; '.join(ref_caveats)[:220]}"
+                )
+            else:
+                signoff_referee.last_speech = (
+                    "Verified validity boundaries, limiting cases, and STE-100 clarity."
+                    if signoff["approved"]
+                    else "Referee sign-off completed with reservations."
+                )
+            session._emit(
+                "manuscript_signed_off",
+                {"approved": bool(signoff["approved"]), "caveats": ref_caveats},
+            )
+
+    if session.live_llm_failures:
+        reasons_seen: list[str] = []
+        for entry in session.live_llm_failures:
+            r_str = str(entry.get("reason") or "").strip()
+            if r_str and r_str not in reasons_seen:
+                reasons_seen.append(r_str)
+        summary_reasons = "; ".join(reasons_seen[:3]) or "provider error"
+        caveat_parts.append(
+            f"{len(session.live_llm_failures)} live LLM call(s) failed during this session and were "
+            f"skipped without substituting canned data ({summary_reasons})."
         )
 
     appendix_caveat = " ".join(p.strip() for p in caveat_parts if p.strip())
@@ -1753,6 +1954,9 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         final_verification=final_verif,
         final_verification_subject=appendix_subject,
         final_verification_caveat=appendix_caveat,
+        is_simulated=not session.llm.is_live_provider,
+        simulated_notice=session.simulated_notice(),
+        ai_disclaimer=DEFAULT_AI_DISCLAIMER,
         decorrelation=session.llm.decorrelation_summary,
     )
     session._emit("synthesis_ready", {"report": session.report.model_dump()})
@@ -1802,8 +2006,11 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
         ),
         fallback_payload={},
         allow_reserve=False,
+        json_schema=LEMMA_PLAN_JSON_SCHEMA,
+        schema_name="vpi_lemma_plan",
     )
     if plan_res.fallback_reason is not None:
+        session._check_live_llm_breaker("Phase 1 lemma plan")
         return None
 
     graph: LemmaGraph | None = parse_lemma_plan_payload(
@@ -1853,10 +2060,14 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
             ),
             fallback_payload={},
             allow_reserve=False,
+            json_schema=LEMMA_PROOF_JSON_SCHEMA,
+            scratchpad_json_schema=LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
+            schema_name="vpi_lemma_proof",
         )
         if prove_res.fallback_reason is not None or not isinstance(prove_res.data, dict):
             node.verification_status = "FAILED"
-            node.stderr = f"Provider fallback: {prove_res.fallback_reason}"
+            node.stderr = f"Provider failure: {prove_res.fallback_reason}"
+            session._check_live_llm_breaker(f"Phase 1 lemma {lid}")
             continue
 
         node.author_id = aid
@@ -1885,8 +2096,11 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
                 user_prompt=repair_prompt,
                 fallback_payload={},
                 allow_reserve=False,
+                json_schema=LEMMA_PROOF_JSON_SCHEMA,
+                schema_name="vpi_lemma_proof",
             )
             if rep_res.fallback_reason is not None or not isinstance(rep_res.data, dict):
+                session._check_live_llm_breaker(f"Phase 1 lemma repair {lid}")
                 break
             if rep_res.data.get("latex"):
                 node.latex = str(rep_res.data["latex"])

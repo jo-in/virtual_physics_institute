@@ -1,14 +1,40 @@
 /* Dual-format publication viewer (ASD-STE100 + Technical Physics Paper) and preview tile. */
 
-import { escapeHtml, renderMarkdownToHtml, state, typesetMath } from "./state.js";
+import {
+  DEFAULT_AI_DISCLAIMER,
+  DEFAULT_SIMULATED_NOTICE,
+  escapeHtml,
+  renderMarkdownToHtml,
+  state,
+  typesetMath,
+} from "./state.js";
+
+function isSimulatedReport(r) {
+  if (!r) return false;
+  if (r.is_simulated || r.simulated_notice || state.isSimulated) return true;
+  const assignments = r.decorrelation?.agent_assignments;
+  if (assignments && typeof assignments === "object") {
+    const entries = Object.values(assignments);
+    if (entries.length > 0 && entries.every((a) => a && a.provider === "benchmark")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function renderReportPreview() {
   const el = document.getElementById("preview-report");
   if (!el) return;
   if (state.report) {
     const vStatus = state.report.final_verification?.status;
+    const vTrust = state.report.final_verification?.trust_level;
+    const isSpecVerified = vStatus === "VERIFIED" && vTrust === "SPEC_VERIFIED";
+    const simulated = isSimulatedReport(state.report);
     const pillMap = {
-      VERIFIED: ["status-VERIFIED", "Published · Verified ✓"],
+      VERIFIED: [
+        "status-VERIFIED",
+        isSpecVerified ? "Published · Spec Verified ✓" : "Published · Script Passed",
+      ],
       WARNING: ["status-WARNING", "Published · Warning"],
       UNAVAILABLE: ["status-UNAVAILABLE", "Published · Unverified"],
       FAILED: ["status-FAILED", "Published · Failed"],
@@ -17,6 +43,7 @@ export function renderReportPreview() {
     el.innerHTML = `
       <div class="preview-row">
         <span class="status-pill ${pillCls}">${pillText}</span>
+        ${simulated ? '<span class="status-pill status-WARNING">Simulated</span>' : ""}
         <span class="badge">STE-100 + Technical Paper</span>
         <span class="badge">⬇ .md ready</span>
       </div>
@@ -41,6 +68,30 @@ export function renderFinalReport() {
   if (!container) return;
   const downloadUrl = `/api/sessions/${state.sessionId}/report.md`;
 
+  const isSpecVerified =
+    r.final_verification.status === "VERIFIED" &&
+    r.final_verification.trust_level === "SPEC_VERIFIED";
+  const statusLabel =
+    r.final_verification.status === "VERIFIED"
+      ? isSpecVerified
+        ? "Spec Verified ✓"
+        : "Script Passed (Self-Check)"
+      : r.final_verification.status;
+  const scopeNote =
+    r.final_verification.status === "VERIFIED" && !isSpecVerified
+      ? `<div class="empty-hint" style="border-left:3px solid var(--border);padding:6px 10px;margin-bottom:8px;"><strong>Verification Scope:</strong> Automated self-authored scripts passed, but no user-written or user-approved Phase 0 Physics Constraint Spec verified this derivation.</div>`
+      : "";
+
+  const simulated = isSimulatedReport(r);
+  const simulatedBanner = simulated
+    ? `<div class="notice-banner notice-banner-warning" role="alert"><strong>⚠ Simulated Results:</strong> ${escapeHtml(
+        r.simulated_notice || state.simulatedNotice || DEFAULT_SIMULATED_NOTICE
+      )}</div>`
+    : "";
+  const aiDisclaimerBanner = `<div class="notice-banner notice-banner-ai" role="note"><strong>ℹ AI Can Make Mistakes:</strong> ${escapeHtml(
+    r.ai_disclaimer || DEFAULT_AI_DISCLAIMER
+  )}</div>`;
+
   container.innerHTML = `
     <div class="report-header-bar">
       <div>
@@ -49,11 +100,14 @@ export function renderFinalReport() {
           Co-Authors: ${escapeHtml(r.contributors.join(", "))} ·
           Generations: ${r.generations_completed} ·
           Total Budgeted LLM Calls: ${r.total_llm_calls_used} ·
-          Final Verification Suite: <strong style="color:var(--verified)">${r.final_verification.status}</strong>
+          Final Check Status: <strong style="color:var(--verified)">${escapeHtml(statusLabel)}</strong>
         </div>
       </div>
       <a href="${downloadUrl}" class="btn btn-primary" style="text-decoration:none;">⬇ Download Full .md Report</a>
     </div>
+
+    ${simulatedBanner}
+    ${aiDisclaimerBanner}
 
     <div class="report-section-card ste100-card math-target">
       <span class="section-tag tag-ste">Part I · Plain Simplified Technical English (ASD-STE100)</span>
@@ -63,7 +117,12 @@ export function renderFinalReport() {
     <div class="report-section-card paper-card math-target">
       <span class="section-tag tag-paper">Part II · Full Technical Physics Paper (Mathematics &amp; Derivations)</span>
       <div class="markdown-body">${renderMarkdownToHtml(r.technical_paper_markdown)}</div>
-      <h3 style="margin-top:16px;margin-bottom:6px;font-size:14px;">Appendix: Final Automated Multi-Prover Verification (SymPy + Cadabra2 + Lean 4 / PhysLean)</h3>
+      <h3 style="margin-top:16px;margin-bottom:6px;font-size:14px;">Appendix: ${
+        isSpecVerified
+          ? "Spec-Verified Multi-Prover Verification"
+          : "Automated Script Checks (SymPy + Cadabra2 + Lean 4 / PhysLean)"
+      }</h3>
+      ${scopeNote}
       ${
         r.final_verification_caveat
           ? `<div class="empty-hint" style="border-left:3px solid #f59e0b;padding:6px 10px;margin-bottom:8px;"><strong>Caveat:</strong> ${escapeHtml(r.final_verification_caveat)}</div>`
@@ -72,20 +131,26 @@ export function renderFinalReport() {
       ${
         r.final_verification.checks && r.final_verification.checks.length
           ? r.final_verification.checks
-              .map(
-                (c) => `
+              .map((c) => {
+                const cLabel =
+                  c.status === "VERIFIED"
+                    ? isSpecVerified
+                      ? "VERIFIED"
+                      : "SCRIPT PASSED"
+                    : c.status;
+                return `
                 <div style="margin-top:10px;">
                   <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
                     <strong>${escapeHtml(c.prover.toUpperCase())} (${escapeHtml(c.engine_used)}, ${c.duration_ms} ms)</strong>
-                    <span class="status-pill status-${c.status}">${c.status}</span>
+                    <span class="status-pill status-${c.status}">${escapeHtml(cLabel)}</span>
                   </div>
                   <pre class="code-block">${escapeHtml(c.code)}\n\n# Output:\n${escapeHtml(
-                  c.stdout || c.stderr || "(verified)"
+                  c.stdout || c.stderr || "(script passed)"
                 )}</pre>
-                </div>`
-              )
+                </div>`;
+              })
               .join("")
-          : `<pre class="code-block">${escapeHtml(r.final_verification.code)}\n\n# Execution Output (${r.final_verification.status}, ${r.final_verification.duration_ms} ms):\n${escapeHtml(r.final_verification.stdout)}</pre>`
+          : `<pre class="code-block">${escapeHtml(r.final_verification.code)}\n\n# Execution Output (${escapeHtml(statusLabel)}, ${r.final_verification.duration_ms} ms):\n${escapeHtml(r.final_verification.stdout)}</pre>`
       }
     </div>
   `;

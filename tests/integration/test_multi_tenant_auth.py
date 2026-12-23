@@ -14,7 +14,7 @@ from backend.persistence import PersistenceStore
 
 def _client(host: str = "203.0.113.20") -> httpx.AsyncClient:
     transport = httpx.ASGITransport(app=app, client=(host, 5000))
-    return httpx.AsyncClient(transport=transport, base_url="http://test")
+    return httpx.AsyncClient(transport=transport, base_url="http://localhost")
 
 
 @pytest.mark.asyncio

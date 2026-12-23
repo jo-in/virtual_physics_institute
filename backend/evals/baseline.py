@@ -8,7 +8,14 @@ from typing import Any
 from ..budget import BudgetGuard
 from ..llm_provider import BudgetedLLMClient
 from ..orchestrator.prompts import NO_FORMAT_INSTRUCTION
-from ..payloads import ProposalPayload, RepairPatchPayload, coerce_payload, coerce_steps
+from ..payloads import (
+    PROPOSAL_JSON_SCHEMA,
+    REPAIR_PATCH_JSON_SCHEMA,
+    ProposalPayload,
+    RepairPatchPayload,
+    coerce_payload,
+    coerce_steps,
+)
 from ..schemas import LLMConfig
 from ..verifier import run_verification_suite_async
 from .grader import grade_submission_async
@@ -89,6 +96,8 @@ async def run_single_model_baseline(
             user_prompt=_build_baseline_prompt(case),
             fallback_payload=case.smoke_payload,
             allow_reserve=True,
+            json_schema=PROPOSAL_JSON_SCHEMA,
+            schema_name="vpi_proposal",
         )
 
         # Anti-leakage guard: if a live provider failed and fell back, never credit smoke_payload.
@@ -166,6 +175,8 @@ async def run_single_model_baseline(
                     user_prompt=_build_baseline_repair_prompt(case, sympy_code, verification.stderr),
                     fallback_payload=repair_fallback,
                     allow_reserve=True,
+                    json_schema=REPAIR_PATCH_JSON_SCHEMA,
+                    schema_name="vpi_repair_patch",
                 )
                 if patch_res.fallback_reason is not None:
                     break

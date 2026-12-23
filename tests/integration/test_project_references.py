@@ -20,7 +20,7 @@ from backend.schemas import ArxivPaper, compress_blackboard
 
 def _client(host: str = "127.0.0.1") -> httpx.AsyncClient:
     transport = httpx.ASGITransport(app=app, client=(host, 5000))
-    return httpx.AsyncClient(transport=transport, base_url="http://test")
+    return httpx.AsyncClient(transport=transport, base_url="http://localhost")
 
 
 @pytest.mark.integration
@@ -129,6 +129,20 @@ async def test_project_references_api_and_phase1_grounding(
             assert bb["pinned_arxiv_constraints"][0]["arxiv_id"] == "2506.14182"
 
             # Remove an existing non-user-added Phase 1 paper from a persisted session via API.
+            async def _auto_arxiv(_problem: str, max_results: int = 4) -> list[ArxivPaper]:
+                return [
+                    ArxivPaper(
+                        arxiv_id="hep-th/9503163",
+                        title="Dynamics of SU(N) Supersymmetric Gauge Theory",
+                        authors=["M. R. Douglas", "S. H. Shenker"],
+                        published="1995-03-24",
+                        primary_category="hep-th",
+                        summary="Confining string tensions.",
+                        url="https://arxiv.org/abs/hep-th/9503163",
+                    )
+                ]
+
+            monkeypatch.setattr("backend.orchestrator.fetch_arxiv_papers", _auto_arxiv)
             session2_res = await c.post(
                 "/api/sessions",
                 json={

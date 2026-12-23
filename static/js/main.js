@@ -21,6 +21,7 @@ import {
   renderProverToolchains,
   renderScratchpadConsole,
   renderSeminarPreview,
+  renderSimulatedBanner,
   renderSympyConsole,
   renderTeamPreview,
   renderTriangulationPanel,
@@ -42,6 +43,7 @@ import {
   appendFeedItem,
   clearTileUnread,
   composeProblemStatement,
+  escapeHtml,
   getActiveProject,
   markTileUnread,
   renderHeaderProject,
@@ -139,6 +141,10 @@ function bindModalNavigation() {
     if (selectBtn) {
       const sel = document.getElementById("fork-parent-select");
       if (sel) sel.value = selectBtn.dataset.selectNode;
+    }
+    const approveSpecBtn = e.target.closest("[data-approve-spec]");
+    if (approveSpecBtn) {
+      approveConstraintSpec(approveSpecBtn);
     }
   });
 
@@ -285,9 +291,15 @@ function bindControls() {
       if (baseWrap) {
         baseWrap.classList.toggle("hidden", val !== "openai_compatible" && val !== "ollama");
       }
+      const simNote = document.getElementById("benchmark-sim-note");
+      if (simNote) {
+        simNote.classList.toggle("hidden", val !== "benchmark");
+      }
     };
+    syncProviderFields();
     providerSelect.addEventListener("change", () => {
       syncProviderFields();
+      clearTestConnectionStatus();
       if (decorrSelect && decorrSelect.value === "uniform") {
         applyDecorrelationPresetToMatrix("uniform");
       }
@@ -296,8 +308,14 @@ function bindControls() {
     syncProviderFields();
   }
 
+  ["model-input", "apikey-input", "baseurl-input"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("input", clearTestConnectionStatus);
+  });
+
   if (decorrSelect) {
     decorrSelect.addEventListener("change", () => {
+      clearTestConnectionStatus();
       applyDecorrelationPresetToMatrix(decorrSelect.value);
     });
   }
@@ -389,6 +407,7 @@ function bindControls() {
     if (el) el.addEventListener("click", fn);
   };
   bindClick("start-btn", startNewSession);
+  bindClick("test-connection-btn", testLLMConnection);
   bindClick("step-btn", stepNextPhase);
   bindClick("cancel-btn", cancelActiveSession);
   bindClick("directive-btn", sendDirective);
@@ -593,6 +612,75 @@ async function loadPresets() {
   updateAllTilePreviews();
 }
 
+function clearTestConnectionStatus() {
+  const statusEl = document.getElementById("test-connection-status");
+  if (!statusEl) return;
+  statusEl.innerHTML = "";
+  statusEl.classList.add("hidden");
+}
+
+async function testLLMConnection() {
+  const btn = document.getElementById("test-connection-btn");
+  const statusEl = document.getElementById("test-connection-status");
+  if (!statusEl) return;
+
+  const provider = document.getElementById("provider-select")?.value || "benchmark";
+  const model = document.getElementById("model-input")?.value.trim() || "";
+  const baseUrl = document.getElementById("baseurl-input")?.value.trim() || "";
+  const apiKey = document.getElementById("apikey-input")?.value.trim() || "";
+  const decorrelationPreset = document.getElementById("decorrelation-select")?.value || "uniform";
+  const agentOverrides = collectAgentOverridesFromMatrix(decorrelationPreset);
+  const testTeam = decorrelationPreset !== "uniform";
+
+  if (btn) btn.disabled = true;
+  statusEl.textContent = testTeam ? "Testing team LLM connections…" : "Testing LLM connection…";
+  statusEl.style.color = "var(--text-muted)";
+  statusEl.classList.remove("hidden");
+
+  try {
+    const resp = await fetch("/api/llm/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        llm_config: { provider, model, base_url: baseUrl, api_key: apiKey },
+        decorrelation_preset: decorrelationPreset,
+        agent_llm_overrides: agentOverrides,
+        test_team: testTeam,
+      }),
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+        else if (Array.isArray(err.detail)) detail = err.detail.map((d) => d.msg).join("; ");
+      } catch (_) {}
+      statusEl.textContent = `✗ Connection test failed: ${detail}`;
+      statusEl.style.color = "var(--failed)";
+      return;
+    }
+    const data = await resp.json();
+    const results = Array.isArray(data.results) ? data.results : [];
+    statusEl.style.color = data.ok ? "var(--verified)" : "var(--failed)";
+    statusEl.innerHTML = results
+      .map((r) => {
+        const icon = r.ok ? "✓" : "✗";
+        const agents =
+          Array.isArray(r.agent_ids) && r.agent_ids.length
+            ? ` [${r.agent_ids.join(", ")}]`
+            : "";
+        const latency = typeof r.latency_ms === "number" && r.latency_ms > 0 ? ` (${r.latency_ms} ms)` : "";
+        return `<div>${icon} <strong>${escapeHtml(r.provider)}:${escapeHtml(r.model)}</strong>${escapeHtml(agents)}${escapeHtml(latency)} — ${escapeHtml(r.detail || (r.ok ? "Connected" : "Failed"))}</div>`;
+      })
+      .join("");
+  } catch (_) {
+    statusEl.textContent = "✗ Connection test failed: network error.";
+    statusEl.style.color = "var(--failed)";
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function startNewSession() {
   if (state.eventSource) {
     state.eventSource.close();
@@ -683,6 +771,7 @@ function resetSessionUI(budgetPerAgent) {
   const agentCount = state.rosterList.length || 6;
   state.eventCount = 0;
   state.papers = [];
+  state.arxivFetchError = null;
   state.proposals = {};
   state.critiques = [];
   state.leaderboard = [];
@@ -694,10 +783,13 @@ function resetSessionUI(budgetPerAgent) {
   state.scratchpadSteps = [];
   state.mctsTree = { total_nodes: 0, nodes: [], best_node_id: null };
   state.report = null;
+  state.isSimulated = false;
+  state.simulatedNotice = "";
   state.totalCallsUsed = 0;
   state.totalCapacity = budgetPerAgent * agentCount;
   updatePhaseStepper("idle", { running: false, failedPhase: null });
 
+  renderSimulatedBanner();
   renderConstraintSpecPanel();
   renderTriangulationPanel();
   renderLemmaGraphPanel();
@@ -782,6 +874,31 @@ async function sendDirective() {
   });
 }
 
+async function approveConstraintSpec(btn) {
+  if (!state.sessionId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/sessions/${encodeURIComponent(state.sessionId)}/constraint-spec/approve`, {
+      method: "POST",
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      appendFeedItem("Failed to approve Phase 0 spec", detail, false);
+      if (btn) btn.disabled = false;
+      return;
+    }
+    const snap = await resp.json();
+    hydrateUIFromSnapshot(snap, false);
+  } catch (_) {
+    appendFeedItem("Failed to approve Phase 0 spec", "Network error", false);
+    if (btn) btn.disabled = false;
+  }
+}
+
 function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.sessionId = snap.session_id;
   state.phase = snap.phase;
@@ -790,6 +907,7 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.totalCallsUsed = snap.total_calls_used;
   state.totalCapacity = snap.total_session_capacity;
   state.papers = snap.papers || [];
+  state.arxivFetchError = snap.arxiv_fetch_error || null;
   state.critiques = snap.critiques || [];
   state.proposals = {};
   (snap.proposals || []).forEach((p) => {
@@ -803,6 +921,8 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.scratchpadSteps = [];
   state.mctsTree = snap.mcts_tree || { total_nodes: 0, nodes: [], best_node_id: null };
   state.report = snap.report || null;
+  state.isSimulated = Boolean(snap.is_simulated);
+  state.simulatedNotice = snap.simulated_notice || snap.benchmark_only_notice || "";
 
   document.getElementById("metric-gen").textContent = `Gen ${snap.generation}`;
   document.getElementById("metric-quota").textContent = `${snap.budget_per_agent} / agent`;
@@ -837,6 +957,7 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   renderSpatialAvatars();
   renderAgentRoster();
   renderArxivList();
+  renderSimulatedBanner();
   renderConstraintSpecPanel();
   renderTriangulationPanel();
   renderLemmaGraphPanel();

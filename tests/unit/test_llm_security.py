@@ -59,10 +59,10 @@ async def test_live_failure_is_logged_emitted_and_secret_free(
     with caplog.at_level(logging.WARNING, logger="backend.llm_provider"):
         result = await _call(client)
 
-    assert result.data == {"canned": True}
+    assert result.data == {}
     assert result.fallback_reason == "HTTP 503"
     assert len(seen) == 1 and seen[0]["agent_id"] == "theorist" and seen[0]["reason"] == "HTTP 503"
-    assert any("fell back" in r.getMessage() for r in caplog.records)
+    assert any("Live LLM call failed" in r.getMessage() for r in caplog.records)
     assert SECRET not in caplog.text and SECRET not in repr(seen)
     # The consumed call is still charged.
     assert client.budget.remaining("theorist") == 9
@@ -334,7 +334,7 @@ async def test_server_key_is_never_sent_to_a_custom_base_url(provider: str, _pub
     client, recorder = _key_client(provider, "https://attacker.example/v1", api_key="")
     result = await _call(client)
     assert recorder.calls == []  # nothing left the process
-    assert result.data == {"canned": True} and result.fallback_reason is not None
+    assert result.data == {} and result.fallback_reason is not None
     assert "never sent to a custom base_url" in result.fallback_reason
     assert _SERVER_KEY not in repr(result)
 

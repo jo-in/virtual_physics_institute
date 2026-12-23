@@ -15,7 +15,13 @@ from ..lemma_graph import LemmaGraph
 from ..llm_provider import BudgetedLLMClient, LLMCallResult
 from ..logging_config import bind_session_id
 from ..mcts import MCTSDerivationTree
-from ..payloads import ProposalPayload, coerce_payload, coerce_steps
+from ..payloads import (
+    PROPOSAL_JSON_SCHEMA,
+    PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
+    ProposalPayload,
+    coerce_payload,
+    coerce_steps,
+)
 from ..persistence import PersistenceStore, Row
 from ..provers.scratchpad import (
     ScratchpadStepResult,
@@ -30,6 +36,7 @@ from ..scenarios import (
 )
 from ..schemas import (
     DEFAULT_ROSTER,
+    DEFAULT_SIMULATED_REPORT_NOTICE,
     AgentProfile,
     AgentRuntimeState,
     ArxivPaper,
@@ -238,6 +245,7 @@ class DeliberationSession:
             agent_roles={aid: ag.profile.role for aid, ag in self.agents.items()},
         )
         self.llm.on_fallback = self._on_llm_fallback
+        self.llm.on_success = self._on_llm_success
         self.llm.on_usage_updated = self._on_budget_usage_updated
         for aid, ag_state in self.agents.items():
             acfg = self.llm.config_for_agent(aid)
@@ -252,6 +260,8 @@ class DeliberationSession:
 
         self.directives: list[str] = []
         self.papers: list[ArxivPaper] = []
+        self.arxiv_fetch_error: str | None = None
+        self._literature_grounded: bool = False
         self.paper_extractions: list[PaperExtraction] = list(paper_extractions or [])
         self.proposals: list[Proposal] = []
         self.critiques: list[StepCritique] = []
@@ -263,20 +273,27 @@ class DeliberationSession:
         self.report: DualFormatReport | None = None
         self._backpropagated_proposals: set[str] = set()
         self._consecutive_sandbox_unavailable_count: int = 0
+        self.live_llm_failures: list[dict[str, Any]] = []
+        self._consecutive_live_llm_failures: int = 0
+        self._consecutive_fatal_live_failures: int = 0
 
-        self.is_preset_scenario: bool = is_preset_scenario(self.scenario_key)
+        all_live = all(self.llm.is_live_for_agent(aid) for aid in self.agents)
+        self.is_preset_scenario: bool = (not all_live) and is_preset_scenario(
+            self.scenario_key
+        )
         self.benchmark_only_notice: str = ""
-        if self.is_preset_scenario:
-            self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
-        elif self.llm.is_live_provider:
+        if all_live:
             self._blueprint = get_custom_problem_scaffold(self.problem)
+        elif self.is_preset_scenario:
+            self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
         else:
             self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
-            self.benchmark_only_notice = (
-                f"Benchmark-only demonstration: scenario_key '{self.scenario_key}' is a custom problem "
-                "with no live LLM configured, so this run replays a reference preset blueprint rather "
-                "than solving the custom prompt."
-            )
+            if not self.llm.is_live_provider:
+                self.benchmark_only_notice = (
+                    f"Benchmark-only demonstration: scenario_key '{self.scenario_key}' is a custom problem "
+                    "with no live LLM configured, so this run replays a reference preset blueprint rather "
+                    "than solving the custom prompt."
+                )
 
         if persist_initial:
             self.mcts.ensure_root(self.problem, self._blackboard_dict())
@@ -359,6 +376,8 @@ class DeliberationSession:
         session._search_batch_completed = bool(st.get("search_batch_completed", False))
         session.directives = list(st.get("directives", []))
         session.papers = [ArxivPaper(**p) for p in st.get("papers", [])]
+        session.arxiv_fetch_error = st.get("arxiv_fetch_error")
+        session._literature_grounded = bool(session.papers or session.arxiv_fetch_error)
         session.proposals = [Proposal(**p) for p in st.get("proposals", [])]
         session.critiques = [StepCritique(**c) for c in st.get("critiques", [])]
         session.audit_flags = list(st.get("audit_flags", []))
@@ -374,10 +393,15 @@ class DeliberationSession:
         session.votes = [RubricVote(**v) for v in st.get("votes", [])]
         session.winning_proposal_id = st.get("winning_proposal_id")
         session.failure_reason = st.get("failure_reason")
+        session.live_llm_failures = list(st.get("live_llm_failures", []))
         session.active_node_id = str(st.get("active_node_id", "root"))
         session._backpropagated_proposals = set(st.get("backpropagated_proposals", []))
         if st.get("report"):
             session.report = DualFormatReport(**st["report"])
+            if not session.llm.is_live_provider:
+                session.report.is_simulated = True
+                if not session.report.simulated_notice:
+                    session.report.simulated_notice = session.simulated_notice()
 
         for saved_ag in st.get("agents", []):
             aid = saved_ag["profile"]["agent_id"]
@@ -486,6 +510,13 @@ class DeliberationSession:
             audit_flags=self.audit_flags,
         )
 
+    def simulated_notice(self) -> str:
+        if not self.llm.is_live_provider:
+            if self.benchmark_only_notice:
+                return f"Simulated benchmark results: {self.benchmark_only_notice}"
+            return DEFAULT_SIMULATED_REPORT_NOTICE
+        return ""
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
@@ -494,6 +525,8 @@ class DeliberationSession:
             "problem": self.problem,
             "scenario_key": self.scenario_key,
             "is_preset_scenario": self.is_preset_scenario,
+            "is_simulated": not self.llm.is_live_provider,
+            "simulated_notice": self.simulated_notice(),
             "benchmark_only_notice": self.benchmark_only_notice,
             "phase": self.phase.value,
             "generation": self.generation,
@@ -531,6 +564,7 @@ class DeliberationSession:
             "agents": [a.model_dump() for a in self.agents.values()],
             "directives": self.directives,
             "papers": [p.model_dump() for p in self.papers],
+            "arxiv_fetch_error": self.arxiv_fetch_error,
             "paper_extractions_count": len(self.paper_extractions),
             "proposals": [p.model_dump() for p in self.proposals],
             "critiques": [c.model_dump() for c in self.critiques],
@@ -538,6 +572,7 @@ class DeliberationSession:
             "votes": [v.model_dump() for v in self.votes],
             "winning_proposal_id": self.winning_proposal_id,
             "failure_reason": self.failure_reason,
+            "live_llm_failures_count": len(self.live_llm_failures),
             "compressed_blackboard": self._blackboard_dict(),
             "mcts_tree": self.mcts.summary_dict(),
             "report": self.report.model_dump() if self.report else None,
@@ -881,6 +916,9 @@ class DeliberationSession:
         user_prompt: str,
         fallback_payload: dict[str, Any],
         allow_reserve: bool = False,
+        json_schema: dict[str, Any] | None = PROPOSAL_JSON_SCHEMA,
+        scratchpad_json_schema: dict[str, Any] | None = PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
+        schema_name: str = "vpi_proposal",
     ) -> LLMCallResult:
         """Invoke an agent with optional multi-turn Compute Lab scratchpad (REPL) execution."""
         if self.max_scratchpad_turns <= 0 or not self.llm.is_live_for_agent(agent_id):
@@ -893,6 +931,8 @@ class DeliberationSession:
                 user_prompt=user_prompt,
                 fallback_payload=fallback_payload,
                 allow_reserve=allow_reserve,
+                json_schema=json_schema,
+                schema_name=schema_name,
             )
 
         steps: list[ScratchpadStepResult] = []
@@ -900,6 +940,7 @@ class DeliberationSession:
         last_res: LLMCallResult | None = None
 
         for turn in range(self.max_scratchpad_turns + 1):
+            is_final_turn = turn >= self.max_scratchpad_turns
             if turn == 0:
                 turn_prompt = user_prompt
                 turn_purpose = purpose
@@ -919,6 +960,7 @@ class DeliberationSession:
                 turn_prompt = f"{user_prompt}\n\n{transcript}{tail}"
                 turn_purpose = f"{purpose} (after scratchpad turn {turn})"
 
+            turn_schema = json_schema if is_final_turn else scratchpad_json_schema
             res = await self.llm.call_agent_json_ex(
                 agent_id=agent_id,
                 agent_Role_prompt=agent_role_prompt,
@@ -928,6 +970,8 @@ class DeliberationSession:
                 user_prompt=turn_prompt,
                 fallback_payload=fallback_payload,
                 allow_reserve=allow_reserve,
+                json_schema=turn_schema,
+                schema_name=schema_name if is_final_turn else f"{schema_name}_scratchpad",
             )
             last_res = res
 
@@ -1019,6 +1063,13 @@ class DeliberationSession:
             )
             if warn_msg not in prop.verification.verification_warnings:
                 prop.verification.verification_warnings.append(warn_msg)
+        elif (
+            prop.verification.status == "VERIFIED"
+            and outcome.checks_total > 0
+            and outcome.checks_passed == outcome.checks_total
+            and self.constraint_spec.approved_by_user
+        ):
+            prop.verification.trust_level = "SPEC_VERIFIED"
 
         nid = f"N-{prop.proposal_id}"
         if nid in self.mcts.nodes:
@@ -1033,9 +1084,44 @@ class DeliberationSession:
                 "checks_total": outcome.checks_total,
                 "required_all_passed": outcome.required_all_passed,
                 "proposal_status": prop.verification.status,
+                "trust_level": prop.verification.trust_level,
                 "results": [r.model_dump() for r in outcome.results],
             },
         )
+
+    def approve_constraint_spec(self) -> PhysicsConstraintSpec:
+        """Mark the Phase 0 constraint spec as user-approved and upgrade passing proposals to SPEC_VERIFIED."""
+        if self.constraint_spec is None:
+            raise ValueError("Session has no Phase 0 constraint spec to approve.")
+        self.constraint_spec.approved_by_user = True
+        upgraded_ids: list[str] = []
+        for prop in self.proposals:
+            if (
+                prop.verification.status == "VERIFIED"
+                and prop.verification.spec_checks_total > 0
+                and prop.verification.spec_checks_passed == prop.verification.spec_checks_total
+            ):
+                prop.verification.trust_level = "SPEC_VERIFIED"
+                upgraded_ids.append(prop.proposal_id)
+                nid = f"N-{prop.proposal_id}"
+                if nid in self.mcts.nodes:
+                    self.mcts.update_node_from_proposal(nid, prop, self._blackboard_dict())
+        if (
+            self.report is not None
+            and self.report.final_verification.status == "VERIFIED"
+            and self.report.final_verification.spec_checks_total > 0
+            and self.report.final_verification.spec_checks_passed
+            == self.report.final_verification.spec_checks_total
+        ):
+            self.report.final_verification.trust_level = "SPEC_VERIFIED"
+        self._emit(
+            "constraint_spec_approved",
+            {
+                "constraint_spec": self.constraint_spec.model_dump(),
+                "upgraded_proposal_ids": upgraded_ids,
+            },
+        )
+        return self.constraint_spec
 
     async def _run_verification(
         self,
@@ -1098,6 +1184,7 @@ class DeliberationSession:
             "active_node_id": self.active_node_id,
             "directives": self.directives,
             "papers": [p.model_dump() for p in self.papers],
+            "arxiv_fetch_error": self.arxiv_fetch_error,
             "paper_extractions_count": len(self.paper_extractions),
             "proposals": [p.model_dump() for p in self.proposals],
             "critiques": [c.model_dump() for c in self.critiques],
@@ -1116,6 +1203,7 @@ class DeliberationSession:
             "votes": [v.model_dump() for v in self.votes],
             "winning_proposal_id": self.winning_proposal_id,
             "failure_reason": self.failure_reason,
+            "live_llm_failures": list(self.live_llm_failures[-50:]),
             "backpropagated_proposals": sorted(self._backpropagated_proposals),
             "agents": [a.model_dump() for a in self.agents.values()],
             "report": self.report.model_dump() if self.report else None,
@@ -1221,13 +1309,60 @@ class DeliberationSession:
                 self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
                 raise
 
+    def _on_llm_success(self, _info: dict[str, Any]) -> None:
+        """Reset consecutive live LLM failure counters after any successful live call."""
+        self._consecutive_live_llm_failures = 0
+        self._consecutive_fatal_live_failures = 0
+
     def _on_llm_fallback(self, info: dict[str, Any]) -> None:
-        """A live LLM call failed and canned data was used: make the degradation visible."""
+        """Record a live LLM call failure (no canned data substituted) and emit a visible event."""
         agent = self.agents.get(info["agent_id"])
+        self._consecutive_live_llm_failures += 1
+        if info.get("is_fatal"):
+            self._consecutive_fatal_live_failures += 1
+        self.live_llm_failures.append(
+            {
+                "agent_id": info.get("agent_id", ""),
+                "provider": info.get("provider", ""),
+                "model": info.get("model", ""),
+                "purpose": info.get("purpose", ""),
+                "reason": info.get("reason", ""),
+                "is_fatal": bool(info.get("is_fatal", False)),
+                "phase": self.phase.value,
+                "generation": self.generation,
+            }
+        )
         self._emit(
             "llm_fallback",
             {**info, "agent_name": agent.profile.name if agent else info["agent_id"]},
         )
+
+    def _check_live_llm_breaker(self, context: str = "") -> None:
+        """Abort the phase with `PhaseExecutionError` after repeated or fatal live LLM failures."""
+        if not self.llm.is_live_provider:
+            return
+        try:
+            max_consecutive = max(1, int(os.environ.get("VPI_LIVE_LLM_BREAKER_THRESHOLD", "3")))
+        except ValueError:
+            max_consecutive = 3
+        try:
+            max_fatal = max(1, int(os.environ.get("VPI_LIVE_LLM_FATAL_THRESHOLD", "2")))
+        except ValueError:
+            max_fatal = 2
+        if (
+            self._consecutive_fatal_live_failures >= max_fatal
+            or self._consecutive_live_llm_failures >= max_consecutive
+        ):
+            last_reason = (
+                self.live_llm_failures[-1].get("reason", "provider error")
+                if self.live_llm_failures
+                else "provider error"
+            )
+            where = f" in {context}" if context else ""
+            raise PhaseExecutionError(
+                f"Aborted{where}: repeated live LLM failures ({last_reason}). "
+                "Check provider credentials, model ID, and connectivity."
+            )
 
     def _on_budget_usage_updated(self, record: BudgetRecord) -> None:
         """Persist measured token/USD usage onto the matching budget ledger entry."""

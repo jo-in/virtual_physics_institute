@@ -1,6 +1,27 @@
 /* Chalkboard proposals, Compute Lab logs, Seminar rubric table, arXiv library, and Team roster views. */
 
-import { escapeHtml, formatZoneName, safeHttpUrl, state, typesetMath } from "./state.js";
+import {
+  DEFAULT_SIMULATED_NOTICE,
+  escapeHtml,
+  formatZoneName,
+  safeHttpUrl,
+  state,
+  typesetMath,
+} from "./state.js";
+
+export function renderSimulatedBanner() {
+  const el = document.getElementById("chalkboard-simulated-banner");
+  if (!el) return;
+  if (state.isSimulated) {
+    el.innerHTML = `<strong>⚠ Simulated Results:</strong> ${escapeHtml(
+      state.simulatedNotice || DEFAULT_SIMULATED_NOTICE
+    )}`;
+    el.classList.remove("hidden");
+  } else {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+  }
+}
 
 export function renderTeamPreview() {
   const el = document.getElementById("preview-team");
@@ -30,11 +51,23 @@ export function renderTeamPreview() {
       : "");
 }
 
+export function formatVerificationStatus(status, trustLevel = "") {
+  if (status === "VERIFIED") {
+    return trustLevel === "SPEC_VERIFIED" ? "VERIFIED" : "SCRIPT PASSED";
+  }
+  return status || "PENDING";
+}
+
 export function renderChalkboardPreview() {
   const el = document.getElementById("preview-chalkboard");
   if (!el) return;
   const list = Object.values(state.proposals);
-  const verified = list.filter((p) => p.verification?.status === "VERIFIED").length;
+  const specVerified = list.filter(
+    (p) => p.verification?.status === "VERIFIED" && p.verification?.trust_level === "SPEC_VERIFIED"
+  ).length;
+  const scriptPassed = list.filter(
+    (p) => p.verification?.status === "VERIFIED" && p.verification?.trust_level !== "SPEC_VERIFIED"
+  ).length;
   const warning = list.filter((p) => p.verification?.status === "WARNING").length;
   const unavailable = list.filter((p) => p.verification?.status === "UNAVAILABLE").length;
   const failed = list.filter((p) => p.verification?.status === "FAILED").length;
@@ -46,7 +79,8 @@ export function renderChalkboardPreview() {
   el.innerHTML = `
     <div class="preview-row">
       <span class="badge">${nProp} ${nProp === 1 ? "proposal" : "proposals"}</span>
-      <span class="status-pill status-VERIFIED">${verified} verified</span>
+      ${specVerified ? `<span class="status-pill status-VERIFIED">${specVerified} spec verified</span>` : ""}
+      ${scriptPassed || !specVerified ? `<span class="status-pill status-VERIFIED">${scriptPassed} script passed</span>` : ""}
       ${warning ? `<span class="status-pill status-WARNING">${warning} warning</span>` : ""}
       ${unavailable ? `<span class="status-pill status-UNAVAILABLE">${unavailable} unavailable</span>` : ""}
       ${failed ? `<span class="status-pill status-FAILED">${failed} failed</span>` : ""}
@@ -95,13 +129,18 @@ export function renderLabPreview() {
     })
     .join("");
 
-  const verified = list.filter((p) => p.verification?.status === "VERIFIED").length;
+  const specVerified = list.filter(
+    (p) => p.verification?.status === "VERIFIED" && p.verification?.trust_level === "SPEC_VERIFIED"
+  ).length;
+  const passed = list.filter((p) => p.verification?.status === "VERIFIED").length;
   const unavailable = list.filter((p) => p.verification?.status === "UNAVAILABLE").length;
   const failed = list.filter((p) => p.verification?.status === "FAILED").length;
   const replCount = state.scratchpadSteps.length;
   let subtitle = "Verification runs in Phase 2";
   if (list.length) {
-    subtitle = `${verified}/${list.length} verified`;
+    subtitle = specVerified
+      ? `${specVerified}/${list.length} spec verified`
+      : `${passed}/${list.length} script passed`;
     if (unavailable) subtitle += ` · ${unavailable} unavailable`;
     if (failed) subtitle += ` · ${failed} failed`;
   } else if (replCount) {
@@ -149,12 +188,22 @@ export function renderLibraryPreview() {
   const papers = getCombinedPapers();
   const nPapers = papers.length;
   const cats = [...new Set(papers.map((p) => p.primary_category))].slice(0, 3);
+  const fetchWarn = state.arxivFetchError
+    ? `<span class="status-pill status-WARNING" title="${escapeHtml(state.arxivFetchError)}">arXiv fetch failed</span>`
+    : "";
   el.innerHTML = `
     <div class="preview-row">
       <span class="badge">${nPapers} ${nPapers === 1 ? "paper" : "papers"} pinned</span>
+      ${fetchWarn}
       ${cats.map((c) => `<span class="badge">${escapeHtml(c)}</span>`).join("")}
     </div>
-    <div class="subtitle">${papers[0] ? escapeHtml((papers[0].title || "").slice(0, 54)) : "arXiv API fetches in Phase 1 or add by URL"}</div>
+    <div class="subtitle">${
+      papers[0]
+        ? escapeHtml((papers[0].title || "").slice(0, 54))
+        : state.arxivFetchError
+          ? `arXiv fetch failed (${escapeHtml(state.arxivFetchError)}); no auto-fetched papers used`
+          : "arXiv API fetches in Phase 1 or add by URL"
+    }</div>
   `;
 }
 
@@ -390,15 +439,29 @@ export function renderArxivList() {
   const el = document.getElementById("arxiv-list");
   if (!el) return;
   const papers = getCombinedPapers();
+  const fetchBanner = state.arxivFetchError
+    ? `<div class="empty-hint" style="grid-column:1 / -1;border-left:3px solid #f59e0b;padding:8px 10px;margin-bottom:6px;">
+        <strong>⚠ arXiv fetch failed (${escapeHtml(state.arxivFetchError)}):</strong>
+        Proceeding without auto-fetched arXiv papers (no fallback library substituted). You can still pin references by URL above.
+      </div>`
+    : "";
   if (!papers.length) {
-    el.innerHTML = `
+    el.innerHTML =
+      fetchBanner +
+      `
       <div class="empty-state" style="grid-column:1 / -1;">
-        <h3>arXiv Library Standing By</h3>
-        <p>Relevant theoretical &amp; observational preprints and symmetry constraints will populate during Phase 1, or add a paper by URL above.</p>
+        <h3>${state.arxivFetchError ? "No arXiv Papers Loaded" : "arXiv Library Standing By"}</h3>
+        <p>${
+          state.arxivFetchError
+            ? "Live arXiv search failed and no references are pinned to this project yet. Add a paper by URL above to ground future phases."
+            : "Relevant theoretical &amp; observational preprints and symmetry constraints will populate during Phase 1, or add a paper by URL above."
+        }</p>
       </div>`;
     return;
   }
-  el.innerHTML = papers
+  el.innerHTML =
+    fetchBanner +
+    papers
     .map((p) => {
       const authorsText = Array.isArray(p.authors) && p.authors.length ? p.authors.join(", ") : "";
       const metaLine = [authorsText, p.published].filter(Boolean).join(" · ");
@@ -464,6 +527,7 @@ export function renderProverToolchains(provers) {
 
 export function renderProverPills(verif) {
   if (!verif) return "";
+  const trust = verif.trust_level || "";
   if (verif.checks && verif.checks.length > 0) {
     const names = { sympy: "SymPy", cadabra2: "Cadabra2", lean4: "Lean 4" };
     return verif.checks
@@ -471,18 +535,21 @@ export function renderProverPills(verif) {
         (c) =>
           `<span class="status-pill status-${c.status}" title="${escapeHtml(c.engine_used)}">${escapeHtml(
             names[c.prover] || c.prover
-          )}: ${c.status}</span>`
+          )}: ${escapeHtml(formatVerificationStatus(c.status, trust))}</span>`
       )
       .join("");
   }
-  return `<span class="status-pill status-${verif.status}">Suite: ${verif.status}</span>`;
+  return `<span class="status-pill status-${verif.status}">Suite: ${escapeHtml(
+    formatVerificationStatus(verif.status, trust)
+  )}</span>`;
 }
 
 function formatTrustLevel(level) {
   const labels = {
-    TRIANGULATED_VERIFIED: "★ Triangulated Verified",
-    ADVERSARIALLY_VERIFIED: "✓ Adversarially Verified",
-    SELF_VERIFIED: "Self Verified",
+    SPEC_VERIFIED: "✓ Spec Verified",
+    TRIANGULATED_VERIFIED: "★ Script Passed · Triangulated",
+    ADVERSARIALLY_VERIFIED: "✓ Script Passed · Referee Checked",
+    SELF_VERIFIED: "Script Passed (Self-Check)",
     SELF_VERIFIED_WEAK: "⚠ Weak Self-Check",
     UNVERIFIED: "Unverified",
   };
@@ -516,10 +583,20 @@ export function renderConstraintSpecPanel() {
   el.innerHTML = `
     <div class="insight-head">
       <h4>🔒 Phase 0 Frozen Physics Constraint Spec${spec.title ? `: ${escapeHtml(spec.title)}` : ""}</h4>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
         ${spec.authored_by ? `<span class="badge">Author: ${escapeHtml(spec.authored_by)}</span>` : ""}
         <span class="spec-badge">Target: <code>${escapeHtml(spec.target_variable || "RESULT_EXPR")}</code></span>
         <span class="badge">${checks.length} frozen ${checks.length === 1 ? "check" : "checks"}</span>
+        ${
+          spec.approved_by_user
+            ? '<span class="trust-badge trust-SPEC_VERIFIED">✓ User Approved</span>'
+            : `<span class="badge">Draft (Unapproved)</span>
+               ${
+                 state.sessionId
+                   ? '<button type="button" class="btn btn-primary btn-sm" data-approve-spec="1">✓ Approve Spec</button>'
+                   : ""
+               }`
+        }
       </div>
     </div>
     ${spec.target_quantity ? `<div style="margin-bottom:4px;"><strong>Target Quantity:</strong> ${escapeHtml(spec.target_quantity)}</div>` : ""}
@@ -633,7 +710,7 @@ export function renderLemmaGraphPanel() {
     <div class="insight-head">
       <h4>🧩 Verified Lemma DAG &amp; Convention Registry</h4>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <span class="status-pill status-VERIFIED">${verifiedCount}/${nodes.length} lemmas verified</span>
+        <span class="status-pill status-VERIFIED">${verifiedCount}/${nodes.length} lemmas passed</span>
         ${conv.metric_signature ? `<span class="badge">Metric: ${escapeHtml(conv.metric_signature)}</span>` : ""}
         ${conv.units ? `<span class="badge">Units: ${escapeHtml(conv.units)}</span>` : ""}
       </div>
@@ -656,7 +733,7 @@ export function renderLemmaGraphPanel() {
           <div class="lemma-card math-target">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
               <strong>[${escapeHtml(n.lemma_id)}] ${escapeHtml(n.title)}</strong>
-              <span class="status-pill status-${escapeHtml(n.verification_status || "PENDING")}">${escapeHtml(n.verification_status || "PENDING")}</span>
+              <span class="status-pill status-${escapeHtml(n.verification_status || "PENDING")}">${escapeHtml(formatVerificationStatus(n.verification_status || "PENDING", n.trust_level || ""))}</span>
             </div>
             <div class="subtitle">${deps}${n.exported_expr_name ? ` · Exports <code>${escapeHtml(n.exported_expr_name)}</code>` : ""}</div>
             <div>${escapeHtml(n.statement)}</div>
@@ -689,7 +766,7 @@ export function renderScratchpadConsole() {
       <div style="margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border);">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:4px;">
           <span><strong>${escapeHtml(s.agent_name || s.agent_id || "Agent")}</strong> · Turn ${escapeHtml(s.turn)}/${escapeHtml(s.max_turns || 3)} (${Math.round(Number(s.duration_ms || 0))} ms)</span>
-          <span class="status-pill status-${escapeHtml(s.status || "VERIFIED")}">${escapeHtml(s.status || "OK")}</span>
+          <span class="status-pill status-${escapeHtml(s.status || "VERIFIED")}">${escapeHtml(s.status === "VERIFIED" ? "PASSED" : s.status || "OK")}</span>
         </div>
         ${s.note ? `<div class="subtitle" style="margin-bottom:4px;">${escapeHtml(s.note)}</div>` : ""}
         <pre class="code-block">${escapeHtml(s.code || "")}\n# --- Output ---\n${escapeHtml(s.stdout || s.stderr || "(no output)")}</pre>
@@ -729,7 +806,7 @@ export function renderProposals(winnerId = null) {
         : "";
       const advCheck = p.verification?.adversarial_check;
       const advBadge = advCheck
-        ? `<span class="status-pill status-${escapeHtml(advCheck.status)}" title="Independent Referee adversarial SymPy check">Referee Check: ${escapeHtml(advCheck.status)}</span>`
+        ? `<span class="status-pill status-${escapeHtml(advCheck.status)}" title="Independent Referee adversarial SymPy check">Referee Check: ${escapeHtml(advCheck.status === "VERIFIED" ? "PASSED" : advCheck.status)}</span>`
         : "";
       const warnings = Array.isArray(p.verification?.verification_warnings)
         ? p.verification.verification_warnings
@@ -746,7 +823,7 @@ export function renderProposals(winnerId = null) {
         ? `<div class="spec-checks-strip">${specResults
             .map(
               (r) =>
-                `<span class="status-pill status-${r.passed ? "VERIFIED" : "FAILED"}" title="${escapeHtml(r.stderr || r.stdout || r.category || "")}">${r.passed ? "✓" : "✕"} ${escapeHtml(r.name)}</span>`
+                `<span class="status-pill status-${r.passed ? "VERIFIED" : "FAILED"}" title="${escapeHtml(r.detail || r.stderr || r.stdout || r.category || "")}">${r.passed ? "✓" : "✕"} ${escapeHtml(r.name)}</span>`
             )
             .join("")}</div>`
         : "";
@@ -835,13 +912,14 @@ export function renderSympyConsole() {
                 duration_ms: p.verification.duration_ms,
               },
             ];
+      const trust = p.verification?.trust_level || "";
       const checkBlocks = checks
         .map(
           (c) => `
           <div style="margin-top:6px;">
             <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:3px;">
               <span><strong>${escapeHtml(c.prover.toUpperCase())}</strong> via <code>${escapeHtml(c.engine_used)}</code> (${c.duration_ms} ms)</span>
-              <span class="status-pill status-${c.status}">${c.status}</span>
+              <span class="status-pill status-${c.status}">${escapeHtml(formatVerificationStatus(c.status, trust))}</span>
             </div>
             <pre class="code-block">${escapeHtml(c.code)}\n# --- Output ---\n${escapeHtml(
             c.stdout || c.stderr || "(pending)"
@@ -854,7 +932,7 @@ export function renderSympyConsole() {
       <div style="margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--border);">
         <div style="display:flex;justify-content:space-between;margin-bottom:4px;font-size:12px;">
           <strong>${escapeHtml(p.proposal_id)} — ${escapeHtml(p.title)} (Total: ${p.verification.duration_ms} ms)</strong>
-          <span class="status-pill status-${p.verification.status}">Suite: ${p.verification.status}</span>
+          <span class="status-pill status-${p.verification.status}">Suite: ${escapeHtml(formatVerificationStatus(p.verification.status, trust))}</span>
         </div>
         ${checkBlocks}
       </div>`;
@@ -880,18 +958,20 @@ export function renderLeaderboard(winnerId) {
       </thead>
       <tbody>
         ${state.leaderboard
-          .map(
-            (r) => `
+          .map((r) => {
+            const prop = state.proposals[r.proposal_id];
+            const trust = prop?.verification?.trust_level || "";
+            return `
           <tr>
             <td><strong>${escapeHtml(r.proposal_id)}</strong></td>
             <td>${escapeHtml(r.author_name)}</td>
-            <td><span class="status-pill status-${r.sympy_status}">${r.sympy_status}</span></td>
+            <td><span class="status-pill status-${r.sympy_status}">${escapeHtml(formatVerificationStatus(r.sympy_status, trust))}</span></td>
             <td>${r.raw_average}</td>
             <td>${r.referee_penalty > 0 ? `-${r.referee_penalty}` : "0.0"}</td>
             <td><strong>${r.final_score}</strong></td>
             <td>${r.proposal_id === winnerId ? "🏆 Winner" : r.pruned ? "⛔ Pruned" : "Active"}</td>
-          </tr>`
-          )
+          </tr>`;
+          })
           .join("")}
       </tbody>
     </table>

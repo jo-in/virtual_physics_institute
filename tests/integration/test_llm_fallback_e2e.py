@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend.orchestrator import DeliberationSession
+from backend.orchestrator import DeliberationSession, PhaseExecutionError
 from backend.schemas import LLMConfig
 
 SECRET = "sk-test-SECRET-1234567890"
@@ -31,7 +31,8 @@ async def test_orchestrator_emits_event_and_does_not_apply_canned_repair_for_fai
         raise RuntimeError("provider down")
 
     monkeypatch.setattr(session.llm, "_dispatch_provider", _boom)
-    await session.run_all()
+    with pytest.raises(PhaseExecutionError, match="repeated live LLM failures"):
+        await session.run_all()
 
     kinds = [e.event_type for e in session.events]
     assert "llm_fallback" in kinds

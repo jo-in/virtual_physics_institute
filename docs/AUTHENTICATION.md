@@ -105,6 +105,7 @@ exchange is disabled (`403`) so browsers have exactly one login path.
 When **neither** a service token **nor** `VPI_OIDC_ISSUER` is configured:
 
 * only **direct loopback** peers (`127.0.0.1`, `::1`) are served, as `local` / `admin`;
+* `TrustedHostGuardMiddleware` enforces a loopback-only `Host` header allowlist (`localhost`, `127.0.0.1`, `::1`, any port) and rejects any other `Host` header with HTTP `400 Invalid host header` to block DNS-rebinding attacks from malicious web pages (set `VPI_ALLOWED_HOSTS` to explicitly allowlist hostnames in any deployment mode);
 * any request carrying `X-Forwarded-For` or `Forwarded` is refused (`403`), so a reverse proxy in front of a
   forgotten configuration cannot expose the API;
 * every remote peer is refused (`403`).

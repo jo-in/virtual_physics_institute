@@ -75,6 +75,7 @@ Set:
 - `VPI_ENV=production` (disables `/docs`, `/redoc`, `/openapi.json` by default unless `VPI_ENABLE_DOCS=1`, and defaults `VPI_LOG_FORMAT=json`)
 - `VPI_TRUST_PROXY_HEADERS=1` (rate limiters key on the right-most `X-Forwarded-For` entry, i.e. the address your single trusted proxy saw; the proxy must overwrite, not append to, client-supplied `X-Forwarded-For`)
 - `VPI_COOKIE_SECURE=true` (forces `Secure` login cookies and emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`)
+- `VPI_ALLOWED_HOSTS=vpi.example.com` (optional comma-separated trusted `Host` header allowlist; enforced automatically as `localhost`/`127.0.0.1`/`::1` in unauthenticated local mode to prevent DNS rebinding)
 
 ---
 
@@ -117,6 +118,9 @@ Every authenticated caller can start LLM-backed runs, so the server bounds what 
 | `VPI_DEFAULT_MAX_USD_BUDGET` | `10` | USD ceiling applied when a client omits `max_usd_budget`. Never above `VPI_MAX_USD_BUDGET`. |
 | `VPI_MAX_USD_BUDGET` | `100` | Highest ceiling a client may request; larger values are lowered to it. |
 | `VPI_SESSIONS_PER_MINUTE` | `10` | Per-address limit on session creation. |
+| `VPI_ANTHROPIC_MAX_TOKENS` | `16384` | Anthropic output `max_tokens` cap (clamped `1024..64000`). |
+| `VPI_LIVE_LLM_BREAKER_THRESHOLD` | `3` | Consecutive live LLM call failures before aborting the phase fail-closed (no canned fallback). |
+| `VPI_LIVE_LLM_FATAL_THRESHOLD` | `2` | Consecutive fatal live LLM errors (HTTP 400/401/403/404, missing API key, SSRF block) before aborting. |
 
 Notes: the active-run caps count runs in the API process; with several replicas each replica applies them separately, and in external worker mode the number of running jobs is bounded by the number of workers. Sessions created before the USD ceiling existed keep the budget they were created with.
 

@@ -34,6 +34,12 @@ export const PHASE_ORDER = [
 
 export const ACTIVE_PROJECT_STORAGE_KEY = "vpi-active-project";
 
+export const DEFAULT_AI_DISCLAIMER =
+  "AI can make mistakes. Automated physics derivations, interpretations, citations, and self-authored verification scripts (even those marked Script Passed) may contain subtle errors, unstated assumptions, or hallucinations. Independently verify all equations, physical limits, and code before relying on or citing these results.";
+
+export const DEFAULT_SIMULATED_NOTICE =
+  "Simulated benchmark results: this session ran with the keyless benchmark simulator replaying a pre-seeded demonstration scenario rather than live LLM reasoning. Although prover scripts execute in the sandbox, the proposals, critiques, and report prose are simulated.";
+
 export const TILE_META = [
   { id: "projects", icon: "📁", title: "Projects" },
   { id: "help", icon: "📖", title: "User Guide & Research Playbook" },
@@ -63,6 +69,7 @@ export const state = {
   lastEventSeq: 0,
   agents: {},
   papers: [],
+  arxivFetchError: null,
   proposals: {},
   critiques: [],
   leaderboard: [],
@@ -76,6 +83,8 @@ export const state = {
   openExtractions: {},
   mctsTree: { total_nodes: 0, nodes: [], best_node_id: null },
   report: null,
+  isSimulated: false,
+  simulatedNotice: "",
   phase: "idle",
   phaseRunning: false,
   failedPhase: null,

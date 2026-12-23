@@ -403,7 +403,9 @@ def apply_verification_strength(
             artifact.verification_warnings.append(w)
 
     if artifact.status == "VERIFIED":
-        if artifact.trust_level == "TRIANGULATED_VERIFIED":
+        if artifact.trust_level == "SPEC_VERIFIED":
+            artifact.trust_level = "SPEC_VERIFIED"
+        elif artifact.trust_level == "TRIANGULATED_VERIFIED":
             artifact.trust_level = "TRIANGULATED_VERIFIED"
         elif (
             artifact.adversarial_check is not None

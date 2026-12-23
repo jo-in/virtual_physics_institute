@@ -236,6 +236,8 @@
           Seminar →</button>
       </div>
     </footer>
+    <p class="global-disclaimer" role="note">ℹ AI can make mistakes. Automated physics derivations, critiques, and
+      reports may contain errors — verify all equations, citations, and code independently.</p>
   </main>
 
   <!-- FULL-SCREEN MODAL SHELL -->
@@ -492,17 +494,24 @@
                 <li><strong>Phase 0 (Optional) — Frozen Physics Constraint Spec:</strong> Before brainstorming begins,
                   the formal theorist compiles a frozen executable specification (conventions, target variable
                   <code>RESULT_EXPR</code>, dimensional/symmetry/limit checks) that mechanically scores every proposal
-                  (<code>spec_pass_rate</code>).</li>
+                  (<code>spec_pass_rate</code>). Click <strong>✓ Approve Spec</strong> in Chalkboard Hall (or supply a
+                  user-authored spec) so passing proposals earn <code>✓ Spec Verified</code>
+                  (<code>SPEC_VERIFIED</code>).</li>
                 <li><strong>Phase 1: Isolated Brainstorming, arXiv Grounding &amp; Optional Lemma DAG:</strong>
                   Theorists propose initial ansätze in parallel isolation (optionally assigned to orthogonal
                   <em>Analytical</em>, <em>Formalism</em>, and <em>Direct Numerical</em> tracks for Cross-Method
-                  Triangulation, or decomposed into a dependency-ordered <em>Verified Lemma DAG</em>). Agents may run
-                  exploratory SymPy/SciPy/mpmath turns in the interactive Compute Lab REPL before committing JSON.</li>
+                  Triangulation, or decomposed into a dependency-ordered <em>Verified Lemma DAG</em>). If live arXiv
+                  fetching fails, a warning is shown and the session proceeds with user-pinned papers only (no canned
+                  fallback papers). Agents may run exploratory SymPy/SciPy/mpmath turns in the interactive Compute Lab
+                  REPL before committing JSON.</li>
                 <li><strong>Phase 2: Formalization, Multi-Prover Verification &amp; Triangulation:</strong> Proposals
                   are expanded into numbered LaTeX derivation steps and verified in isolated sandboxes with automated
-                  self-repair, independent Referee adversarial checks, and optional Cross-Method Triangulation
-                  (promoting corroborated derivations to <code>TRIANGULATED_VERIFIED</code> and injecting discrepancies
-                  as <code>FATAL</code> critiques).</li>
+                  self-repair, independent Referee adversarial checks, and optional Cross-Method Triangulation.
+                  Self-authored passing checks display as <code>Script Passed</code> rather than <code>Verified</code>
+                  unless they pass a user-written or user-approved Phase 0 spec; Cross-Method Triangulation promotes
+                  corroborated derivations to <code>★ Script Passed · Triangulated</code>
+                  (<code>TRIANGULATED_VERIFIED</code>, without downgrading <code>SPEC_VERIFIED</code>) and injects
+                  discrepancies as <code>FATAL</code> critiques.</li>
                 <li><strong>Phase 3: Adversarial Debate &amp; Step-Pinned Critiques:</strong> Dr. Pauli and team post
                   critiques linked to exact step numbers (e.g. <code>Proposal P1 → Step 3</code>). Authors submit
                   mathematical rebuttals.</li>
@@ -534,10 +543,16 @@
                 <li><strong>Lean 4 / PhysLean Verifier:</strong> Enforces formal axiomatic proofs with an
                   Anti-Metaprogramming Soundness Gate blocking <code>sorry</code>, <code>admit</code>, or unsafe axioms
                   (falling back to equational symbolic checking when Lean binaries are absent).</li>
-                <li><strong>Verification Trust Tiers &amp; Referee Checks:</strong> Chalkboard cards surface
-                  <code>★ Triangulated Verified</code> (corroborated across orthogonal methods),
-                  <code>✓ Adversarially Verified</code> (passed independent Referee SymPy checks),
-                  <code>Self Verified</code>, and <code>⚠ Weak Self-Check</code> (mechanically downgraded).</li>
+                <li><strong>Verification Trust Tiers &amp; Referee Checks:</strong> Chalkboard cards distinguish
+                  spec-backed verification from self-authored script checks:
+                  <code>✓ Spec Verified</code> (<code>SPEC_VERIFIED</code> — passed a user-written or user-approved
+                  Phase 0 constraint spec),
+                  <code>★ Script Passed · Triangulated</code> (<code>TRIANGULATED_VERIFIED</code> — self-check
+                  corroborated across orthogonal tracks),
+                  <code>✓ Script Passed · Referee Checked</code> (<code>ADVERSARIALLY_VERIFIED</code> — passed
+                  independent Referee SymPy check),
+                  <code>Script Passed (Self-Check)</code> (<code>SELF_VERIFIED</code>), and
+                  <code>⚠ Weak Self-Check</code> (<code>SELF_VERIFIED_WEAK</code>, mechanically downgraded).</li>
               </ul>
             </div>
 
@@ -629,10 +644,14 @@
                   active project (Search Mode syncs automatically) → set B = 25, 50, or 100 → choose
                   <em>UCT MCTS Tree</em>, <em>Beam Search</em>, <em>Sequential Halving</em>, or <em>Linear
                     Multi-Gen</em> → expand <em>Advanced Physics Engine</em> to toggle Phase 0 Constraint Spec,
-                  Cross-Method Triangulation, Verified Lemma DAG, Compute-Heavy (80/20), or REPL turns.</li>
+                  Cross-Method Triangulation, Verified Lemma DAG, Compute-Heavy (80/20), or REPL turns. Click
+                  <strong>🔌 Test Connection</strong> to verify live provider credentials and model parameters before
+                  launching (live runs fail closed on repeated provider errors rather than substituting canned data).</li>
                 <li><strong>Supervise Deliberation:</strong> Monitor live spatial avatars, inspect Phase 0 Spec /
-                  Triangulation / Lemma DAG panels and trust-tier badges on the Chalkboard, and check prover + REPL logs
-                  in the Compute Lab. Inject directives or fork branches if needed.</li>
+                  Triangulation / Lemma DAG panels and trust-tier badges on the Chalkboard (review and click
+                  <strong>✓ Approve Spec</strong> on a Phase 0 Constraint Spec to promote passing derivations to
+                  <code>✓ Spec Verified</code>), and check prover + REPL logs in the Compute Lab. Inject directives or
+                  fork branches if needed.</li>
                 <li><strong>Inspect &amp; Export:</strong> Read Part I (STE-100, unless skipped) and Part II (LaTeX),
                   verify prover appendices, and export via <em>Download Markdown (.md)</em>.</li>
               </ol>
@@ -748,7 +767,7 @@
 
             <div class="control-card">
               <h3>3. Default LLM Backend &amp; Decorrelation</h3>
-              <label for="provider-select">Default / Fallback Backend</label>
+              <label for="provider-select">Default LLM Backend</label>
               <select id="provider-select">
                 <option value="benchmark">Benchmark Engine + Live Provers (Zero Key)</option>
                 <option value="gemini">Google Gemini API</option>
@@ -758,10 +777,15 @@
                 <option value="ollama">Local Ollama (http://localhost:11434)</option>
                 <option value="openai_compatible">OpenAI-Compatible Proxy (OpenRouter, Groq, vLLM, …)</option>
               </select>
+              <div id="benchmark-sim-note" class="notice-banner notice-banner-warning" role="note"
+                style="margin-top:6px;margin-bottom:4px;">
+                <strong>⚠ Simulated Benchmark Mode:</strong> Replays pre-seeded demonstration scenarios with live
+                sandbox provers (no live LLM reasoning). Switch to a live provider for real research runs.
+              </div>
               <div id="provider-extra" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
                 <div class="row-inline">
                   <input id="model-input" type="text"
-                    placeholder="Default model (e.g. gemini-2.5-pro, o3-mini, meta-llama/llama-3.3-70b-instruct)" />
+                    placeholder="Default model (e.g. claude-sonnet-5-6, gemini-2.5-pro, o3-mini)" />
                   <input id="apikey-input" type="password"
                     placeholder="API Key (optional if set in env or local proxy)" />
                 </div>
@@ -770,10 +794,14 @@
                     placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" style="width:100%;" />
                 </div>
               </div>
-              <div class="row-inline" style="align-items:center;margin-top:4px;">
-                <span class="subtitle" style="flex:1;">Want different model families on Dr. Noether vs. Dr.
-                  Pauli?</span>
+              <div class="row-inline" style="align-items:center;margin-top:4px;gap:6px;">
+                <button id="test-connection-btn" type="button" class="btn btn-secondary btn-sm">🔌 Test
+                  Connection</button>
+                <span class="subtitle" style="flex:1;">Verify credentials &amp; model before launching.</span>
                 <button type="button" class="btn btn-ghost" data-open="team">Configure Team Models →</button>
+              </div>
+              <div id="test-connection-status" class="subtitle hidden" role="status"
+                style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid var(--border);font-size:12px;line-height:1.4;">
               </div>
             </div>
 
@@ -793,6 +821,8 @@
                 <input id="directive-input" type="text" placeholder="Inject Seminar Chair constraint..." disabled />
                 <button id="directive-btn" type="button" class="btn btn-ghost" disabled>Inject</button>
               </div>
+              <p class="subtitle" style="margin-top:6px;">ℹ AI can make mistakes — independently verify generated
+                derivations, citations, and scripts.</p>
             </div>
           </div>
         </section>
@@ -970,6 +1000,12 @@
 
         <!-- 4. CHALKBOARD DERIVATION GRAPH MODAL -->
         <section class="modal-panel" data-modal="chalkboard">
+          <div id="chalkboard-simulated-banner" class="notice-banner notice-banner-warning hidden" role="alert"></div>
+          <div class="notice-banner notice-banner-ai" role="note">
+            <strong>ℹ AI Can Make Mistakes:</strong> Proposals, LaTeX derivations, Phase 0 specs, and critiques are
+            AI-generated and may contain errors. Passing self-authored scripts (<code>Script Passed</code>) do not
+            guarantee physical correctness — verify independently or review and approve a Phase 0 Constraint Spec.
+          </div>
           <div id="chalkboard-insights" class="chalkboard-insights">
             <div id="constraint-spec-panel" class="insight-panel hidden"></div>
             <div id="triangulation-panel" class="insight-panel hidden"></div>
@@ -1016,6 +1052,10 @@
 
         <!-- 6. COMPUTE LAB MODAL -->
         <section class="modal-panel" data-modal="lab">
+          <div class="notice-banner notice-banner-ai" role="note">
+            <strong>ℹ AI Can Make Mistakes:</strong> Verification scripts and REPL turns are authored by AI agents and
+            may test weak or incomplete conditions. Inspect executed code and physical assumptions directly.
+          </div>
           <div class="lab-section">
             <h3>Multi-Prover Verification Console (SymPy + Cadabra2 + Lean 4 / PhysLean)</h3>
             <div id="prover-toolchains" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
@@ -1039,6 +1079,10 @@
 
         <!-- 7. SEMINAR & RUBRIC MODAL -->
         <section class="modal-panel" data-modal="seminar">
+          <div class="notice-banner notice-banner-ai" role="note">
+            <strong>ℹ AI Can Make Mistakes:</strong> Debate critiques, rebuttals, and rubric votes are AI-generated and
+            can miss subtle errors — they do not replace independent peer review.
+          </div>
           <div class="seminar-split">
             <div class="seminar-box">
               <div class="seminar-box-head">

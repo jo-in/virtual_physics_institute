@@ -237,6 +237,7 @@ async def test_phase0_phase1_phase2_inject_extracted_equations_and_conventions(
             user_prompt: str,
             fallback_payload: dict[str, Any],
             allow_reserve: bool = False,
+            **_extra: Any,
         ) -> LLMCallResult:
             record = session.budget.consume(
                 agent_id,

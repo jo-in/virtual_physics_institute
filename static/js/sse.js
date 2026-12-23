@@ -2,6 +2,7 @@
 
 import { refreshCompressedBlackboard, refreshSavedSessionsList } from "./api.js";
 import {
+  formatVerificationStatus,
   renderAgentRoster,
   renderArxivList,
   renderChalkboardPreview,
@@ -121,12 +122,56 @@ export async function handleWorldEvent(ev) {
       break;
     }
 
-    case "arxiv_loaded":
-      state.papers = p.papers || [];
+    case "arxiv_fetch_failed":
+      state.arxivFetchError = p.reason || "arXiv unavailable";
       renderArxivList();
       renderLibraryPreview();
       markTileUnread("library");
-      appendFeedItem("arXiv Library Grounded", `Pinned ${state.papers.length} relevant preprints & symmetry bounds.`, false);
+      appendFeedItem(
+        "⚠ arXiv Fetch Failed",
+        `Could not fetch arXiv papers (${state.arxivFetchError}); proceeding with ${p.pinned_count || 0} user-pinned paper(s) only.`,
+        false
+      );
+      break;
+
+    case "arxiv_loaded":
+      state.papers = p.papers || [];
+      if ("fetch_error" in p) {
+        state.arxivFetchError = p.fetch_error || null;
+      }
+      renderArxivList();
+      renderLibraryPreview();
+      markTileUnread("library");
+      if (!p.fetch_error) {
+        appendFeedItem("arXiv Library Grounded", `Loaded ${state.papers.length} relevant preprint(s) & constraints.`, false);
+      }
+      break;
+
+    case "constraint_spec_approved":
+      state.constraintSpec = p.constraint_spec || state.constraintSpec;
+      (p.upgraded_proposal_ids || []).forEach((pid) => {
+        if (state.proposals[pid]?.verification) {
+          state.proposals[pid].verification.trust_level = "SPEC_VERIFIED";
+        }
+      });
+      if (
+        state.report?.final_verification &&
+        (p.upgraded_proposal_ids || []).includes(state.winningProposalId)
+      ) {
+        state.report.final_verification.trust_level = "SPEC_VERIFIED";
+      }
+      renderConstraintSpecPanel();
+      renderProposals(state.winningProposalId);
+      renderSympyConsole();
+      renderChalkboardPreview();
+      renderLabPreview();
+      renderFinalReport();
+      renderReportPreview();
+      appendFeedItem(
+        "✓ Phase 0 Constraint Spec Approved",
+        `Spec approved by user; ${(p.upgraded_proposal_ids || []).length} passing proposal(s) promoted to Spec Verified.`,
+        false
+      );
       break;
 
     case "constraint_spec_frozen":
@@ -143,6 +188,34 @@ export async function handleWorldEvent(ev) {
       );
       updateLiveTicker(`Phase 0 Constraint Spec frozen (${(state.constraintSpec?.checks || []).length} checks)`);
       break;
+
+    case "constraint_spec_evaluated": {
+      const target = state.proposals[p.proposal_id];
+      if (target && target.verification) {
+        target.verification.spec_pass_rate = p.spec_pass_rate;
+        target.verification.spec_checks_passed = p.checks_passed;
+        target.verification.spec_checks_total = p.checks_total;
+        if (Array.isArray(p.results)) {
+          target.verification.spec_check_results = p.results;
+        }
+        if (p.proposal_status) target.verification.status = p.proposal_status;
+        if (p.trust_level) target.verification.trust_level = p.trust_level;
+      }
+      renderProposals(state.winningProposalId);
+      renderSympyConsole();
+      renderChalkboardPreview();
+      renderLabPreview();
+      markTileUnread("chalkboard");
+      const specSuffix = p.trust_level === "SPEC_VERIFIED" ? " · ✓ Spec Verified" : "";
+      appendFeedItem(
+        `Phase 0 Spec Evaluated (${p.proposal_id}) → ${p.checks_passed}/${p.checks_total} passed${specSuffix}`,
+        p.required_all_passed
+          ? "All required Phase 0 spec checks passed."
+          : "One or more required Phase 0 spec checks failed.",
+        false
+      );
+      break;
+    }
 
     case "lemma_graph_planned":
       state.lemmaGraph = p.lemma_graph || null;
@@ -162,7 +235,7 @@ export async function handleWorldEvent(ev) {
       renderChalkboardPreview();
       markTileUnread("chalkboard");
       appendFeedItem(
-        `Lemma ${p.lemma?.lemma_id || ""} → ${p.lemma?.verification_status || "UPDATED"}`,
+        `Lemma ${p.lemma?.lemma_id || ""} → ${formatVerificationStatus(p.lemma?.verification_status || "UPDATED", p.lemma?.trust_level || "")}`,
         p.lemma?.title || "",
         false
       );
@@ -177,7 +250,7 @@ export async function handleWorldEvent(ev) {
       renderLabPreview();
       markTileUnread("lab");
       appendFeedItem(
-        `Compute REPL (${p.agent_name || p.agent_id} · turn ${p.turn}/${p.max_turns}) → ${p.status}`,
+        `Compute REPL (${p.agent_name || p.agent_id} · turn ${p.turn}/${p.max_turns}) → ${p.status === "VERIFIED" ? "PASSED" : p.status}`,
         p.note || (p.stdout || p.stderr || "").slice(0, 160),
         false
       );
@@ -214,7 +287,10 @@ export async function handleWorldEvent(ev) {
       state.triangulationSummary = p.triangulation || null;
       const triIds = state.triangulationSummary?.triangulated_proposal_ids || [];
       triIds.forEach((pid) => {
-        if (state.proposals[pid]?.verification?.status === "VERIFIED") {
+        if (
+          state.proposals[pid]?.verification?.status === "VERIFIED" &&
+          state.proposals[pid].verification.trust_level !== "SPEC_VERIFIED"
+        ) {
           state.proposals[pid].verification.trust_level = "TRIANGULATED_VERIFIED";
         }
       });
@@ -238,7 +314,7 @@ export async function handleWorldEvent(ev) {
       markTileUnread("chalkboard");
       break;
 
-    case "verification_completed":
+    case "verification_completed": {
       if (state.proposals[p.proposal_id]) {
         state.proposals[p.proposal_id].verification = p.verification;
       }
@@ -247,14 +323,21 @@ export async function handleWorldEvent(ev) {
       renderChalkboardPreview();
       renderLabPreview();
       markTileUnread("lab");
+      const vLabel =
+        p.verification.status === "VERIFIED"
+          ? p.verification.trust_level === "SPEC_VERIFIED"
+            ? "SPEC VERIFIED"
+            : "SCRIPT PASSED"
+          : p.verification.status;
       appendFeedItem(
-        `Compute Lab Suite: ${p.proposal_id} → ${p.verification.status}`,
+        `Compute Lab Suite: ${p.proposal_id} → ${vLabel}`,
         (p.verification.status === "FAILED" || p.verification.status === "UNAVAILABLE")
           ? p.verification.stderr
           : p.verification.stdout,
         false
       );
       break;
+    }
 
     case "verification_unavailable":
       appendFeedItem(
@@ -266,12 +349,12 @@ export async function handleWorldEvent(ev) {
 
     case "llm_fallback":
       appendFeedItem(
-        `⚠ LIVE LLM FAILED — canned data used (${p.agent_name})`,
+        `⚠ LIVE LLM CALL FAILED (${p.agent_name})`,
         `${p.provider}:${p.model} · ${p.purpose} · ${p.reason}`,
         false
       );
       markTileUnread("seminar");
-      updateLiveTicker(`LLM fallback (${p.agent_name}): ${p.reason || "live call failed"}`);
+      updateLiveTicker(`Live LLM failed (${p.agent_name}): ${p.reason || "provider error"}`);
       break;
 
     case "session_failed":
@@ -324,7 +407,7 @@ export async function handleWorldEvent(ev) {
       markTileUnread("chalkboard");
       appendFeedItem(
         `★ PhD Scholar Rescue (${p.scholar_name}) on ${p.proposal.proposal_id}`,
-        `${p.explanation} → Status: ${p.proposal.verification.status}`,
+        `${p.explanation} → Status: ${formatVerificationStatus(p.proposal.verification.status, p.proposal.verification.trust_level || "")}`,
         true
       );
       break;

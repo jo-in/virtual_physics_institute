@@ -12,7 +12,7 @@ from backend.app import app
 @pytest.mark.integration
 async def test_server_serves_vendored_katex_assets() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         for rel in ("katex.min.js", "auto-render.min.js", "katex.min.css", "fonts/KaTeX_Main-Regular.woff2"):
             resp = await client.get(f"/static/vendor/katex/{rel}")
             assert resp.status_code == 200, rel
@@ -23,7 +23,7 @@ async def test_server_serves_vendored_katex_assets() -> None:
 @pytest.mark.integration
 async def test_security_headers_on_ui_and_api_responses() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         index = await client.get("/")
         main_script = await client.get("/static/js/main.js")
         sse_script = await client.get("/static/js/sse.js")
@@ -47,7 +47,7 @@ async def test_security_headers_on_ui_and_api_responses() -> None:
 @pytest.mark.integration
 async def test_api_responses_are_not_cacheable_but_static_assets_are_untouched() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         ok = await client.get("/api/provers")
         auth_status = await client.get("/api/auth/status")
         index = await client.get("/")

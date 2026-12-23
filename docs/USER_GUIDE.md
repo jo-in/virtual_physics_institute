@@ -103,6 +103,7 @@ To enforce genuine adversarial rigor:
    - **Local Ollama Multi-Family:** Distributes Qwen, DeepSeek-R1, Llama, and Mistral locally without external API dependencies.
    - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider (including `openai_compatible` for OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM proxies), base URL, model name, and reasoning effort. (For private/local proxy hosts, list the hostname in `VPI_ALLOWED_LLM_HOSTS`.)
 3. **Best Practice for Red-Teaming:** Ensure **Dr. Wolfgang Pauli** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `Referee: Decorrelated` when configured properly.
+4. **Pre-Flight Connection Test:** In the **Launch Console**, click **🔌 Test Connection** (`POST /api/llm/test`) before starting a live session to validate API keys, model names, and provider-specific parameters. Live runs are fail-closed: repeated provider errors abort the phase rather than substituting canned demo data.
 
 ### Adding Custom Researchers
 1. Click **➕ Add Researcher** to open the drawer.
@@ -184,10 +185,10 @@ Each session runs through six sequential phases (optional Phase 0 `spec_formaliz
 
 ### Phase 0 (Optional): Frozen Physics Constraint Spec
 - **Mechanism:** When **Phase 0 Frozen Physics Constraint Spec** (`enable_phase0_spec`) is enabled, the formal theorist compiles a frozen executable specification before any derivations begin—defining physical conventions, target variable (`RESULT_EXPR`), expected SymPy symbols/assumptions, and independent dimensional, symmetry, positivity, and limiting-case checks.
-- **Mechanical Scoring:** Every candidate proposal is evaluated against the frozen spec in the sandbox, producing a `spec_pass_rate` badge and per-check pass/fail strip on Chalkboard proposal cards, plus a full **Phase 0 Frozen Physics Constraint Spec** table at the top of the Chalkboard modal.
+- **Mechanical Scoring & User Approval (`SPEC_VERIFIED`):** Every candidate proposal is evaluated against the frozen spec in the sandbox, producing a `spec_pass_rate` badge and per-check pass/fail strip on Chalkboard proposal cards, plus a full **Phase 0 Frozen Physics Constraint Spec** table at the top of the Chalkboard modal. Click **✓ Approve Spec** (`POST /api/sessions/{session_id}/constraint-spec/approve`) after reviewing an auto-generated spec—or supply a user-authored spec (`approved_by_user: true`)—so passing proposals earn **`✓ Spec Verified`** (`SPEC_VERIFIED`). Self-authored verification scripts that pass without an approved Phase 0 spec display as **`Script Passed`**.
 
 ### Phase 1: Isolated Brainstorming, arXiv Grounding & Optional Lemma DAG
-- **Mechanism:** Theorists ground against pinned arXiv literature (including extracted LaTeX equations and conventions) and propose initial ansätze concurrently via `asyncio.gather`.
+- **Mechanism:** Theorists ground against pinned arXiv literature (including extracted LaTeX equations and conventions) and live arXiv search results, then propose initial ansätze concurrently via `asyncio.gather`. If live arXiv retrieval fails, the UI displays an explicit warning banner in the Live Seminar feed and **📚 arXiv Library** and proceeds with user-pinned references only (no silent fallback library is substituted).
 - **Isolation Guarantee:** Proposers cannot inspect each other's drafts during Phase 1. This prevents early anchoring and guarantees orthogonal formulations (e.g., Casimir scaling vs. Douglas-Shenker sine scaling).
 - **Interactive Compute Lab Scratchpad (REPL):** When `REPL Turns > 0` (`max_scratchpad_turns`, default `3`), agents can run exploratory `SymPy`, `SciPy`, and `mpmath` calculations in the sandbox and inspect stdout/stderr before committing their structured proposal JSON.
 - **Orthogonal Methodology Tracks (Triangulation):** When **Cross-Method Triangulation** (`enable_triangulation`) is enabled, Phase 1 assigns distinct methodology tracks (*Track A: Analytical / Perturbative*, *Track B: Orthogonal Formalism*, *Track C: Direct Numerical*) targeting the shared observable contract.
@@ -198,8 +199,8 @@ Each session runs through six sequential phases (optional Phase 0 `spec_formaliz
 - **Mechanism:** Ansätze are expanded into numbered LaTeX derivation steps and compiled with executable verification scripts.
 - **Multi-Prover Pipeline & Hardened Guarantees:** The Compute Lab runs verification through `SymPy`/`SciPy`/`mpmath`, `Cadabra2`, and `Lean 4` in isolated sandboxes with AST tautology/reachability checks and formula-coupling provenance.
 - **Inner Self-Repair Loop:** If a verification script fails, the author and repair scholars attempt automated patches before the derivation is finalized.
-- **Adversarial Referee Audit & Mechanical Downgrades:** Dr. Pauli inspects all verification scripts and can execute independent adversarial SymPy checks against `VERIFIED` proposals, mechanically downgrading weak or uncoupled self-checks (`SELF_VERIFIED_WEAK`).
-- **Cross-Method Triangulation (`enable_triangulation`):** Runs sandboxed pairwise symbolic and numerical agreement checks across surviving `VERIFIED` proposals from different methodology tracks. Corroborated proposals are promoted to the top trust tier **`TRIANGULATED_VERIFIED`**, the agreement matrix renders at the top of Chalkboard Hall, and any discrepancy is automatically injected as a `FATAL` critique for Phase 3 debate.
+- **Adversarial Referee Audit & Mechanical Downgrades:** Dr. Pauli inspects all verification scripts and can execute independent adversarial SymPy checks against passing proposals, mechanically downgrading weak or uncoupled self-checks (`SELF_VERIFIED_WEAK`).
+- **Cross-Method Triangulation (`enable_triangulation`):** Runs sandboxed pairwise symbolic and numerical agreement checks across surviving passing proposals from different methodology tracks. Corroborated non-spec proposals are promoted to **`★ Script Passed · Triangulated`** (`TRIANGULATED_VERIFIED`, without downgrading `SPEC_VERIFIED`), the agreement matrix renders at the top of Chalkboard Hall, and any discrepancy is automatically injected as a `FATAL` critique for Phase 3 debate.
 
 ### Phase 3: Adversarial Debate & Step-Pinned Critiques
 - **Mechanism:** Competing derivations are posted to Chalkboard Hall.
@@ -254,9 +255,10 @@ Open the **Compute Lab** tile to inspect prover toolchain status, raw execution 
 ### Interactive Compute Lab Scratchpad (REPL) & Verification Trust Tiers
 - **Interactive Scratchpad Console:** Open **Compute Lab** to watch live exploratory `SymPy`/`SciPy`/`mpmath` REPL turns streamed as agents compute intermediate integrals, series, or numerical benchmarks before finalizing proposals (`max_scratchpad_turns`, `0–6` turns).
 - **Verification Trust Tiers (displayed on Chalkboard proposals):**
-  - `★ Triangulated Verified` (`TRIANGULATED_VERIFIED`): Verified and mechanically corroborated across $\ge 2$ orthogonal methodology tracks.
-  - `✓ Adversarially Verified` (`ADVERSARIALLY_VERIFIED`): Passed independent Referee adversarial SymPy verification.
-  - `Self Verified` (`SELF_VERIFIED`): Passed non-trivial, formula-coupled symbolic/numerical verification.
+  - `✓ Spec Verified` (`SPEC_VERIFIED`): Passed a user-written or user-approved Phase 0 Physics Constraint Spec (the only tier labeled **Verified** in the UI).
+  - `★ Script Passed · Triangulated` (`TRIANGULATED_VERIFIED`): Self-authored script passed and was mechanically corroborated across $\ge 2$ orthogonal methodology tracks.
+  - `✓ Script Passed · Referee Checked` (`ADVERSARIALLY_VERIFIED`): Self-authored script passed and was corroborated by an independent Referee adversarial SymPy check.
+  - `Script Passed (Self-Check)` (`SELF_VERIFIED`): Passed non-trivial, formula-coupled self-authored symbolic/numerical checks.
   - `⚠ Weak Self-Check` (`SELF_VERIFIED_WEAK`): Flagged for weak/uncoupled assertions or downgraded by the Referee.
 
 ---
@@ -388,10 +390,11 @@ Follow this step-by-step checklist when running a complex physics investigation:
        - Set Quota B = 25, 50, or 100 depending on depth.
        - Choose "UCT MCTS Tree" (set Rollouts), "Beam Search" (set Beam Width), "Sequential Halving", or "Linear Multi-Gen" with 2 or 3 Max Generations.
        - Expand "Advanced Physics Engine" to enable Phase 0 Frozen Constraint Spec, Cross-Method Triangulation, Verified Lemma DAG, Compute-Heavy (80/20) budget, REPL turns (0-6), or Skip Part I (STE-100).
+       - Click "🔌 Test Connection" to verify live API credentials and model parameters before launching.
 
 4. [ ] Supervise Deliberation:
        - Monitor live movements in the Spatial Map.
-       - Inspect the Phase 0 Spec matrix, Triangulation matrix, Lemma DAG, trust-tier badges, and LaTeX derivations on the Chalkboard.
+       - Inspect the Phase 0 Spec matrix (click "✓ Approve Spec" to promote passing proposals to "✓ Spec Verified"), Triangulation matrix, Lemma DAG, trust-tier badges, and LaTeX derivations on the Chalkboard.
        - Check multi-prover logs and live exploratory REPL steps in the Compute Lab.
        - Inject Chair Directives or fork MCTS checkpoints if agents drift from boundary constraints.
 

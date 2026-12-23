@@ -82,6 +82,7 @@ class PhysicsConstraintSpec(BaseModel):
     symbol_assumptions: dict[str, str] = Field(default_factory=dict)
     checks: list[ConstraintCheckSpec] = Field(default_factory=list)
     frozen: bool = True
+    approved_by_user: bool = False
     authored_by: str = ""
 
     @field_validator("target_variable")
