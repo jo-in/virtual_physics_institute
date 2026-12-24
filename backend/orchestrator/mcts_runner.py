@@ -171,8 +171,15 @@ async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
         and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
     ):
         await session._run_phase4_referee_gate_and_vote()
-    if not session.llm.is_live_provider or session.winning_proposal_id is not None:
-        session.converged = True
+    session._search_batch_completed = True
+    top_prop = (
+        next((p for p in session.proposals if p.proposal_id == session.winning_proposal_id), None)
+        if session.winning_proposal_id
+        else None
+    )
+    session.converged, session.convergence_status = session.evaluate_convergence(
+        top_prop, allow_converge=session.generation >= 2
+    )
 
 
 async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeCheckpoint | None:

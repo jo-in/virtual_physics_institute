@@ -121,6 +121,8 @@ class EvalArm(BaseModel):
     max_generations: int = 1
     budget_per_agent: int = 12
     max_repair_retries: int = 2
+    baseline_candidates: int = Field(default=1, ge=1, le=20)
+    baseline_max_calls: int | None = Field(default=None, ge=1, le=200)
     max_scratchpad_turns: int = 3
     enable_phase0_spec: bool = False
     budget_policy: BudgetPolicy = "equal"

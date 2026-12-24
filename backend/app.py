@@ -1127,8 +1127,29 @@ async def create_session(
     req: CreateSessionRequest,
     principal: CurrentPrincipal,
 ) -> dict[str, Any]:
-    if req.project_id and await asyncio.to_thread(STORE.get_project, req.project_id) is None:
+    project = (
+        await asyncio.to_thread(STORE.get_project, req.project_id)
+        if req.project_id
+        else None
+    )
+    if req.project_id and project is None:
         raise HTTPException(status_code=404, detail="Project not found")
+    if project is not None and project.requires_live_llm:
+        has_live_override = any(
+            cfg.provider != "benchmark" for cfg in (req.agent_llm_overrides or {}).values()
+        )
+        if (
+            req.llm_config.provider == "benchmark"
+            and req.decorrelation_preset == "uniform"
+            and not has_live_override
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "This project is a live-LLM benchmark with no bundled simulated solution. "
+                    "Select a live LLM provider instead of 'benchmark'."
+                ),
+            )
     if req.auto_run:
         # Fail fast, before a session is built and persisted. The inline path re-checks right
         # before starting the task, because building the session yields to other requests.
@@ -1299,6 +1320,7 @@ async def resume_persisted_session(
                 ),
             )
     if auto_run and session.phase != PhaseId.COMPLETED:
+        session.failure_reason = None
         if get_worker_mode() == "external":
             await JOB_QUEUE.clear_cancelled(session_id)
             if not await SESSION_LOCK.is_locked(session_id):
@@ -1312,6 +1334,23 @@ async def resume_persisted_session(
                 _check_run_capacity(session.owner_id)
                 _start_run_task(session_id, session)
     return session.snapshot()
+
+
+@api.post("/api/sessions/{session_id}/partial-report")
+async def compile_partial_report(
+    session_id: SessionIdPath,
+    principal: CurrentPrincipal,
+) -> dict[str, Any]:
+    """Compile a zero-LLM-cost incomplete report from preserved work without completing the session."""
+    session = await _get_or_restore_session_async(session_id, principal)
+    async with _session_mutation_lock(session_id):
+        if not session.proposals:
+            raise HTTPException(
+                status_code=409,
+                detail="No proposals have been generated yet; cannot compile a partial report.",
+            )
+        report = await asyncio.to_thread(session.compile_incomplete_report)
+        return {"report": report.model_dump(), "session": session.snapshot()}
 
 
 @api.get("/api/sessions/{session_id}/tree")

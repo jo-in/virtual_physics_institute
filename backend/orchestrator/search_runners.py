@@ -318,8 +318,14 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
         await session._run_phase4_referee_gate_and_vote()
 
     session._search_batch_completed = True
-    if not session.llm.is_live_provider or session.winning_proposal_id is not None:
-        session.converged = True
+    top_prop = (
+        next((p for p in session.proposals if p.proposal_id == session.winning_proposal_id), None)
+        if session.winning_proposal_id
+        else None
+    )
+    session.converged, session.convergence_status = session.evaluate_convergence(
+        top_prop, allow_converge=session.generation >= 2
+    )
     await session._flush_persistence()
 
 
@@ -438,6 +444,12 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
         )
 
     session._search_batch_completed = True
-    if not session.llm.is_live_provider or session.winning_proposal_id is not None:
-        session.converged = True
+    top_prop = (
+        next((p for p in session.proposals if p.proposal_id == session.winning_proposal_id), None)
+        if session.winning_proposal_id
+        else None
+    )
+    session.converged, session.convergence_status = session.evaluate_convergence(
+        top_prop, allow_converge=session.generation >= 2
+    )
     await session._flush_persistence()

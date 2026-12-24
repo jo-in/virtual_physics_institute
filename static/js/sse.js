@@ -32,6 +32,7 @@ import {
   state,
   updateLiveTicker,
   updatePhaseStepper,
+  updateRecoveryControls,
   updateSpeechBanner,
 } from "./state.js";
 
@@ -294,6 +295,20 @@ export async function handleWorldEvent(ev) {
     }
 
     case "verification_audited":
+      if (Array.isArray(p.script_assessments)) {
+        p.script_assessments.forEach((a) => {
+          const prop = state.proposals[a.target_proposal_id];
+          if (prop && prop.verification) {
+            prop.verification.script_tests_claim = a.tests_claim;
+            prop.verification.script_relevance_rationale = a.rationale || "";
+            if (a.tests_claim === false && prop.verification.trust_level !== "SPEC_VERIFIED") {
+              prop.verification.trust_level = "SELF_VERIFIED_WEAK";
+            }
+          }
+        });
+        renderProposals(state.winningProposalId);
+        renderChalkboardPreview();
+      }
       appendFeedItem(
         `Referee Audit (Gen ${p.generation || state.generation})`,
         `${p.summary || ""} (${(p.fatal_flags || []).length} fatal flags, ${(p.suspicious_proposal_ids || []).length} flagged weak)`,
@@ -397,6 +412,7 @@ export async function handleWorldEvent(ev) {
       break;
 
     case "session_failed":
+      state.failureReason = p.reason || "Session stopped by an internal error";
       setCancelButtonState(false);
       {
         const failedPhase = p.failed_in_phase || state.phase;
@@ -404,10 +420,11 @@ export async function handleWorldEvent(ev) {
         const stepBtn = document.getElementById("step-btn");
         if (stepBtn && state.phase !== "completed") stepBtn.disabled = false;
       }
+      updateRecoveryControls(false);
       setLaunchError(p.reason || "Session stopped by an internal error");
       appendFeedItem(
         "⚠ Session stopped by an internal error",
-        `${p.reason} (phase: ${p.failed_in_phase}). Resume the session to retry.`,
+        `${p.reason} (phase: ${p.failed_in_phase}). Use ↻ Resume Run to retry or open the incomplete report.`,
         true
       );
       markTileUnread("seminar");
@@ -415,12 +432,14 @@ export async function handleWorldEvent(ev) {
       break;
 
     case "session_cancelled":
+      state.failureReason = p.reason || "Cancelled by Seminar Chair";
       setCancelButtonState(false);
       updatePhaseStepper(state.phase, { running: false });
       {
         const sBtn = document.getElementById("step-btn");
         if (sBtn && state.phase !== "completed") sBtn.disabled = false;
       }
+      updateRecoveryControls(false);
       appendFeedItem(
         "⏹ Session run cancelled",
         `${p.reason || "Cancelled by Seminar Chair"} (phase: ${p.cancelled_in_phase || state.phase}).`,
@@ -470,6 +489,9 @@ export async function handleWorldEvent(ev) {
     case "vote_tallied":
       state.leaderboard = p.leaderboard || [];
       state.winningProposalId = p.winning_proposal_id;
+      if (p.convergence_status) {
+        state.convergenceStatus = p.convergence_status;
+      }
       state.leaderboard.forEach((row) => {
         if (state.proposals[row.proposal_id]) {
           state.proposals[row.proposal_id].average_score = row.final_score;
@@ -480,11 +502,19 @@ export async function handleWorldEvent(ev) {
       renderLeaderboard(p.winning_proposal_id);
       renderSeminarPreview();
       markTileUnread("seminar");
-      appendFeedItem(
-        `Gen ${p.generation} Rubric Tally Winner: ${p.winning_proposal_id || "none (no proposal passed verification)"}`,
-        p.leaderboard.map((r) => `${r.proposal_id}: ${r.final_score}`).join(" · "),
-        false
-      );
+      {
+        const convNote =
+          p.convergence_status === "CONVERGED_SPEC_VERIFIED"
+            ? " · Spec-Verified Convergence ✓"
+            : p.convergence_status === "UNCONFIRMED_CONSENSUS"
+              ? " · Unconfirmed (no approved Phase 0 spec)"
+              : "";
+        appendFeedItem(
+          `Gen ${p.generation} Rubric Tally Winner: ${p.winning_proposal_id || "none (no proposal passed verification)"}${convNote}`,
+          p.leaderboard.map((r) => `${r.proposal_id}: ${r.final_score}`).join(" · "),
+          false
+        );
+      }
       break;
 
     case "mcts_node_selected":
@@ -560,6 +590,25 @@ export async function handleWorldEvent(ev) {
       );
       break;
 
+    case "partial_report_ready":
+      state.report = p.report;
+      renderFinalReport();
+      renderReportPreview();
+      markTileUnread("report");
+      {
+        const tickerBtn = document.getElementById("ticker-report-btn");
+        if (tickerBtn) {
+          tickerBtn.textContent = "Open Incomplete Report →";
+          tickerBtn.classList.remove("hidden");
+        }
+      }
+      appendFeedItem(
+        "Incomplete Report Preserved",
+        "Partial proposals, verifications, and critiques were compiled into a downloadable incomplete report.",
+        true
+      );
+      break;
+
     case "synthesis_ready":
       state.report = p.report;
       renderFinalReport();
@@ -567,7 +616,10 @@ export async function handleWorldEvent(ev) {
       markTileUnread("report");
       {
         const tickerBtn = document.getElementById("ticker-report-btn");
-        if (tickerBtn) tickerBtn.classList.remove("hidden");
+        if (tickerBtn) {
+          tickerBtn.textContent = "Open Final Report →";
+          tickerBtn.classList.remove("hidden");
+        }
       }
       appendFeedItem(
         "Dual-Format Final Report Published",
@@ -579,9 +631,11 @@ export async function handleWorldEvent(ev) {
 
     case "session_completed":
       state.phase = "completed";
+      state.failureReason = null;
       updatePhaseStepper("completed", { running: false, failedPhase: null });
       document.getElementById("metric-phase").textContent = "Completed ✓";
       setCancelButtonState(false);
+      updateRecoveryControls(false);
       {
         const stepBtn = document.getElementById("step-btn");
         if (stepBtn) stepBtn.disabled = true;

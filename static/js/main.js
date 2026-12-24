@@ -58,6 +58,7 @@ import {
   typesetMath,
   updateLiveTicker,
   updatePhaseStepper,
+  updateRecoveryControls,
 } from "./state.js";
 
 installAuthFetch();
@@ -293,10 +294,7 @@ function bindControls() {
       if (baseWrap) {
         baseWrap.classList.toggle("hidden", val !== "openai_compatible" && val !== "ollama");
       }
-      const simNote = document.getElementById("benchmark-sim-note");
-      if (simNote) {
-        simNote.classList.toggle("hidden", val !== "benchmark");
-      }
+      updateBenchmarkSimNote();
     };
     syncProviderFields();
     providerSelect.addEventListener("change", () => {
@@ -409,6 +407,9 @@ function bindControls() {
     if (el) el.addEventListener("click", fn);
   };
   bindClick("start-btn", startNewSession);
+  bindClick("resume-btn", resumeActiveSession);
+  bindClick("ticker-resume-btn", resumeActiveSession);
+  bindClick("partial-report-btn", compilePartialReport);
   bindClick("test-connection-btn", testLLMConnection);
   bindClick("step-btn", stepNextPhase);
   bindClick("cancel-btn", cancelActiveSession);
@@ -553,6 +554,11 @@ function bindControls() {
   const reportContainer = document.getElementById("report-container");
   if (reportContainer) {
     reportContainer.addEventListener("click", async (e) => {
+      const resumeBtn = e.target.closest("[data-resume-session]");
+      if (resumeBtn) {
+        await resumeActiveSession();
+        return;
+      }
       const btn = e.target.closest("[data-download-report]");
       if (!btn) return;
       const url = btn.dataset.downloadReport;
@@ -950,6 +956,8 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
     }))
     .sort((a, b) => b.final_score - a.final_score);
   state.winningProposalId = snap.winning_proposal_id || null;
+  state.convergenceStatus = snap.convergence_status || "NOT_CONVERGED";
+  state.failureReason = snap.failure_reason || null;
   state.enablePhase0Spec = Boolean(snap.enable_phase0_spec || snap.constraint_spec);
   state.constraintSpec = snap.constraint_spec || null;
   state.triangulationSummary = snap.triangulation_summary || null;
@@ -1005,17 +1013,86 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   if (state.report) {
     renderFinalReport();
     const tickerBtn = document.getElementById("ticker-report-btn");
-    if (tickerBtn) tickerBtn.classList.remove("hidden");
+    if (tickerBtn) {
+      tickerBtn.textContent = state.report.is_incomplete
+        ? "Open Incomplete Report →"
+        : "Open Final Report →";
+      tickerBtn.classList.remove("hidden");
+    }
   }
 
   const done = snap.phase === "completed";
   document.getElementById("step-btn").disabled = autoRun || done;
   setCancelButtonState(Boolean(autoRun && !done && !snap.failure_reason));
   setLaunchError(snap.failure_reason || null);
+  updateRecoveryControls(Boolean(autoRun && !done && !snap.failure_reason));
   document.getElementById("directive-input").disabled = false;
   document.getElementById("directive-btn").disabled = false;
   setMctsControlsEnabled(true);
   updateAllTilePreviews();
+}
+
+async function resumeActiveSession() {
+  if (!state.sessionId || state.phase === "completed") return;
+  try {
+    setLaunchError(null);
+    const resp = await fetch(`/api/sessions/${state.sessionId}/resume?auto_run=true`, {
+      method: "POST",
+    });
+    if (!resp.ok) {
+      let detail = `Resume failed (HTTP ${resp.status})`;
+      try {
+        const err = await resp.json();
+        if (err && typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      setLaunchError(detail);
+      return;
+    }
+    const snap = await resp.json();
+    state.failureReason = null;
+    hydrateUIFromSnapshot(snap, true);
+    connectSSE(state.sessionId, snap.last_event_seq || state.lastEventSeq || 0);
+    updateLiveTicker("Resuming deliberation from preserved checkpoint...");
+    closeModal();
+  } catch (err) {
+    setLaunchError(err?.message || "Network error while resuming session.");
+  }
+}
+
+async function compilePartialReport() {
+  if (!state.sessionId) return;
+  const btn = document.getElementById("partial-report-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/sessions/${state.sessionId}/partial-report`, {
+      method: "POST",
+    });
+    if (!resp.ok) {
+      let detail = `Could not compile partial report (HTTP ${resp.status})`;
+      try {
+        const err = await resp.json();
+        if (err && typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      setLaunchError(detail);
+      return;
+    }
+    const data = await resp.json();
+    if (data.report) {
+      state.report = data.report;
+      renderFinalReport();
+      renderReportPreview();
+      const tickerBtn = document.getElementById("ticker-report-btn");
+      if (tickerBtn) {
+        tickerBtn.textContent = "Open Incomplete Report →";
+        tickerBtn.classList.remove("hidden");
+      }
+      openModal("report");
+    }
+  } catch (err) {
+    setLaunchError(err?.message || "Network error while compiling partial report.");
+  } finally {
+    updateRecoveryControls(false);
+  }
 }
 
 async function resumeSessionById(sid) {
@@ -1152,7 +1229,28 @@ function selectProject(id) {
     modeSelect.value = project.search_mode;
     syncSearchModeParamControls();
   }
+  updateBenchmarkSimNote();
   renderLaunchPreview();
+}
+
+function updateBenchmarkSimNote() {
+  const simNote = document.getElementById("benchmark-sim-note");
+  const providerSelect = document.getElementById("provider-select");
+  if (!simNote || !providerSelect) return;
+  const isBench = providerSelect.value === "benchmark";
+  const project = getActiveProject();
+  if (!isBench) {
+    simNote.classList.add("hidden");
+    return;
+  }
+  simNote.classList.remove("hidden");
+  if (project?.requires_live_llm) {
+    simNote.innerHTML =
+      "<strong>⚠ Live LLM Required:</strong> This Tier 2 benchmark project has no bundled simulated solution. Switch the provider above from <em>Benchmark</em> to a live LLM (Anthropic, Gemini, OpenAI, DeepSeek, Ollama, or OpenAI-Compatible) before launching.";
+  } else {
+    simNote.innerHTML =
+      "<strong>⚠ Simulated Benchmark Mode:</strong> Replays pre-seeded demonstration scenarios with live sandbox provers (no live LLM reasoning). Switch to a live provider for real research runs.";
+  }
 }
 
 async function switchProject(id) {

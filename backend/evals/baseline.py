@@ -5,8 +5,12 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from ..budget import BudgetGuard
-from ..llm_provider import BudgetedLLMClient
+from ..budget import BudgetGuard, QuotaExhaustedError
+from ..llm_provider import (
+    PROPOSAL_BLOCK_FIELDS,
+    REPAIR_BLOCK_FIELDS,
+    BudgetedLLMClient,
+)
 from ..orchestrator.prompts import NO_FORMAT_INSTRUCTION
 from ..payloads import (
     PROPOSAL_JSON_SCHEMA,
@@ -16,7 +20,7 @@ from ..payloads import (
     coerce_payload,
     coerce_steps,
 )
-from ..schemas import LLMConfig
+from ..schemas import LLMConfig, VerificationArtifact
 from ..verifier import run_verification_suite_async
 from .grader import grade_submission_async
 from .schemas import EvalArm, EvalCase, EvalRunResult, EvalSubmission
@@ -53,6 +57,41 @@ def _build_baseline_repair_prompt(
     )
 
 
+def _build_baseline_candidate_prompt(
+    case: EvalCase,
+    attempt_index: int,
+    prior_attempts: list[dict[str, str]],
+) -> str:
+    if attempt_index == 1 or not prior_attempts:
+        return _build_baseline_prompt(case)
+    history_lines = []
+    for idx, prev in enumerate(prior_attempts[-3:], start=1):
+        history_lines.append(
+            f"- Prior attempt {idx} ({prev['status']}): ansatz={prev['ansatz'][:180]} | "
+            f"note={prev['note'][:200]}"
+        )
+    history_block = "\n".join(history_lines)
+    return (
+        f"{_build_baseline_prompt(case)}\n\n"
+        f"Independent Best-of-N Attempt #{attempt_index}:\n"
+        f"{history_block}\n"
+        "Derive the result independently using an alternative method or cross-check (fixing any "
+        "earlier errors, algebraic slips, or weak assertions) and verify RESULT_EXPR rigorously in SymPy."
+    )
+
+
+def _candidate_rank(
+    verification: VerificationArtifact,
+    sympy_code: str,
+) -> tuple[int, int, int, int]:
+    return (
+        1 if verification.status == "VERIFIED" else 0,
+        1 if verification.trust_level != "SELF_VERIFIED_WEAK" else 0,
+        1 if sympy_code.strip() else 0,
+        -verification.repair_attempts,
+    )
+
+
 async def run_single_model_baseline(
     case: EvalCase,
     arm: EvalArm,
@@ -61,9 +100,14 @@ async def run_single_model_baseline(
     max_usd_budget: float | None = None,
     timeout_seconds: float = 5.0,
 ) -> EvalRunResult:
-    """Execute a single-model baseline (1-shot or verify-repair) with identical budget & oracle grading."""
+    """Execute a single-model baseline (1-shot, verify-repair, or budget-matched best-of-N)."""
     t0 = time.perf_counter()
-    max_calls = max(4, arm.max_repair_retries + 2)
+    num_candidates = max(1, int(arm.baseline_candidates))
+    max_calls = (
+        int(arm.baseline_max_calls)
+        if arm.baseline_max_calls is not None
+        else max(4, num_candidates * (arm.max_repair_retries + 2))
+    )
     budget = BudgetGuard(
         agent_ids=["baseline"],
         max_calls_per_agent=max_calls,
@@ -86,22 +130,133 @@ async def run_single_model_baseline(
     is_live = llm.is_live_provider
     eff_model = llm_config.effective_model()
 
-    try:
-        call_res = await llm.call_agent_json_ex(
-            agent_id="baseline",
-            agent_Role_prompt=_BASELINE_SYSTEM_PROMPT,
-            phase="baseline_solve",
-            generation=1,
-            purpose=f"Single-Model Baseline ({arm.name})",
-            user_prompt=_build_baseline_prompt(case),
-            fallback_payload=case.smoke_payload,
-            allow_reserve=True,
-            json_schema=PROPOSAL_JSON_SCHEMA,
-            schema_name="vpi_proposal",
-        )
+    empty_fallback: dict[str, Any] = {
+        "title": case.title,
+        "physical_regime": case.domain,
+        "assumptions": [],
+        "core_ansatz_latex": "",
+        "steps": [],
+        "limiting_cases": [],
+        "falsifiable_prediction": "",
+        "sympy_code": "",
+    }
 
-        # Anti-leakage guard: if a live provider failed and fell back, never credit smoke_payload.
-        if is_live and call_res.fallback_reason is not None:
+    try:
+        candidates: list[tuple[dict[str, Any], str, str, VerificationArtifact]] = []
+        prior_summaries: list[dict[str, str]] = []
+        last_failure_reason: str | None = None
+
+        effective_candidates = num_candidates if is_live else 1
+        for cand_idx in range(1, effective_candidates + 1):
+            if not budget.can_spend("baseline", allow_reserve=True):
+                break
+            try:
+                call_res = await llm.call_agent_json_ex(
+                    agent_id="baseline",
+                    agent_Role_prompt=_BASELINE_SYSTEM_PROMPT,
+                    phase="baseline_solve",
+                    generation=cand_idx,
+                    purpose=f"Single-Model Baseline ({arm.name}, candidate {cand_idx}/{effective_candidates})",
+                    user_prompt=_build_baseline_candidate_prompt(case, cand_idx, prior_summaries),
+                    fallback_payload=case.smoke_payload,
+                    allow_reserve=True,
+                    json_schema=PROPOSAL_JSON_SCHEMA,
+                    schema_name="vpi_proposal",
+                    block_fields=PROPOSAL_BLOCK_FIELDS,
+                    include_step_latex_blocks=True,
+                )
+            except QuotaExhaustedError:
+                break
+
+            # Anti-leakage guard: if a live provider failed and fell back, never credit smoke_payload.
+            if is_live and call_res.fallback_reason is not None:
+                last_failure_reason = call_res.fallback_reason
+                prior_summaries.append(
+                    {"status": "LLM_FAILED", "ansatz": "", "note": str(call_res.fallback_reason)}
+                )
+                continue
+
+            payload = coerce_payload(
+                call_res.data,
+                ProposalPayload,
+                empty_fallback,
+                context=f"baseline:{case.case_id}:cand{cand_idx}",
+            )
+            sympy_code = str(payload.get("sympy_code") or "")
+            ansatz_latex = str(payload.get("core_ansatz_latex") or "")
+
+            verification = await run_verification_suite_async(
+                sympy_code,
+                "",
+                "",
+                timeout_seconds=timeout_seconds,
+            )
+
+            if (
+                verification.status == "FAILED"
+                and arm.max_repair_retries > 0
+                and is_live
+            ):
+                for attempt in range(1, arm.max_repair_retries + 1):
+                    if verification.status != "FAILED" or not budget.can_spend(
+                        "baseline", allow_reserve=True
+                    ):
+                        break
+                    repair_fallback = {
+                        "explanation": "",
+                        "new_ansatz_latex": ansatz_latex,
+                        "patched_sympy_code": sympy_code,
+                    }
+                    try:
+                        patch_res = await llm.call_agent_json_ex(
+                            agent_id="baseline",
+                            agent_Role_prompt=_BASELINE_SYSTEM_PROMPT,
+                            phase="baseline_repair",
+                            generation=cand_idx,
+                            purpose=f"Single-Model Baseline Self-Repair (Cand {cand_idx}, Attempt {attempt})",
+                            user_prompt=_build_baseline_repair_prompt(
+                                case, sympy_code, verification.stderr
+                            ),
+                            fallback_payload=repair_fallback,
+                            allow_reserve=True,
+                            json_schema=REPAIR_PATCH_JSON_SCHEMA,
+                            schema_name="vpi_repair_patch",
+                            block_fields=REPAIR_BLOCK_FIELDS,
+                        )
+                    except QuotaExhaustedError:
+                        break
+                    if patch_res.fallback_reason is not None:
+                        break
+                    patch_data = coerce_payload(
+                        patch_res.data,
+                        RepairPatchPayload,
+                        repair_fallback,
+                        context=f"baseline_repair:{case.case_id}:cand{cand_idx}:attempt{attempt}",
+                    )
+                    patched_code = str(patch_data.get("patched_sympy_code") or "").strip()
+                    if patched_code:
+                        sympy_code = patched_code
+                    if patch_data.get("new_ansatz_latex"):
+                        ansatz_latex = str(patch_data["new_ansatz_latex"])
+                    verification = await run_verification_suite_async(
+                        sympy_code,
+                        "",
+                        "",
+                        timeout_seconds=timeout_seconds,
+                        repair_attempts=attempt,
+                        patched_by="baseline",
+                    )
+
+            candidates.append((payload, ansatz_latex, sympy_code, verification))
+            prior_summaries.append(
+                {
+                    "status": verification.status,
+                    "ansatz": ansatz_latex,
+                    "note": (verification.stderr or verification.stdout or "completed").strip(),
+                }
+            )
+
+        if not candidates:
             cost = budget.cost_summary()
             return EvalRunResult(
                 case_id=case.case_id,
@@ -113,7 +268,7 @@ async def run_single_model_baseline(
                 model=eff_model,
                 is_live_run=is_live,
                 status="FAILED",
-                error=f"Live baseline call failed: {call_res.fallback_reason}",
+                error=f"Live baseline call failed: {last_failure_reason or 'budget exhausted'}",
                 ground_truth_passed=False,
                 symbolic_oracle_status="SKIPPED",
                 symbolic_oracle_detail="Skipped due to live provider failure.",
@@ -127,78 +282,9 @@ async def run_single_model_baseline(
                 duration_seconds=round(time.perf_counter() - t0, 3),
             )
 
-        empty_fallback: dict[str, Any] = {
-            "title": case.title,
-            "physical_regime": case.domain,
-            "assumptions": [],
-            "core_ansatz_latex": "",
-            "steps": [],
-            "limiting_cases": [],
-            "falsifiable_prediction": "",
-            "sympy_code": "",
-        }
-        payload = coerce_payload(
-            call_res.data,
-            ProposalPayload,
-            empty_fallback,
-            context=f"baseline:{case.case_id}",
+        payload, ansatz_latex, sympy_code, verification = max(
+            candidates, key=lambda item: _candidate_rank(item[3], item[2])
         )
-        sympy_code = str(payload.get("sympy_code") or "")
-        ansatz_latex = str(payload.get("core_ansatz_latex") or "")
-
-        verification = await run_verification_suite_async(
-            sympy_code,
-            "",
-            "",
-            timeout_seconds=timeout_seconds,
-        )
-
-        if (
-            verification.status == "FAILED"
-            and arm.max_repair_retries > 0
-            and is_live
-        ):
-            for attempt in range(1, arm.max_repair_retries + 1):
-                if verification.status != "FAILED" or not budget.can_spend("baseline", allow_reserve=True):
-                    break
-                repair_fallback = {
-                    "explanation": "",
-                    "new_ansatz_latex": ansatz_latex,
-                    "patched_sympy_code": sympy_code,
-                }
-                patch_res = await llm.call_agent_json_ex(
-                    agent_id="baseline",
-                    agent_Role_prompt=_BASELINE_SYSTEM_PROMPT,
-                    phase="baseline_repair",
-                    generation=1,
-                    purpose=f"Single-Model Baseline Self-Repair (Attempt {attempt})",
-                    user_prompt=_build_baseline_repair_prompt(case, sympy_code, verification.stderr),
-                    fallback_payload=repair_fallback,
-                    allow_reserve=True,
-                    json_schema=REPAIR_PATCH_JSON_SCHEMA,
-                    schema_name="vpi_repair_patch",
-                )
-                if patch_res.fallback_reason is not None:
-                    break
-                patch_data = coerce_payload(
-                    patch_res.data,
-                    RepairPatchPayload,
-                    repair_fallback,
-                    context=f"baseline_repair:{case.case_id}:attempt{attempt}",
-                )
-                patched_code = str(patch_data.get("patched_sympy_code") or "").strip()
-                if patched_code:
-                    sympy_code = patched_code
-                if patch_data.get("new_ansatz_latex"):
-                    ansatz_latex = str(patch_data["new_ansatz_latex"])
-                verification = await run_verification_suite_async(
-                    sympy_code,
-                    "",
-                    "",
-                    timeout_seconds=timeout_seconds,
-                    repair_attempts=attempt,
-                    patched_by="baseline",
-                )
 
         steps = coerce_steps(payload.get("steps"), [])
         steps_text = "\n".join(

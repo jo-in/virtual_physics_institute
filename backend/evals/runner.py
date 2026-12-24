@@ -34,6 +34,19 @@ DEFAULT_ARMS: dict[str, EvalArm] = {
         decorrelation_preset="uniform",
         max_repair_retries=2,
     ),
+    "baseline_budget_matched": EvalArm(
+        name="baseline_budget_matched",
+        description=(
+            "Cost-/call-matched single-model baseline: best-of-5 independent derivations "
+            "with SymPy verify-and-repair retries (up to 24 total calls / same USD cap as VPI)."
+        ),
+        mode="baseline",
+        search_mode="standard",
+        decorrelation_preset="uniform",
+        max_repair_retries=3,
+        baseline_candidates=5,
+        baseline_max_calls=24,
+    ),
     "vpi_standard": EvalArm(
         name="vpi_standard",
         description="Full 5-phase VPI deliberation with linear multi-generation search (uniform backend).",

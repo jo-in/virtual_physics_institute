@@ -812,6 +812,14 @@ export function renderProposals(winnerId = null) {
       const advBadge = advCheck
         ? `<span class="status-pill status-${escapeHtml(advCheck.status)}" title="Independent Referee adversarial SymPy check">Referee Check: ${escapeHtml(advCheck.status === "VERIFIED" ? "PASSED" : advCheck.status)}</span>`
         : "";
+      const relVerdict = p.verification?.script_tests_claim;
+      const relReason = p.verification?.script_relevance_rationale || "";
+      const relBadge =
+        relVerdict === true
+          ? `<span class="status-pill status-VERIFIED" title="${escapeHtml(relReason || "Referee confirmed script tests the claimed physics")}">✓ Referee: Tests Claim</span>`
+          : relVerdict === false
+            ? `<span class="status-pill status-FAILED" title="${escapeHtml(relReason || "Referee judged script does not test the core claim")}">⚠ Referee: Does Not Test Claim</span>`
+            : "";
       const warnings = Array.isArray(p.verification?.verification_warnings)
         ? p.verification.verification_warnings
         : [];
@@ -849,6 +857,7 @@ export function renderProposals(winnerId = null) {
             ${p.average_score ? `<span class="badge">Score: ${p.average_score}/10</span>` : ""}
             ${trustBadge}
             ${specBadge}
+            ${relBadge}
             ${advBadge}
             ${renderProverPills(p.verification)}
           </div>
