@@ -19,3 +19,6 @@ data/*.db-wal
 # TLS private keys and certificates are mounted at runtime, never committed.
 certs/
 secrets/
+
+# Ad-hoc paid benchmark sweep outputs
+benchmarks/results/

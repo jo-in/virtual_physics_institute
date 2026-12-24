@@ -7,13 +7,18 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from ..budget import BudgetGuard, BudgetRecord, compute_budget_allocation
 from ..latex_extractor import PaperExtraction
 from ..lemma_graph import LemmaGraph
-from ..llm_provider import BudgetedLLMClient, LLMCallResult
+from ..llm_provider import (
+    LEMMA_PROOF_BLOCK_FIELDS,
+    PROPOSAL_BLOCK_FIELDS,
+    BudgetedLLMClient,
+    LLMCallResult,
+)
 from ..logging_config import bind_session_id
 from ..mcts import MCTSDerivationTree
 from ..payloads import (
@@ -36,12 +41,14 @@ from ..scenarios import (
     is_preset_scenario,
 )
 from ..schemas import (
+    DEFAULT_AI_DISCLAIMER,
     DEFAULT_ROSTER,
     DEFAULT_SIMULATED_REPORT_NOTICE,
     AgentProfile,
     AgentRuntimeState,
     ArxivPaper,
     BudgetPolicy,
+    ConvergenceStatus,
     DecorrelationPresetName,
     DerivationMode,
     DerivationStep,
@@ -196,6 +203,7 @@ class DeliberationSession:
         self.phase: PhaseId = PhaseId.IDLE
         self.generation: int = 1
         self.converged: bool = False
+        self.convergence_status: ConvergenceStatus = "NOT_CONVERGED"
 
         active_roster = roster or (
             self.store.list_researchers(include_inactive=False)
@@ -374,6 +382,13 @@ class DeliberationSession:
         session.phase = PhaseId(rec["phase"])
         session.generation = rec["generation"]
         session.converged = bool(st.get("converged", False))
+        raw_conv_status = st.get("convergence_status")
+        if raw_conv_status in ("CONVERGED_SPEC_VERIFIED", "UNCONFIRMED_CONSENSUS", "NOT_CONVERGED"):
+            session.convergence_status = raw_conv_status
+        else:
+            session.convergence_status = (
+                "CONVERGED_SPEC_VERIFIED" if session.converged else "NOT_CONVERGED"
+            )
         session.mcts_rollouts_completed = int(st.get("mcts_rollouts_completed", 0))
         session._search_batch_completed = bool(st.get("search_batch_completed", False))
         session.directives = list(st.get("directives", []))
@@ -556,6 +571,7 @@ class DeliberationSession:
             "skip_ste100": self.skip_ste100,
             "active_node_id": self.active_node_id,
             "converged": self.converged,
+            "convergence_status": self.convergence_status,
             "budget_per_agent": self.budget.max_calls_per_agent,
             "total_calls_used": self.budget.total_calls_used,
             "total_session_capacity": self.budget.total_session_capacity,
@@ -581,9 +597,83 @@ class DeliberationSession:
             "report": self.report.model_dump() if self.report else None,
         }
 
+    def evaluate_convergence(
+        self,
+        top_prop: Proposal | None,
+        *,
+        allow_converge: bool = True,
+    ) -> tuple[bool, ConvergenceStatus]:
+        """Compute honest convergence status: only SPEC_VERIFIED derivations earn `converged=True`."""
+        if not allow_converge or top_prop is None:
+            return False, "NOT_CONVERGED"
+        v = top_prop.verification
+        if v.status != "VERIFIED" or top_prop.average_score < 8.5 or v.script_tests_claim is False:
+            return False, "NOT_CONVERGED"
+        if v.trust_level == "SPEC_VERIFIED":
+            return True, "CONVERGED_SPEC_VERIFIED"
+        if v.trust_level == "SELF_VERIFIED_WEAK":
+            return False, "NOT_CONVERGED"
+        return False, "UNCONFIRMED_CONSENSUS"
+
+    def compile_incomplete_report(self, *, reason: str = "") -> DualFormatReport:
+        """Assemble a zero-LLM-cost partial report from preserved work without completing the session."""
+        if not self.proposals:
+            raise ValueError("No proposals available to compile an incomplete report.")
+        winner = self._select_winner()
+        final_verif = winner.verification.model_copy(deep=True)
+        abort_detail = (reason or self.failure_reason or "deliberation did not complete").strip()
+        incomplete_notice = (
+            f"Run stopped during phase '{self.phase.value}' (Generation {self.generation}): "
+            f"{abort_detail}. This incomplete report preserves completed proposals, verification "
+            "outputs, critiques, and partial ballots. Resume the session to finish deliberation."
+        )
+        ste_md = self._build_custom_ste100_fallback(winner, final_verif)
+        paper_md = self._build_custom_paper_fallback(winner, final_verif)
+        if self.votes:
+            vote_summary_lines = [
+                f"- **{p.proposal_id}** ({p.title}): score `{p.average_score}`, status `{p.verification.display_status}`"
+                for p in self.proposals
+            ]
+            paper_md = (
+                f"{paper_md}\n### 6. Preserved Partial Session Summary\n"
+                f"Stopped in phase `{self.phase.value}` (Generation {self.generation}; "
+                f"{len(self.proposals)} proposal(s), {len(self.critiques)} critique(s), "
+                f"{len(self.votes)} ballot(s) preserved).\n\n"
+                + "\n".join(vote_summary_lines)
+                + "\n"
+            )
+        report = DualFormatReport(
+            title=winner.title,
+            winning_proposal_id=winner.proposal_id,
+            contributors=[a.profile.name for a in self.agents.values()],
+            generations_completed=self.generation,
+            total_llm_calls_used=self.budget.total_calls_used,
+            ste100_plain_english_markdown=ste_md,
+            technical_paper_markdown=paper_md,
+            final_verification=final_verif,
+            final_verification_subject=f"proposal:{winner.proposal_id}",
+            final_verification_caveat=incomplete_notice,
+            convergence_status="NOT_CONVERGED",
+            is_incomplete=True,
+            incomplete_notice=incomplete_notice,
+            is_simulated=not self.llm.is_live_provider,
+            simulated_notice=self.simulated_notice(),
+            ai_disclaimer=DEFAULT_AI_DISCLAIMER,
+            decorrelation=self.llm.decorrelation_summary,
+        )
+        self.report = report
+        self._emit("partial_report_ready", {"report": report.model_dump()})
+        self._flush_persistence_sync()
+        return report
+
     def mark_failed(self, reason: str) -> None:
-        """Record that continuous execution aborted; the reason is client-visible, so keep it generic."""
+        """Record that continuous execution aborted; preserves partial work via an incomplete report."""
         self.failure_reason = reason
+        if self.proposals and self.report is None:
+            try:
+                self.compile_incomplete_report(reason=reason)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not auto-compile incomplete report on failure: %s", exc)
         self._emit("session_failed", {"reason": reason, "failed_in_phase": self.phase.value})
         self._flush_persistence_sync()
 
@@ -646,7 +736,7 @@ class DeliberationSession:
                         else:
                             await self._run_phase5_synthesize_and_publish()
                     elif self.phase == PhaseId.SYNTHESIZE_PUBLISH:
-                        if self.report is None:
+                        if self.report is None or self.report.is_incomplete:
                             await self._run_phase5_synthesize_and_publish()
                         else:
                             self._set_phase(PhaseId.COMPLETED)
@@ -761,7 +851,7 @@ class DeliberationSession:
         await run_phase4_referee_gate_and_vote(self)
 
     def _should_continue_to_next_generation(self) -> bool:
-        if self.converged or self.generation >= self.max_generations:
+        if self.converged or self._search_batch_completed or self.generation >= self.max_generations:
             return False
         theorist_id = self.role_agent("formal_theorist")
         if theorist_id is None:
@@ -936,8 +1026,27 @@ class DeliberationSession:
         json_schema: dict[str, Any] | None = PROPOSAL_JSON_SCHEMA,
         scratchpad_json_schema: dict[str, Any] | None = PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
         schema_name: str = "vpi_proposal",
+        block_fields: Sequence[str] | None = None,
+        include_step_latex_blocks: bool | None = None,
     ) -> LLMCallResult:
         """Invoke an agent with optional multi-turn Compute Lab scratchpad (REPL) execution."""
+        if block_fields is None:
+            if schema_name == "vpi_lemma_proof":
+                effective_blocks: Sequence[str] | None = LEMMA_PROOF_BLOCK_FIELDS
+                effective_step_blocks = False
+            elif json_schema in (PROPOSAL_JSON_SCHEMA, PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA):
+                effective_blocks = (*PROPOSAL_BLOCK_FIELDS, "code")
+                effective_step_blocks = True
+            else:
+                effective_blocks = None
+                effective_step_blocks = False
+        else:
+            effective_blocks = block_fields
+            effective_step_blocks = (
+                bool(include_step_latex_blocks)
+                if include_step_latex_blocks is not None
+                else ("core_ansatz_latex" in block_fields)
+            )
         if self.max_scratchpad_turns <= 0 or not self.llm.is_live_for_agent(agent_id):
             return await self.llm.call_agent_json_ex(
                 agent_id=agent_id,
@@ -950,6 +1059,8 @@ class DeliberationSession:
                 allow_reserve=allow_reserve,
                 json_schema=json_schema,
                 schema_name=schema_name,
+                block_fields=effective_blocks,
+                include_step_latex_blocks=effective_step_blocks,
             )
 
         steps: list[ScratchpadStepResult] = []
@@ -989,6 +1100,8 @@ class DeliberationSession:
                 allow_reserve=allow_reserve,
                 json_schema=turn_schema,
                 schema_name=schema_name if is_final_turn else f"{schema_name}_scratchpad",
+                block_fields=effective_blocks,
+                include_step_latex_blocks=effective_step_blocks,
             )
             last_res = res
 
@@ -1196,6 +1309,7 @@ class DeliberationSession:
         }
         runtime_state = {
             "converged": self.converged,
+            "convergence_status": self.convergence_status,
             "mcts_rollouts_completed": self.mcts_rollouts_completed,
             "search_batch_completed": self._search_batch_completed,
             "active_node_id": self.active_node_id,

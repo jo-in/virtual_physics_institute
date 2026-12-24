@@ -20,6 +20,15 @@ from ..lemma_graph import (
     parse_lemma_plan_payload,
     verify_lemma_node_async,
 )
+from ..llm_provider import (
+    BRIDGE_BLOCK_FIELDS,
+    CRITIQUE_BLOCK_FIELDS,
+    LEMMA_PROOF_BLOCK_FIELDS,
+    PROPOSAL_BLOCK_FIELDS,
+    REPAIR_BLOCK_FIELDS,
+    STE100_BLOCK_FIELDS,
+    TECHNICAL_PAPER_BLOCK_FIELDS,
+)
 from ..mcts import compute_proposal_reward
 from ..payloads import (
     BALLOTS_JSON_SCHEMA,
@@ -47,6 +56,7 @@ from ..payloads import (
     coerce_adversarial_checks,
     coerce_ballots,
     coerce_payload,
+    coerce_script_assessments,
 )
 from ..provers.coupling import apply_verification_strength
 from ..schemas import (
@@ -303,6 +313,14 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
                     _fallback_draft_target(_next_pid(), aid, ag.profile)
                 )
 
+    # Idempotent retry: skip authors who already drafted a proposal in this generation.
+    existing_authors_this_gen = {
+        p.author_id for p in session.proposals if p.generation == session.generation
+    }
+    all_draft_targets = [
+        t for t in all_draft_targets if t["author_id"] not in existing_authors_this_gen
+    ]
+
     async def _draft_one(tpl: dict[str, Any]) -> Proposal | None:
         aid = tpl["author_id"]
         if not session.budget.can_spend(aid, allow_reserve=False):
@@ -501,6 +519,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         allow_reserve=False,
                         json_schema=REPAIR_PATCH_JSON_SCHEMA,
                         schema_name="vpi_repair_patch",
+                        block_fields=REPAIR_BLOCK_FIELDS,
                     )
                     if patch_call.fallback_reason is not None:
                         session._emit(
@@ -583,6 +602,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         ),
                         fallback_payload=repair_patch,
                         allow_reserve=False,
+                        block_fields=REPAIR_BLOCK_FIELDS,
                     )
                     if patch_call.fallback_reason is not None:
                         session._emit(
@@ -830,6 +850,32 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         )
                     suspicious_ids.append(pid)
 
+            # Record explicit per-proposal Referee script-relevance assessments.
+            script_assessments = coerce_script_assessments(audit_data.get("script_assessments"))
+            for assess in script_assessments:
+                target_prop = active_by_id.get(assess["target_proposal_id"])
+                if target_prop is None:
+                    continue
+                target_prop.verification.script_tests_claim = assess["tests_claim"]
+                target_prop.verification.script_relevance_rationale = assess["rationale"]
+                if not assess["tests_claim"] and target_prop.verification.trust_level != "SPEC_VERIFIED":
+                    if target_prop.verification.trust_level != "UNVERIFIED":
+                        target_prop.verification.trust_level = "SELF_VERIFIED_WEAK"
+                    rel_warn = (
+                        f"Referee judged script does not test core claim"
+                        f"{': ' + assess['rationale'] if assess['rationale'] else '.'}"
+                    )
+                    if rel_warn not in target_prop.verification.verification_warnings:
+                        target_prop.verification.verification_warnings.append(rel_warn)
+                    rel_flag = f"{assess['target_proposal_id']}: {rel_warn}"
+                    if rel_flag not in session.audit_flags:
+                        session.audit_flags.append(rel_flag)
+                    nid = f"N-{target_prop.proposal_id}"
+                    if nid in session.mcts.nodes:
+                        session.mcts.update_node_from_proposal(
+                            nid, target_prop, session._blackboard_dict()
+                        )
+
             for flag in audit["fatal_flags"]:
                 cleaned_flag = str(flag).strip()
                 if cleaned_flag and cleaned_flag not in session.audit_flags:
@@ -841,6 +887,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                     "generation": session.generation,
                     "fatal_flags": list(audit["fatal_flags"]),
                     "suspicious_proposal_ids": suspicious_ids,
+                    "script_assessments": script_assessments,
                     "adversarial_outcomes": adversarial_outcomes,
                     "summary": str(audit["summary"]),
                 },
@@ -1043,8 +1090,18 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
     b_max = session.budget.max_calls_per_agent
     rounds = 1 if b_max < 12 else (2 if b_max < 60 else 3)
 
+    # Idempotent retry: count critiques already posted per (reviewer, target) in this generation.
+    existing_pair_rounds: dict[tuple[str, str], set[int]] = {}
+    for c in session.critiques:
+        if c.generation == session.generation:
+            existing_pair_rounds.setdefault((c.reviewer_id, c.target_proposal_id), set()).add(
+                c.round_number
+            )
+
     for r in range(1, rounds + 1):
         for idx, (rev_id, target_prop, ct) in enumerate(plan_debate_pairs(session, r)):
+            if r in existing_pair_rounds.get((rev_id, target_prop.proposal_id), set()):
+                continue
             if not session.budget.can_spend(rev_id, allow_reserve=False):
                 continue
 
@@ -1087,6 +1144,7 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                     allow_reserve=False,
                     json_schema=CRITIQUE_JSON_SCHEMA,
                     schema_name="vpi_critique",
+                    block_fields=CRITIQUE_BLOCK_FIELDS,
                 )
                 if call_res.fallback_reason is not None:
                     reviewer.status_text = f"Critique failed ({call_res.fallback_reason})"
@@ -1217,18 +1275,31 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
     active = [p for p in session.proposals if not p.pruned]
 
     for prop in active:
-        if prop.verification.status == "FAILED":
+        v = prop.verification
+        if v.status == "FAILED":
             prop.referee_gate_penalty = 3.5
-        elif prop.verification.status == "WARNING":
+        elif v.script_tests_claim is False and v.trust_level != "SPEC_VERIFIED":
+            prop.referee_gate_penalty = 3.0
+        elif v.status == "WARNING":
             prop.referee_gate_penalty = 1.0
+        elif v.status == "VERIFIED" and v.trust_level == "SELF_VERIFIED_WEAK":
+            prop.referee_gate_penalty = 1.5
+        elif v.status == "VERIFIED" and v.trust_level == "SELF_VERIFIED":
+            prop.referee_gate_penalty = 0.5
         else:
             prop.referee_gate_penalty = 0.0
 
     compressed = json.dumps(session._blackboard_dict())
 
-    gen_votes: list[RubricVote] = []
+    # Idempotent retry: preserve ballots already cast in this generation and skip those voters.
+    gen_votes: list[RubricVote] = [
+        v for v in session.votes if v.generation == session.generation
+    ]
+    already_voted_ids = {v.voter_id for v in gen_votes}
     live_vote_failures = 0
     for voter_id, voter in session.agents.items():
+        if voter_id in already_voted_ids:
+            continue
         if not session.budget.can_spend(voter_id, allow_reserve=False):
             continue
 
@@ -1324,8 +1395,10 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         p_votes = [v for v in gen_votes if v.target_proposal_id == prop.proposal_id]
         if p_votes:
             raw_avg = sum(v.raw_total for v in p_votes) / len(p_votes)
-        elif prop.verification.status == "VERIFIED":
+        elif prop.verification.status == "VERIFIED" and prop.verification.trust_level == "SPEC_VERIFIED":
             raw_avg = 8.5
+        elif prop.verification.status == "VERIFIED":
+            raw_avg = 7.0
         elif prop.verification.status == "UNAVAILABLE":
             raw_avg = 6.0
         else:
@@ -1363,14 +1436,13 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
     if contenders:
         session.winning_proposal_id = contenders[0]["proposal_id"]
         top_prop = next(p for p in session.proposals if p.proposal_id == session.winning_proposal_id)
-        if (
-            session.generation >= 2
-            and top_prop.verification.status == "VERIFIED"
-            and top_prop.average_score >= 8.5
-        ):
-            session.converged = True
+        session.converged, session.convergence_status = session.evaluate_convergence(
+            top_prop, allow_converge=session.generation >= 2
+        )
     else:
         session.winning_proposal_id = None
+        session.converged = False
+        session.convergence_status = "NOT_CONVERGED"
 
     session._emit(
         "vote_tallied",
@@ -1378,6 +1450,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
             "generation": session.generation,
             "winning_proposal_id": session.winning_proposal_id,
             "converged": session.converged,
+            "convergence_status": session.convergence_status,
             "leaderboard": leaderboard,
         },
     )
@@ -1454,6 +1527,7 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             allow_reserve=False,
             json_schema=BRIDGE_JSON_SCHEMA,
             schema_name="vpi_scholar_bridge",
+            block_fields=BRIDGE_BLOCK_FIELDS,
         )
         if scholar_live and bridge_call.fallback_reason is not None:
             session.agents[scholar_id].status_text = (
@@ -1514,6 +1588,8 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
         allow_reserve=False,
         json_schema=PROPOSAL_JSON_SCHEMA,
         schema_name="vpi_proposal",
+        block_fields=PROPOSAL_BLOCK_FIELDS,
+        include_step_latex_blocks=True,
     )
     if theorist_live and synth_call.fallback_reason is not None:
         theorist.status_text = f"Synthesis failed ({synth_call.fallback_reason})"
@@ -1626,6 +1702,9 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             final_verif.spec_check_results = [
                 r.model_copy(deep=True) for r in winner.verification.spec_check_results
             ]
+        if winner.verification.script_tests_claim is not None:
+            final_verif.script_tests_claim = winner.verification.script_tests_claim
+            final_verif.script_relevance_rationale = winner.verification.script_relevance_rationale
         if winner.verification.status == "WARNING" and final_verif.status == "VERIFIED":
             final_verif.status = "WARNING"
             final_verif.trust_level = "SELF_VERIFIED_WEAK"
@@ -1769,6 +1848,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             allow_reserve=True,
             json_schema=STE100_JSON_SCHEMA,
             schema_name="vpi_ste100_report",
+            block_fields=STE100_BLOCK_FIELDS,
         )
         if ste_call.fallback_reason is not None:
             session._check_live_llm_breaker("Phase 5 STE-100 report")
@@ -1831,6 +1911,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             allow_reserve=True,
             json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
             schema_name="vpi_technical_paper",
+            block_fields=TECHNICAL_PAPER_BLOCK_FIELDS,
         )
         if paper_call.fallback_reason is not None:
             session._check_live_llm_breaker("Phase 5 technical paper")
@@ -1968,6 +2049,8 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         final_verification=final_verif,
         final_verification_subject=appendix_subject,
         final_verification_caveat=appendix_caveat,
+        convergence_status=session.convergence_status,
+        is_incomplete=False,
         is_simulated=not session.llm.is_live_provider,
         simulated_notice=session.simulated_notice(),
         ai_disclaimer=DEFAULT_AI_DISCLAIMER,
@@ -2112,6 +2195,7 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
                 allow_reserve=False,
                 json_schema=LEMMA_PROOF_JSON_SCHEMA,
                 schema_name="vpi_lemma_proof",
+                block_fields=LEMMA_PROOF_BLOCK_FIELDS,
             )
             if rep_res.fallback_reason is not None or not isinstance(rep_res.data, dict):
                 session._check_live_llm_breaker(f"Phase 1 lemma repair {lid}")

@@ -92,6 +92,12 @@ class AdversarialCheckSpec(_Payload):
     sympy_code: _NonEmptyCode
 
 
+class ScriptAssessmentSpec(_Payload):
+    target_proposal_id: _NonEmptyId
+    tests_claim: bool
+    rationale: str = Field(default="", max_length=_MAX_TEXT)
+
+
 class AuditPayload(_Payload):
     fatal_flags: list[_ShortItem] = Field(max_length=_MAX_LIST)
     summary: _NonEmptyText
@@ -215,6 +221,33 @@ def coerce_adversarial_checks(raw: Any) -> list[dict[str, str]]:
     return checks
 
 
+def coerce_script_assessments(raw: Any) -> list[dict[str, Any]]:
+    """Return validated per-proposal Referee verdicts on whether each script tests the claim."""
+    if not isinstance(raw, list):
+        return []
+    assessments: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+    for item in raw[:16]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            validated = ScriptAssessmentSpec.model_validate(item)
+        except ValidationError:
+            continue
+        pid = validated.target_proposal_id.strip()
+        if not pid or pid in seen_targets:
+            continue
+        seen_targets.add(pid)
+        assessments.append(
+            {
+                "target_proposal_id": pid,
+                "tests_claim": bool(validated.tests_claim),
+                "rationale": validated.rationale.strip(),
+            }
+        )
+    return assessments
+
+
 def coerce_ballots(
     raw: Any,
     default_by_target: dict[str, dict[str, Any]],
@@ -313,6 +346,19 @@ PHASE2_AUDIT_JSON_SCHEMA: dict[str, Any] = {
         "fatal_flags": {"type": "array", "items": {"type": "string"}},
         "summary": {"type": "string"},
         "suspicious_proposal_ids": {"type": "array", "items": {"type": "string"}},
+        "script_assessments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target_proposal_id": {"type": "string"},
+                    "tests_claim": {"type": "boolean"},
+                    "rationale": {"type": "string"},
+                },
+                "required": ["target_proposal_id", "tests_claim", "rationale"],
+                "additionalProperties": False,
+            },
+        },
         "adversarial_checks": {
             "type": "array",
             "items": {
@@ -327,7 +373,13 @@ PHASE2_AUDIT_JSON_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["fatal_flags", "summary", "suspicious_proposal_ids", "adversarial_checks"],
+    "required": [
+        "fatal_flags",
+        "summary",
+        "suspicious_proposal_ids",
+        "script_assessments",
+        "adversarial_checks",
+    ],
     "additionalProperties": False,
 }
 

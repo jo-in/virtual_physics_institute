@@ -183,7 +183,9 @@ async def test_d2_live_mcts_batch_runs_peer_rubric_vote_before_converging(
     monkeypatch.setattr(session.llm, "_dispatch_provider", _fake_dispatch)
     await session._run_automated_mcts_search_batch()
 
-    assert session.converged is True
+    assert session.converged is False
+    assert session.convergence_status == "UNCONFIRMED_CONSENSUS"
+    assert session._search_batch_completed is True
     assert session.mcts_rollouts_completed == 2
     assert any(v.target_proposal_id == "P-MCTS-1" for v in session.votes)
     assert any(v.target_proposal_id == "P-MCTS-2" for v in session.votes)

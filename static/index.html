@@ -230,6 +230,8 @@
       <span id="live-ticker-text" class="ticker-text">Institute ready. Switch projects via 📁 Projects, or open Launch
         Console to configure a run and start deliberating.</span>
       <div class="ticker-actions">
+        <button id="ticker-resume-btn" type="button" class="btn btn-primary hidden"
+          style="padding:4px 10px;font-size:12px;">↻ Resume Run</button>
         <button id="ticker-report-btn" type="button" class="btn btn-secondary hidden" data-open="report"
           style="padding:4px 10px;font-size:12px;">Open Final Report →</button>
         <button type="button" class="btn btn-ghost" data-open="seminar" style="padding:4px 10px;font-size:12px;">Open
@@ -451,8 +453,13 @@
               <p>The <strong>Project</strong> is the top-level unit of work. Every screen—Launch Console, Spatial Map,
                 Chalkboard, MCTS Tree, Compute Lab, Seminar, Library, Final Publication, Run History, and Header
                 Metrics—is strictly scoped to the active project (while the research team remains global). Three
-                benchmark problems are seeded out of the box (<code>qcd_k_string</code>,
-                <code>black_hole_page_curve</code>, and <code>qcd_vacuum_dark_energy</code>).
+                protected default demonstration scenarios are seeded out of the box (<code>qcd_k_string</code>,
+                <code>black_hole_page_curve</code>, and <code>qcd_vacuum_dark_energy</code>), alongside two deletable
+                <strong>Tier 2 Live Benchmark</strong> starter projects badged <code>Live LLM Only</code>
+                (<code>qcd_beta_2loop_caswell</code> and <code>holographic_rt_interval_cft2</code>) containing only the
+                problem statement and qualitative constraints—no bundled solution or simulated blueprint—so you can test
+                live LLM providers directly from the UI (switch the provider away from <em>Benchmark</em> before
+                launching).
               </p>
               <h4>Best Practices for Formulating Physics Problems</h4>
               <ul>
@@ -552,7 +559,11 @@
                   <code>✓ Script Passed · Referee Checked</code> (<code>ADVERSARIALLY_VERIFIED</code> — passed
                   independent Referee SymPy check),
                   <code>Script Passed (Self-Check)</code> (<code>SELF_VERIFIED</code>), and
-                  <code>⚠ Weak Self-Check</code> (<code>SELF_VERIFIED_WEAK</code>, mechanically downgraded).</li>
+                  <code>⚠ Weak Self-Check</code> (<code>SELF_VERIFIED_WEAK</code>, mechanically downgraded). The Referee
+                  also emits explicit script-relevance badges (<code>✓ Referee: Tests Claim</code> vs.
+                  <code>⚠ Referee: Does Not Test Claim</code>); only <code>SPEC_VERIFIED</code> winners earn
+                  <code>Spec-Verified Convergence ✓</code>, while non-spec winners display as
+                  <code>Unconfirmed (No Approved Spec)</code>.</li>
               </ul>
             </div>
 
@@ -653,7 +664,9 @@
                   <code>✓ Spec Verified</code>), and check prover + REPL logs in the Compute Lab. Inject directives or
                   fork branches if needed.</li>
                 <li><strong>Inspect &amp; Export:</strong> Read Part I (STE-100, unless skipped) and Part II (LaTeX),
-                  verify prover appendices, and export via <em>Download Markdown (.md)</em>.</li>
+                  verify prover appendices, and export via <em>⬇ Download Full .md Report</em>. If a live run aborts
+                  mid-deliberation, partial work is preserved in an <code>[INCOMPLETE]</code> report and can be
+                  continued via <strong>↻ Resume Run</strong> without re-paying already-completed agent calls.</li>
               </ol>
             </div>
           </div>
@@ -807,9 +820,12 @@
 
             <div class="control-card">
               <h3>4. Seminar Chair Actions</h3>
-              <div class="row-inline">
+              <div class="row-inline" style="flex-wrap:wrap;gap:6px;">
                 <button id="start-btn" type="button" class="btn btn-primary" style="flex:1;">🚀 Launch
                   Deliberation</button>
+                <button id="resume-btn" type="button" class="btn btn-primary hidden">↻ Resume Run</button>
+                <button id="partial-report-btn" type="button" class="btn btn-secondary hidden">📄 Partial
+                  Report</button>
                 <button id="step-btn" type="button" class="btn btn-secondary" disabled>Advance Next Phase →</button>
                 <button id="cancel-btn" type="button" class="btn btn-ghost hidden" disabled>⏹ Cancel Run</button>
               </div>

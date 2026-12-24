@@ -76,6 +76,8 @@ export const state = {
   auditFlags: [],
   leaderboard: [],
   winningProposalId: null,
+  convergenceStatus: "NOT_CONVERGED",
+  failureReason: null,
   enablePhase0Spec: false,
   constraintSpec: null,
   triangulationSummary: null,
@@ -168,6 +170,7 @@ export function renderProjectsList() {
           <div style="font-size:13px;">
             <strong>${escapeHtml(p.title)}</strong>
             ${p.is_default ? '<span class="badge">Default</span>' : ""}
+            ${p.requires_live_llm ? '<span class="badge" style="background:var(--accent-dim);color:var(--accent);">Live LLM Only</span>' : ""}
             ${active ? '<span class="badge badge-scholar">Active</span>' : ""}
           </div>
           <div class="subtitle project-excerpt">${escapeHtml(p.core_question)}</div>
@@ -406,9 +409,35 @@ export function clearTileUnread(tileId) {
 
 export function setCancelButtonState(activeRunning) {
   const cancelBtn = document.getElementById("cancel-btn");
-  if (!cancelBtn) return;
-  cancelBtn.classList.toggle("hidden", !activeRunning);
-  cancelBtn.disabled = !activeRunning;
+  if (cancelBtn) {
+    cancelBtn.classList.toggle("hidden", !activeRunning);
+    cancelBtn.disabled = !activeRunning;
+  }
+  updateRecoveryControls(activeRunning);
+}
+
+export function updateRecoveryControls(activeRunning = false) {
+  const hasSession = Boolean(state.sessionId);
+  const notCompleted = state.phase && state.phase !== "completed" && state.phase !== "idle";
+  const canResume = hasSession && notCompleted && !activeRunning;
+  const hasProposals = Object.keys(state.proposals || {}).length > 0;
+  const canCompilePartial = hasSession && notCompleted && !activeRunning && hasProposals;
+
+  const resumeBtn = document.getElementById("resume-btn");
+  if (resumeBtn) {
+    resumeBtn.classList.toggle("hidden", !(canResume && state.failureReason));
+    resumeBtn.disabled = !canResume;
+  }
+  const tickerResumeBtn = document.getElementById("ticker-resume-btn");
+  if (tickerResumeBtn) {
+    tickerResumeBtn.classList.toggle("hidden", !(canResume && state.failureReason));
+    tickerResumeBtn.disabled = !canResume;
+  }
+  const partialBtn = document.getElementById("partial-report-btn");
+  if (partialBtn) {
+    partialBtn.classList.toggle("hidden", !canCompilePartial);
+    partialBtn.disabled = !canCompilePartial;
+  }
 }
 
 export function renderLaunchPreview() {

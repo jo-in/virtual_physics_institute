@@ -9,7 +9,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -470,10 +470,137 @@ def compute_decorrelation_summary(
 _HARD_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)")
 _LATEX_TAB_RE = re.compile(r"\t(?=[A-Za-z])")
 _LATEX_NEWLINE_TAIL_RE = re.compile(
-    r"(?<!\\)\n(?:abla\b|eq\b|oindent\b|ewline\b|approx\b|sim\b|ot\b|u(?=[_^{\s)\],;.]|$))"
+    r"(?<!\\)\n(?:"
+    r"abla\b|eq\b|oindent\b|ewline\b|approx\b|sim\b|ot\b|"
+    r"i\b|leq\b|geq\b|mid\b|eg\b|exists\b|atural\b|parallel\b|subseteq\b|"
+    r"u(?=[_^{\\\s)\],;.]|$))"
 )
-_MATH_SPAN_RE = re.compile(r"\$\$[\s\S]*?\$\$|\$(?!\$)[^$\n]+?\$")
+_SINGLE_LINE_LATEX_NL_RE = re.compile(r"(?<!\\)\n(?=[a-zA-Z])")
+_MATH_SPAN_RE = re.compile(r"\$\$[\s\S]*?\$\$|\$(?!\$)(?:[^$\n]|\n(?!\n))+?\$")
 _FENCE_OPEN_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n", re.IGNORECASE)
+_DELIMITED_BLOCK_RE = re.compile(
+    r"<<<BLOCK:([A-Za-z0-9_]+)>>>[ \t]*\r?\n?(.*?)\r?\n?[ \t]*<<<END_BLOCK:\1>>>",
+    re.DOTALL,
+)
+_STEP_LATEX_BLOCK_RE = re.compile(r"^step_(\d+)_latex$", re.IGNORECASE)
+
+PROPOSAL_BLOCK_FIELDS: tuple[str, ...] = (
+    "core_ansatz_latex",
+    "sympy_code",
+    "cadabra_code",
+    "lean4_code",
+)
+REPAIR_BLOCK_FIELDS: tuple[str, ...] = (
+    "new_ansatz_latex",
+    "patched_sympy_code",
+    "patched_cadabra_code",
+    "patched_lean4_code",
+)
+TECHNICAL_PAPER_BLOCK_FIELDS: tuple[str, ...] = ("technical_paper_markdown",)
+STE100_BLOCK_FIELDS: tuple[str, ...] = ("ste100_markdown",)
+CRITIQUE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_fix_latex",)
+BRIDGE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_ansatz_latex",)
+LEMMA_PROOF_BLOCK_FIELDS: tuple[str, ...] = ("latex", "proof_latex", "sympy_code", "code")
+
+
+def format_delimited_block_instructions(
+    block_fields: Sequence[str],
+    *,
+    include_step_latex: bool = False,
+) -> str:
+    """Build system-prompt formatting rules for hybrid JSON metadata + raw delimited LaTeX/code blocks."""
+    field_list = ", ".join(block_fields)
+    step_note = (
+        " For derivation step equations, put each step's raw LaTeX in a separate block named "
+        "`<<<BLOCK:step_1_latex>>>`, `<<<BLOCK:step_2_latex>>>`, etc. (leaving `latex` empty inside JSON `steps`)."
+        if include_step_latex
+        else ""
+    )
+    return (
+        "Output a compact JSON metadata object for non-LaTeX/non-code fields, followed by raw delimited blocks "
+        f"outside the JSON for these fields: {field_list}.{step_note}\n"
+        "Use exact markers:\n"
+        "<<<BLOCK:field_name>>>\n"
+        "<raw LaTeX, Markdown, or code with normal single backslashes — do NOT JSON-escape>\n"
+        "<<<END_BLOCK:field_name>>>\n"
+        "Omit or leave empty those block fields inside the JSON object so LaTeX and code never need JSON escaping."
+    )
+
+
+def parse_delimited_response(
+    raw_text: str,
+    block_fields: Sequence[str],
+) -> tuple[dict[str, Any], set[str]]:
+    """Parse a hybrid JSON + `<<<BLOCK:name>>>...<<<END_BLOCK:name>>>` LLM response.
+
+    Falls back seamlessly to plain JSON when no delimited blocks are present. Control-character
+    validation runs on the JSON metadata only so raw LaTeX/code blocks with single backslashes
+    (`\\alpha`, `\\nabla`, `\\ni`, `\\nleq`, `\\nmid`, `\\nu\\alpha`, `\\frac`, etc.) pass cleanly
+    without JSON escaping or retries.
+    """
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_text, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        raise LLMOutputParseError("empty response")
+
+    allowed = set(block_fields) | {"code"}
+    extracted: dict[str, str] = {}
+    step_latex: dict[int, str] = {}
+
+    def _collect(match: re.Match[str]) -> str:
+        raw_name = match.group(1).strip()
+        body = match.group(2)
+        step_m = _STEP_LATEX_BLOCK_RE.match(raw_name)
+        if step_m:
+            step_latex[int(step_m.group(1))] = body
+        elif raw_name in allowed:
+            extracted[raw_name] = body
+        return ""
+
+    remaining = _DELIMITED_BLOCK_RE.sub(_collect, cleaned).strip()
+    has_blocks = bool(extracted or step_latex)
+
+    if remaining and "{" in remaining:
+        parsed = _extract_json_object(remaining)
+        validate_no_control_chars(parsed)
+    elif has_blocks:
+        parsed = {}
+    else:
+        parsed = _extract_json_object(cleaned)
+        validate_no_control_chars(parsed)
+
+    for key, content in extracted.items():
+        parsed[key] = content
+
+    if step_latex:
+        raw_steps = parsed.get("steps")
+        steps_list: list[dict[str, Any]] = (
+            [dict(s) for s in raw_steps if isinstance(s, dict)]
+            if isinstance(raw_steps, list)
+            else []
+        )
+        by_num: dict[int, dict[str, Any]] = {}
+        for idx, st in enumerate(steps_list):
+            raw_num = st.get("step_number", idx + 1)
+            try:
+                num = int(raw_num)
+            except (TypeError, ValueError):
+                num = idx + 1
+            st["step_number"] = num
+            by_num[num] = st
+        for num in sorted(step_latex):
+            if num in by_num:
+                by_num[num]["latex"] = step_latex[num]
+            else:
+                steps_list.append(
+                    {"step_number": num, "statement": f"Step {num}", "latex": step_latex[num]}
+                )
+        parsed["steps"] = steps_list
+
+    if not parsed:
+        raise LLMOutputParseError("response did not contain a valid JSON object or delimited blocks")
+
+    extracted_names = set(extracted.keys()) | {f"step_{n}_latex" for n in step_latex}
+    return parsed, extracted_names
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -522,11 +649,16 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     raise LLMOutputParseError("response did not contain a valid JSON object")
 
 
-def _check_latex_control_corruption(text: str) -> str | None:
+def _check_latex_control_corruption(text: str, *, single_line: bool = False) -> str | None:
     if _LATEX_TAB_RE.search(text):
         return "unescaped tab before letter (likely \\tau, \\theta, \\text, \\times, or \\to)"
     if _LATEX_NEWLINE_TAIL_RE.search(text):
-        return "unescaped newline before LaTeX command tail (likely \\nabla, \\neq, \\nu, or \\not)"
+        return (
+            "unescaped newline before LaTeX command tail "
+            "(likely \\nabla, \\neq, \\ni, \\nleq, \\nmid, \\nu, or \\not)"
+        )
+    if single_line and "\\begin{" not in text and _SINGLE_LINE_LATEX_NL_RE.search(text):
+        return "unescaped newline inside single-line LaTeX expression"
     return None
 
 
@@ -550,7 +682,7 @@ def validate_no_control_chars(data: Any) -> None:
                 )
                 return
             if "latex" in key_lower:
-                issue = _check_latex_control_corruption(val)
+                issue = _check_latex_control_corruption(val, single_line=True)
                 if issue:
                     violations.append(f"{path or 'root'}: {issue}")
             elif "markdown" in key_lower:
@@ -798,6 +930,8 @@ class BudgetedLLMClient:
         allow_reserve: bool = False,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "vpi_response",
+        block_fields: Sequence[str] | None = None,
+        include_step_latex_blocks: bool = False,
     ) -> LLMCallResult:
         """Consume 1 call and route to `agent_id`'s model.
 
@@ -825,13 +959,22 @@ class BudgetedLLMClient:
             return LLMCallResult(fallback_payload, record)
 
         budget_banner = self.budget.prompt_header(agent_id, generation)
+        use_delimited = bool(block_fields)
+        if use_delimited and block_fields is not None:
+            format_rules = format_delimited_block_instructions(
+                block_fields, include_step_latex=include_step_latex_blocks
+            )
+        else:
+            format_rules = (
+                "Respond STRICTLY with a single valid JSON object matching the requested keys.\n"
+                "Always double-escape backslashes inside JSON strings (e.g. \\\\alpha, \\\\frac, \\\\beta, \\\\tau) "
+                "and never emit raw control characters."
+            )
         system_prompt = (
             f"{agent_Role_prompt}\n"
             f"{budget_banner}\n"
             f"[ASSIGNED MODEL BACKEND: {cfg.provider}:{eff_model} ({cfg.model_family()})]\n"
-            "Respond STRICTLY with a single valid JSON object matching the requested keys.\n"
-            "Always double-escape backslashes inside JSON strings (e.g. \\\\alpha, \\\\frac, \\\\beta, \\\\tau) "
-            "and never emit raw control characters."
+            f"{format_rules}"
         )
 
         reason = "empty or non-object JSON response"
@@ -840,13 +983,14 @@ class BudgetedLLMClient:
         total_ct = 0
         attempt_prompt = user_prompt
         max_tokens_override: int | None = None
+        effective_schema = None if use_delimited else json_schema
 
         for parse_attempt in range(2):
             usage_box: list[tuple[int, int]] = [(0, 0)]
             usage_tok = _CALL_USAGE_VAR.set(usage_box)
             opts_tok = _CALL_OPTIONS_VAR.set(
                 _CallOptions(
-                    json_schema=json_schema,
+                    json_schema=effective_schema,
                     schema_name=schema_name,
                     max_tokens_override=max_tokens_override,
                 )
@@ -862,8 +1006,11 @@ class BudgetedLLMClient:
                     )
                     if self.on_usage_updated is not None:
                         self.on_usage_updated(record)
-                parsed = _extract_json_object(raw)
-                validate_no_control_chars(parsed)
+                if use_delimited and block_fields is not None:
+                    parsed, _ = parse_delimited_response(raw, block_fields)
+                else:
+                    parsed = _extract_json_object(raw)
+                    validate_no_control_chars(parsed)
                 record_llm_call(cfg.provider, "ok", time.perf_counter() - t0)
                 if self.on_success is not None:
                     self.on_success(
@@ -912,6 +1059,12 @@ class BudgetedLLMClient:
                         retry_hint = (
                             "Your previous response was truncated at the token limit before completing "
                             "the JSON object. Return a complete, concise, valid JSON object."
+                        )
+                    elif use_delimited and block_fields is not None:
+                        retry_hint = (
+                            f"Your previous response could not be parsed ({reason}). "
+                            "Return a valid JSON metadata object followed by raw delimited blocks "
+                            f"<<<BLOCK:name>>>...<<<END_BLOCK:name>>> for: {', '.join(block_fields)}."
                         )
                     else:
                         retry_hint = (

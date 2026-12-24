@@ -146,7 +146,8 @@ Vague natural-language queries produce vague responses. For deep theoretical phy
 6. **Default Search Strategy:** Choose the default search mode for the project (`UCT MCTS Tree`, `Beam Search`, `Sequential Halving`, or `Linear Multi-Gen`).
 
 ### Switching and Creating Projects
-- **Default Projects:** Three benchmark problems are seeded out of the box (`qcd_k_string`, `black_hole_page_curve`, and `qcd_vacuum_dark_energy`).
+- **Default Projects:** Three protected demonstration scenarios are seeded out of the box (`qcd_k_string`, `black_hole_page_curve`, and `qcd_vacuum_dark_energy`).
+- **Tier 2 Live-LLM Benchmark Starter Projects:** Two additional deletable starter projects (`qcd_beta_2loop_caswell` and `holographic_rt_interval_cft2`, badged **Live LLM Only**) are pre-seeded with only the problem statement and qualitative constraints—no bundled solutions or simulated blueprints—so you can test live LLM providers from the UI against known exact physics results. Launching them with `provider="benchmark"` is blocked (`HTTP 400`) to prevent simulated blueprint bleed; select a live provider in the Launch Console first.
 - **Switch Projects:** Click **📁 Projects** in the top navigation bar and click **Open →** on any project. The UI immediately loads the newest session of that project and syncs the Launch Console's Search Mode to the project's default strategy (you can still override it per run). The selection persists in `localStorage` across page reloads.
 - **Create a New Project:** Click **📁 Projects** $\to$ **➕ New Project**, fill in the required fields, select a **Default Search Strategy**, and click **Create Project**. The new project becomes active automatically.
 - **Update a Project's Default Strategy:** Admins can change any existing project's default search strategy directly from its card dropdown in the **📁 Projects** modal (`PATCH /api/projects/{project_id}`).
@@ -260,6 +261,9 @@ Open the **Compute Lab** tile to inspect prover toolchain status, raw execution 
   - `✓ Script Passed · Referee Checked` (`ADVERSARIALLY_VERIFIED`): Self-authored script passed and was corroborated by an independent Referee adversarial SymPy check.
   - `Script Passed (Self-Check)` (`SELF_VERIFIED`): Passed non-trivial, formula-coupled self-authored symbolic/numerical checks.
   - `⚠ Weak Self-Check` (`SELF_VERIFIED_WEAK`): Flagged for weak/uncoupled assertions or downgraded by the Referee.
+- **Referee Script-Relevance Verdict & Honest Convergence:**
+  - During Phase 2 audit, the Adversarial Referee explicitly evaluates whether each script tests the proposal's core physical claim (`✓ Referee: Tests Claim` vs. `⚠ Referee: Does Not Test Claim`). Flagged irrelevant scripts (e.g., unrelated algebraic identities) are downgraded to `SELF_VERIFIED_WEAK` and heavily penalized in Phase 4.
+  - Only `SPEC_VERIFIED` winners with a score $\ge 8.5$ earn **Spec-Verified Convergence ✓** (`converged = true`). High-scoring winners without an approved Phase 0 spec display as **Unconfirmed (No Approved Spec)** (`UNCONFIRMED_CONSENSUS`, `converged = false`).
 
 ---
 
@@ -354,15 +358,16 @@ When Phase 5 completes, open the **Final Publication** tile. The paper is struct
 * Includes **Appendix A: Verification Scripts & Execution Logs**, containing the complete, reproducible `SymPy`, `Cadabra2`, or `Lean 4` code.
 
 ### Exporting
-* Click **Download Markdown (.md)** to export the complete dual-format paper.
+* Click **⬇ Download Full .md Report** to export the complete dual-format paper (incomplete reports are clearly prefixed with `[INCOMPLETE]` and a warning banner).
 * The downloaded file can be compiled with Pandoc or standard LaTeX toolchains.
 
 ---
 
-## 10. Session Persistence and Resumption
+## 10. Session Persistence, Partial-Work Recovery & Resumption
 
 * **Automatic Persistence:** All world events, budget records, chalkboard snapshots, MCTS checkpoints, verified Lemma DAGs (`vpi_lemma_graphs`/`vpi_lemma_nodes`), and extracted arXiv LaTeX equations (`vpi_reference_extractions`) are written in real time to the database (**SQLite WAL** by default, or **PostgreSQL** in production).
-* **Crash Resilience:** If a long deliberation is interrupted, open the **Run History** modal, select the session from the list, and click **Resume**. The system rehydrates the full derivation tree and exact remaining per-agent budget quotas.
+* **Partial-Work Preservation on Abort:** If a live run aborts partway through a phase (e.g. a late Phase 4 ballot failure or provider outage), all completed proposals, verifications, critiques, and partial ballots are preserved and automatically compiled into a downloadable **`[INCOMPLETE]`** report (at zero extra LLM cost; you can also trigger **📄 Partial Report** on demand via `POST /api/sessions/{id}/partial-report`).
+* **Crash Resilience & Idempotent Resume:** Click **↻ Resume Run** (available in the Live Ticker, Launch Console, and Incomplete Report banner) or select the session in **Run History** and click **Resume**. Resuming rolls back only the interrupted phase and skips agents that already completed their proposal, critique, or ballot in the current generation—preserving both your derivation tree and paid API calls.
 
 ---
 

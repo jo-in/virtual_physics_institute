@@ -39,12 +39,14 @@ export function renderReportPreview() {
       UNAVAILABLE: ["status-UNAVAILABLE", "Published · Unverified"],
       FAILED: ["status-FAILED", "Published · Failed"],
     };
-    const [pillCls, pillText] = pillMap[vStatus] || ["status-PENDING", "Published"];
+    const [pillCls, pillText] = state.report.is_incomplete
+      ? ["status-WARNING", "Incomplete · Partial Work Saved"]
+      : pillMap[vStatus] || ["status-PENDING", "Published"];
     el.innerHTML = `
       <div class="preview-row">
         <span class="status-pill ${pillCls}">${pillText}</span>
         ${simulated ? '<span class="status-pill status-WARNING">Simulated</span>' : ""}
-        <span class="badge">STE-100 + Technical Paper</span>
+        <span class="badge">${state.report.is_incomplete ? "Partial Draft" : "STE-100 + Technical Paper"}</span>
         <span class="badge">⬇ .md ready</span>
       </div>
       <div style="font-size:14px;color:var(--text-strong);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -83,6 +85,26 @@ export function renderFinalReport() {
       : "";
 
   const simulated = isSimulatedReport(r);
+  const incompleteBanner = r.is_incomplete
+    ? `<div class="notice-banner notice-banner-warning" role="alert" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div><strong>⚠ Incomplete Run Report:</strong> ${escapeHtml(
+          r.incomplete_notice ||
+            "This session stopped before completing all phases. Partial proposals, verification logs, and critiques are preserved below."
+        )}</div>
+        ${
+          state.phase && state.phase !== "completed"
+            ? '<button type="button" class="btn btn-primary btn-sm" data-resume-session="1">↻ Resume Run to Complete</button>'
+            : ""
+        }
+      </div>`
+    : "";
+  const convStatus = r.convergence_status || state.convergenceStatus || "NOT_CONVERGED";
+  const convBadge =
+    convStatus === "CONVERGED_SPEC_VERIFIED"
+      ? '<span class="status-pill status-VERIFIED">Spec-Verified Convergence ✓</span>'
+      : convStatus === "UNCONFIRMED_CONSENSUS"
+        ? '<span class="status-pill status-WARNING">Unconfirmed (No Approved Spec)</span>'
+        : "";
   const simulatedBanner = simulated
     ? `<div class="notice-banner notice-banner-warning" role="alert"><strong>⚠ Simulated Results:</strong> ${escapeHtml(
         r.simulated_notice || state.simulatedNotice || DEFAULT_SIMULATED_NOTICE
@@ -95,17 +117,19 @@ export function renderFinalReport() {
   container.innerHTML = `
     <div class="report-header-bar">
       <div>
-        <h2>${escapeHtml(r.title)}</h2>
+        <h2>${r.is_incomplete ? "[INCOMPLETE] " : ""}${escapeHtml(r.title)}</h2>
         <div style="font-size:12px;color:var(--text-muted);">
           Co-Authors: ${escapeHtml(r.contributors.join(", "))} ·
           Generations: ${r.generations_completed} ·
           Total Budgeted LLM Calls: ${r.total_llm_calls_used} ·
           Final Check Status: <span class="status-pill status-${escapeHtml(r.final_verification.status)}">${escapeHtml(statusLabel)}</span>
+          ${convBadge}
         </div>
       </div>
       <button type="button" class="btn btn-primary" data-download-report="${escapeHtml(downloadUrl)}" data-download-filename="physics_institute_${escapeHtml(state.sessionId || "session")}_report.md">⬇ Download Full .md Report</button>
     </div>
 
+    ${incompleteBanner}
     ${simulatedBanner}
     ${aiDisclaimerBanner}
 

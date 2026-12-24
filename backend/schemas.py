@@ -39,6 +39,11 @@ VerificationTrustLevel = Literal[
     "TRIANGULATED_VERIFIED",
     "SPEC_VERIFIED",
 ]
+ConvergenceStatus = Literal[
+    "CONVERGED_SPEC_VERIFIED",
+    "UNCONFIRMED_CONSENSUS",
+    "NOT_CONVERGED",
+]
 MethodologyTrack = Literal[
     "analytical_perturbative",
     "orthogonal_formalism",
@@ -123,6 +128,7 @@ class Project(BaseModel):
     known_constraints: str = ""
     search_mode: SearchMode = "mcts"
     is_default: bool = False
+    requires_live_llm: bool = False
     created_at: str = ""
     updated_at: str = ""
 
@@ -303,6 +309,8 @@ class VerificationArtifact(BaseModel):
     lean4_code: str = ""
     status: VerificationStatus = "PENDING"
     trust_level: VerificationTrustLevel = "UNVERIFIED"
+    script_tests_claim: bool | None = None
+    script_relevance_rationale: str = ""
     verification_warnings: list[str] = Field(default_factory=list)
     adversarial_check: ProverCheckResult | None = None
     spec_pass_rate: float | None = None
@@ -529,6 +537,9 @@ class DualFormatReport(BaseModel):
     # Which derivation the appendix actually verified, and a visible warning when it is NOT the winner's.
     final_verification_subject: str = ""
     final_verification_caveat: str = ""
+    convergence_status: ConvergenceStatus = "NOT_CONVERGED"
+    is_incomplete: bool = False
+    incomplete_notice: str = ""
     is_simulated: bool = False
     simulated_notice: str = ""
     ai_disclaimer: str = DEFAULT_AI_DISCLAIMER
@@ -567,6 +578,18 @@ class DualFormatReport(BaseModel):
         if self.final_verification.verification_warnings:
             warn_list = "; ".join(self.final_verification.verification_warnings)
             appendix_blocks.append(f"> **Verification Warnings:** {warn_list}\n")
+        if self.final_verification.script_tests_claim is not None:
+            verdict_txt = (
+                "Confirmed — script tests the claimed physics"
+                if self.final_verification.script_tests_claim
+                else "Flagged — script does NOT test the core physical claim"
+            )
+            rat = (
+                f" ({self.final_verification.script_relevance_rationale})"
+                if self.final_verification.script_relevance_rationale
+                else ""
+            )
+            appendix_blocks.append(f"> **Referee Script Relevance:** {verdict_txt}{rat}\n")
         if self.final_verification.spec_checks_total > 0:
             rate = (
                 self.final_verification.spec_pass_rate
@@ -624,14 +647,31 @@ class DualFormatReport(BaseModel):
             )
 
         notice_blocks: list[str] = []
+        if self.is_incomplete:
+            inc_text = (
+                self.incomplete_notice
+                or "This run aborted before completion; only partial completed work is included."
+            ).strip()
+            notice_blocks.append(f"> **INCOMPLETE REPORT:** {inc_text}\n\n")
+        if self.convergence_status == "UNCONFIRMED_CONSENSUS":
+            notice_blocks.append(
+                "> **Convergence Status:** Unconfirmed — the winning derivation's scripts passed "
+                "self-checks, but no user-written or user-approved Phase 0 Physics Constraint Spec "
+                "confirmed convergence.\n\n"
+            )
         if self.is_simulated or self.simulated_notice:
             sim_text = (self.simulated_notice or DEFAULT_SIMULATED_REPORT_NOTICE).strip()
             notice_blocks.append(f"> **Warning — Simulated Results:** {sim_text}\n\n")
         disclaimer_text = (self.ai_disclaimer or DEFAULT_AI_DISCLAIMER).strip()
         notice_blocks.append(f"> **Warning — AI Can Make Mistakes:** {disclaimer_text}\n\n")
 
+        heading_title = (
+            f"[INCOMPLETE] {self.title}"
+            if self.is_incomplete and not self.title.startswith("[INCOMPLETE]")
+            else self.title
+        )
         return (
-            f"# {self.title}\n\n"
+            f"# {heading_title}\n\n"
             f"**Contributors:** {', '.join(self.contributors)}  \n"
             f"{decorr_line}"
             f"**Evolutionary Generations:** {self.generations_completed} | "
