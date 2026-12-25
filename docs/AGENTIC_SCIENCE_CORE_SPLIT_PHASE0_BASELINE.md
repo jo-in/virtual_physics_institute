@@ -61,12 +61,15 @@ This document records the locked Phase 0 pre-flight decisions, unmodified CI bas
 
 > **Migration Numbering Note:** Because `014`, `015`, and `016` already exist on `main`, Phase 4 (`T4-1`) must add **`migrations/017_domain_id_and_safety_audit.sql`** (with matching `_FALLBACK_*_DDL` in `backend/persistence.py`), not `014`. Both `PersistenceStore` and `AuthSessionStore` must honor `table_prefix` via a regex-validated (`^[a-z][a-z0-9_]*$`) `_table(name)` helper.
 
-### 2.4 Non-Env Runtime Identifier Policy
-- **Decision:** Parameterize non-env `vpi_*` runtime identifiers via `DomainManifest`:
-  - `metrics_prefix` (`"vpi_"` for `vpi-physics`, `"asc_"` default for Core/VIBE/Chemistry) in `backend/metrics.py`.
-  - `cookie_name` (`"vpi_session"` for `vpi-physics`, `"asc_session"` default for Core/VIBE/Chemistry) in `backend/security.py`.
-  - `pubsub_prefix` (`"vpi_events_"` for `vpi-physics`, `"asc_events_"` default for Core/VIBE/Chemistry) in `backend/pubsub.py`.
-  - This guarantees zero breaking changes for existing VPI Prometheus dashboards, logged-in browser sessions, and Redis pub/sub channels while keeping Core domain-neutral.
+### 2.4 Non-Env Runtime Identifier & Legacy Column Policy
+- **Decision:** Consolidate non-env `vpi_*` runtime identifiers under a single `namespace_prefix` on `DomainManifest` (`"vpi"` for `vpi-physics`, `"asc"` default for Core/VIBE/Chemistry):
+  - Database tables (`{prefix}_*`) across `PersistenceStore` and `AuthSessionStore`.
+  - Prometheus metrics (`{prefix}_*`) in `backend/metrics.py`.
+  - Auth cookies (`{prefix}_session`, `{prefix}_oidc_bind`, `{prefix}_token`) in `backend/security.py` and `backend/app.py`.
+  - Redis pub/sub channels (`{prefix}_events_{session_id}`) in `backend/pubsub.py`.
+  - Worker advisory lock, job queue, and cancel keys (`{prefix}:{session_id}`, `{prefix}:lock:*`, `{prefix}:jobs:*`, `{prefix}:cancel:*`) in `backend/worker.py`.
+  - This guarantees zero breaking changes for existing VPI Prometheus dashboards, logged-in browser sessions, and Redis/worker deployments while keeping Core domain-neutral.
+- **Legacy SQL Columns (`001`–`016`):** Do **not** rename existing physics-named columns (`vpi_lemma_nodes.sympy_code`, `vpi_project_references.arxiv_id`, `vpi_reference_extractions.arxiv_id`, `vpi_projects.symmetries`) in-place, avoiding destructive SQLite table rebuilds on existing VPI databases; treat `012`/`013` as optional/domain tables and preserve the `007_projects.sql` pre-007 preset-session backfill inside `PhysicsDomainPlugin.seed_defaults(store)`.
 
 ---
 
