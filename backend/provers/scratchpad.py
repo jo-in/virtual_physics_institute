@@ -1,19 +1,21 @@
-"""Bounded interactive compute scratchpad (REPL) running exploratory SymPy/SciPy/mpmath code in the sandbox."""
+"""Bounded interactive compute scratchpad (REPL) running exploratory code in the sandbox."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import BaseModel
 
 from ..schemas import ProverCheckResult, VerificationStatus
-from .sandbox import get_numeric_timeout_seconds
-from .suite import get_verification_semaphore
-from .sympy_prover import run_sympy_check
+from .sandbox import get_numeric_timeout_seconds, get_verification_semaphore
 
 _MAX_TRANSCRIPT_CODE_CHARS = 1000
 _MAX_TRANSCRIPT_IO_CHARS = 1200
+
+ComputeStepRunner = Callable[..., ProverCheckResult]
+_DEFAULT_COMPUTE_RUNNER: ComputeStepRunner | None = None
 
 
 class ScratchpadStepResult(BaseModel):
@@ -28,16 +30,39 @@ class ScratchpadStepResult(BaseModel):
     duration_ms: float = 0.0
 
 
+def register_default_compute_runner(runner: ComputeStepRunner | None) -> None:
+    """Register (or clear) the default exploratory compute runner for the active domain."""
+    global _DEFAULT_COMPUTE_RUNNER
+    _DEFAULT_COMPUTE_RUNNER = runner
+
+
+def _resolve_compute_runner(runner: ComputeStepRunner | None = None) -> ComputeStepRunner:
+    if runner is not None:
+        return runner
+    if _DEFAULT_COMPUTE_RUNNER is not None:
+        return _DEFAULT_COMPUTE_RUNNER
+    from sandbox_service.registry import get_default_registry
+
+    registry = get_default_registry()
+    for candidate in ("sympy", *registry.registered_names()):
+        handler = registry.get_handler(candidate)
+        if handler is not None:
+            return handler
+    raise RuntimeError("No compute verifier registered in SandboxVerifierRegistry.")
+
+
 def run_compute_step(
     code: str,
     *,
     timeout_seconds: float | None = None,
+    runner: ComputeStepRunner | None = None,
 ) -> ProverCheckResult:
-    """Execute an exploratory SymPy/NumPy/SciPy/mpmath script in the sandbox without requiring an `assert`."""
+    """Execute an exploratory script in the sandbox without requiring an `assert`."""
     effective_timeout = (
         get_numeric_timeout_seconds() if timeout_seconds is None else float(timeout_seconds)
     )
-    return run_sympy_check(
+    active_runner = _resolve_compute_runner(runner)
+    return active_runner(
         code,
         timeout_seconds=effective_timeout,
         require_assertion=False,
@@ -48,6 +73,7 @@ async def run_compute_step_async(
     code: str,
     *,
     timeout_seconds: float | None = None,
+    runner: ComputeStepRunner | None = None,
 ) -> ProverCheckResult:
     """Run `run_compute_step` off the event loop, bounded by the global verification semaphore."""
     sem = get_verification_semaphore()
@@ -56,6 +82,7 @@ async def run_compute_step_async(
             run_compute_step,
             code,
             timeout_seconds=timeout_seconds,
+            runner=runner,
         )
 
 

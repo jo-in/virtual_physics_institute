@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import functools
 import io
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -15,9 +17,11 @@ import tempfile
 import time
 import tokenize
 import uuid
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TypeVar, cast
 
+from ..core.contracts import SandboxProfile
 from ..core.env import env_names, get_env
 from ..schemas import ProverCheckResult, VerificationStatus
 
@@ -28,6 +32,55 @@ _T = TypeVar("_T")
 DEFAULT_SYMPY_TIMEOUT_SECONDS = 15.0
 DEFAULT_NUMERIC_TIMEOUT_SECONDS = 30.0
 DEFAULT_LEAN_TIMEOUT_SECONDS = 45.0
+DEFAULT_MAX_CONCURRENT_VERIFICATIONS = 4
+VERIFICATION_QUEUE_WARN_SECONDS = 1.0
+
+_VERIFY_SEMAPHORE: asyncio.Semaphore | None = None
+_VERIFY_SEMAPHORE_LOOP: asyncio.AbstractEventLoop | None = None
+_VERIFY_SEMAPHORE_LIMIT: int | None = None
+_MODULE_PROBE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_NATIVE_REQUEST_DETECTORS: dict[str, Callable[[str], bool]] = {}
+
+
+def get_max_concurrent_verifications() -> int:
+    """Return configured max concurrent verification suites (ASC_MAX_CONCURRENT_VERIFICATIONS / VPI_MAX_CONCURRENT_VERIFICATIONS)."""
+    raw = get_env("MAX_CONCURRENT_VERIFICATIONS", "")
+    if not raw.strip():
+        return DEFAULT_MAX_CONCURRENT_VERIFICATIONS
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        logger.warning(
+            "Invalid VPI_MAX_CONCURRENT_VERIFICATIONS=%r; using default %d",
+            raw,
+            DEFAULT_MAX_CONCURRENT_VERIFICATIONS,
+        )
+        return DEFAULT_MAX_CONCURRENT_VERIFICATIONS
+    return max(1, parsed)
+
+
+def reset_verification_semaphore() -> None:
+    """Clear the cached verification semaphore (primarily for tests changing env config)."""
+    global _VERIFY_SEMAPHORE, _VERIFY_SEMAPHORE_LOOP, _VERIFY_SEMAPHORE_LIMIT
+    _VERIFY_SEMAPHORE = None
+    _VERIFY_SEMAPHORE_LOOP = None
+    _VERIFY_SEMAPHORE_LIMIT = None
+
+
+def get_verification_semaphore() -> asyncio.Semaphore:
+    """Return a loop-local bounded semaphore matching VPI_MAX_CONCURRENT_VERIFICATIONS."""
+    global _VERIFY_SEMAPHORE, _VERIFY_SEMAPHORE_LOOP, _VERIFY_SEMAPHORE_LIMIT
+    loop = asyncio.get_running_loop()
+    limit = get_max_concurrent_verifications()
+    if (
+        _VERIFY_SEMAPHORE is None
+        or _VERIFY_SEMAPHORE_LOOP is not loop
+        or _VERIFY_SEMAPHORE_LIMIT != limit
+    ):
+        _VERIFY_SEMAPHORE = asyncio.Semaphore(limit)
+        _VERIFY_SEMAPHORE_LOOP = loop
+        _VERIFY_SEMAPHORE_LIMIT = limit
+    return _VERIFY_SEMAPHORE
 
 
 def _read_timeout_env(env_var: str, default: float, *, minimum: float = 1.0, maximum: float = 120.0) -> float:
@@ -205,9 +258,13 @@ def resolve_verifier_hook(name: str, default: _T) -> _T:
     return cast(_T, getattr(mod, name, default))
 
 
-@functools.lru_cache(maxsize=1)
-def get_sympy_python() -> str:
-    """Return a Python interpreter equipped with SymPy (probed once, on first use, then cached)."""
+@functools.lru_cache(maxsize=16)
+def get_sandbox_python(probe_modules: tuple[str, ...] = ()) -> str:
+    """Return a Python interpreter equipped with `probe_modules` (cached per module tuple)."""
+    valid_modules = [m for m in probe_modules if _MODULE_PROBE_RE.fullmatch(m)]
+    if not valid_modules:
+        return sys.executable
+    probe_expr = "; ".join(f"import {mod}" for mod in valid_modules)
     candidates = [
         sys.executable,
         "/usr/local/bin/python3",
@@ -217,9 +274,9 @@ def get_sympy_python() -> str:
         if not exe:
             continue
         try:
-            # Argv is [interpreter, "-c", constant] (bandit B603).
+            # Argv is [interpreter, "-c", validated import probe] (bandit B603).
             probe = subprocess.run(  # nosec B603
-                [exe, "-c", "import sympy"],
+                [exe, "-c", probe_expr],
                 capture_output=True,
                 timeout=3.0,
                 check=False,
@@ -232,6 +289,11 @@ def get_sympy_python() -> str:
     return sys.executable
 
 
+def get_sympy_python() -> str:
+    """Compatibility wrapper returning a Python interpreter equipped with SymPy."""
+    return get_sandbox_python(("sympy",))
+
+
 def _check_ascii_identifier(ident: str | None) -> None:
     if ident and not ident.isascii():
         raise UnsafeVerificationCodeError(
@@ -239,25 +301,35 @@ def _check_ascii_identifier(ident: str | None) -> None:
         )
 
 
-def _check_dotted_module_path(dotted: str) -> None:
+def _check_dotted_module_path(
+    dotted: str,
+    *,
+    forbidden_names: Collection[str] = FORBIDDEN_NAMES,
+    forbidden_submodules: Collection[str] = FORBIDDEN_SUBMODULES,
+) -> None:
     """Validate every segment and prefix of a dotted module/import path."""
     _check_ascii_identifier(dotted)
     parts = [p for p in dotted.split(".") if p]
     for idx, seg in enumerate(parts):
         if seg.startswith("__"):
             raise UnsafeVerificationCodeError(f"Dunder module segment '{seg}' is disallowed.")
-        if seg in FORBIDDEN_NAMES:
+        if seg in forbidden_names:
             raise UnsafeVerificationCodeError(
                 f"Forbidden module segment '{seg}' in '{dotted}' (string evaluation / file / OS access)."
             )
         prefix = ".".join(parts[: idx + 1])
-        if prefix in FORBIDDEN_SUBMODULES:
+        if prefix in forbidden_submodules:
             raise UnsafeVerificationCodeError(
                 f"Disallowed submodule import '{dotted}' (file/dataset/native/external I/O blocked)."
             )
 
 
-def validate_verification_ast(code: str, require_assertion: bool = False) -> None:
+def validate_verification_ast(
+    code: str,
+    require_assertion: bool = False,
+    *,
+    profile: SandboxProfile | None = None,
+) -> None:
     """Parse and validate Python verification code before subprocess execution.
 
     This is a lint-level pre-filter, NOT a security boundary: the real containment is the
@@ -265,6 +337,19 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
     """
     if not code or not code.strip():
         raise UnsafeVerificationCodeError("Verification script is empty.")
+
+    allowed_modules = set(profile.allowed_modules) if profile is not None else set(ALLOWED_MODULES)
+    # Mandatory core security blocklists are always unioned so a domain profile cannot weaken them.
+    forbidden_submodules = (
+        FORBIDDEN_SUBMODULES | profile.forbidden_submodules
+        if profile is not None
+        else FORBIDDEN_SUBMODULES
+    )
+    forbidden_names = (
+        FORBIDDEN_NAMES | set(profile.forbidden_names)
+        if profile is not None
+        else FORBIDDEN_NAMES
+    )
 
     # Reject non-ASCII identifiers before Python's parser NFKC-normalizes them (e.g. `import ｓｙｍｐｙ`).
     try:
@@ -316,7 +401,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
             and ident in _SAFE_CLASS_DUNDER_DEFS
             and ident not in _FORBIDDEN_DUNDER_DEFS
         )
-        if ident in FORBIDDEN_BUILTINS or ident in FORBIDDEN_NAMES or (
+        if ident in FORBIDDEN_BUILTINS or ident in forbidden_names or (
             ident.startswith("__") and not is_safe_dunder
         ):
             raise UnsafeVerificationCodeError(
@@ -376,29 +461,41 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 _check_ascii_identifier(alias.name)
                 _check_binding_name(alias.asname)
                 root = alias.name.split(".")[0]
-                if root not in ALLOWED_MODULES:
+                if root not in allowed_modules:
                     raise UnsafeVerificationCodeError(
-                        f"Disallowed import '{alias.name}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
+                        f"Disallowed import '{alias.name}'. Allowed modules: {sorted(allowed_modules)}"
                     )
-                _check_dotted_module_path(alias.name)
+                _check_dotted_module_path(
+                    alias.name,
+                    forbidden_names=forbidden_names,
+                    forbidden_submodules=forbidden_submodules,
+                )
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 raise UnsafeVerificationCodeError("Relative imports are disallowed.")
             mod_name = node.module or ""
             _check_ascii_identifier(mod_name)
             root = mod_name.split(".")[0]
-            if root not in ALLOWED_MODULES:
+            if root not in allowed_modules:
                 raise UnsafeVerificationCodeError(
-                    f"Disallowed import from '{node.module}'. Allowed modules: {sorted(ALLOWED_MODULES)}"
+                    f"Disallowed import from '{node.module}'. Allowed modules: {sorted(allowed_modules)}"
                 )
-            _check_dotted_module_path(mod_name)
+            _check_dotted_module_path(
+                mod_name,
+                forbidden_names=forbidden_names,
+                forbidden_submodules=forbidden_submodules,
+            )
             for alias in node.names:
                 _check_ascii_identifier(alias.name)
                 _check_binding_name(alias.asname)
                 if alias.asname is None and alias.name != "*":
                     _check_binding_name(alias.name)
                 qualified = f"{mod_name}.{alias.name}" if mod_name else alias.name
-                _check_dotted_module_path(qualified)
+                _check_dotted_module_path(
+                    qualified,
+                    forbidden_names=forbidden_names,
+                    forbidden_submodules=forbidden_submodules,
+                )
         elif isinstance(node, ast.Attribute):
             _check_ascii_identifier(node.attr)
             if node.attr.startswith("__"):
@@ -406,7 +503,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                     f"Dunder attribute access '{node.attr}' is disallowed."
                 )
             if (
-                node.attr in FORBIDDEN_NAMES
+                node.attr in forbidden_names
                 or (
                     node.attr == "io"
                     and isinstance(node.value, ast.Name)
@@ -436,7 +533,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 )
             if (
                 node.id in FORBIDDEN_BUILTINS
-                or node.id in FORBIDDEN_NAMES
+                or node.id in forbidden_names
                 or node.id.startswith("__")
             ):
                 raise UnsafeVerificationCodeError(
@@ -1196,27 +1293,24 @@ def _is_production() -> bool:
     return get_env("ENV", "").strip().lower() == "production"
 
 
+def register_native_request_detector(prover: str, detector: Callable[[str], bool]) -> None:
+    """Register a callback that determines whether a verifier invocation executes a native binary."""
+    _NATIVE_REQUEST_DETECTORS[prover.strip().lower()] = detector
+
+
 def is_native_verifier_request(prover: str, code: str) -> bool:
-    """Return True if this verification request will execute a native binary (vs SymPy bridge)."""
-    if prover == "cadabra2":
-        from .cadabra_prover import (
-            _BRIDGE_ONLY_DIRECTIVES,
-            _resolve_cadabra_binary,
-            _strip_cadabra_comments_and_strings,
-        )
+    """Return True if this verification request will execute a native binary (via registered callback)."""
+    key = prover.strip().lower()
+    detector = _NATIVE_REQUEST_DETECTORS.get(key)
+    if detector is None:
+        try:
+            from sandbox_service.registry import get_default_registry
 
-        resolver = resolve_verifier_hook("_resolve_cadabra_binary", _resolve_cadabra_binary)
-        cdb_bin = resolver()
-        uncommented = _strip_cadabra_comments_and_strings(code)
-        has_bridge = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
-        return bool(cdb_bin and not has_bridge)
-    if prover == "lean4":
-        from .lean4_prover import _resolve_lean4_binary
-
-        lean_resolver = resolve_verifier_hook("_resolve_lean4_binary", _resolve_lean4_binary)
-        lean_bin, _ = lean_resolver()
-        return bool(lean_bin)
-    return False
+            get_default_registry()
+        except Exception:  # noqa: BLE001
+            return False
+        detector = _NATIVE_REQUEST_DETECTORS.get(key)
+    return bool(detector(code)) if detector is not None else False
 
 
 def get_verifier_mode() -> str:
@@ -1831,6 +1925,8 @@ def _execute_python_sandbox(
     display_code: str,
     timeout_seconds: float = 5.0,
     require_assertion: bool = False,
+    *,
+    profile: SandboxProfile | None = None,
 ) -> ProverCheckResult:
     if get_verifier_mode() == "remote":
         raise RemoteModeLocalExecutionError(
@@ -1840,7 +1936,10 @@ def _execute_python_sandbox(
     started = time.perf_counter()
     validator = resolve_verifier_hook("validate_verification_ast", validate_verification_ast)
     try:
-        validator(code, require_assertion=require_assertion)
+        if profile is not None:
+            validator(code, require_assertion=require_assertion, profile=profile)
+        else:
+            validator(code, require_assertion=require_assertion)
     except UnsafeVerificationCodeError as exc:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ProverCheckResult(
@@ -1852,6 +1951,12 @@ def _execute_python_sandbox(
             stderr=f"AST Sandbox Rejection: {exc}",
             duration_ms=round(elapsed_ms, 2),
         )
+
+    python_exe = (
+        get_sandbox_python(profile.probe_modules)
+        if profile is not None
+        else get_sympy_python()
+    )
 
     try:
         mode = get_verifier_mode()
@@ -1880,7 +1985,7 @@ def _execute_python_sandbox(
                 bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)
                 proc = bounded_runner(
                     [
-                        get_sympy_python(),
+                        python_exe,
                         "-I",
                         "-B",
                         "-c",

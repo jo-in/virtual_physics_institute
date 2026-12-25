@@ -1,90 +1,16 @@
-"""SymPy AST sandbox verification entrypoints."""
+"""Transitional compatibility alias for `backend.domains.physics.verifiers.sympy_prover`."""
 
 from __future__ import annotations
 
-from ..schemas import ProverCheckResult, VerificationArtifact
-from .sandbox import (
-    UnsafeVerificationCodeError,
-    _execute_python_sandbox,
-    get_sympy_timeout_seconds,
-    get_verifier_mode,
-    resolve_verifier_hook,
-    validate_verification_ast,
-)
+import sys
+from typing import TYPE_CHECKING
 
+from backend.domains.physics.verifiers import sympy_prover as _impl
 
-def run_sympy_check(
-    code: str,
-    timeout_seconds: float | None = None,
-    *,
-    require_assertion: bool = True,
-) -> ProverCheckResult:
-    """Execute a SymPy/NumPy/SciPy/mpmath script inside the AST-validated Python sandbox."""
-    effective_timeout = (
-        get_sympy_timeout_seconds() if timeout_seconds is None else float(timeout_seconds)
-    )
-    validator = resolve_verifier_hook("validate_verification_ast", validate_verification_ast)
-    try:
-        validator(code, require_assertion=require_assertion)
-    except UnsafeVerificationCodeError as exc:
-        return ProverCheckResult(
-            prover="sympy",
-            engine_used="sympy-ast-subprocess",
-            code=code,
-            status="FAILED",
-            stdout="",
-            stderr=f"AST Sandbox Rejection: {exc}",
-            duration_ms=0.0,
-        )
-
-    try:
-        mode = get_verifier_mode()
-    except RuntimeError as exc:
-        return ProverCheckResult(
-            prover="sympy",
-            engine_used="sympy-ast-subprocess",
-            code=code,
-            status="FAILED",
-            stdout="",
-            stderr=f"Container Sandbox Error: {exc}",
-            duration_ms=0.0,
-        )
-
-    if mode == "remote":
-        from .remote_client import run_remote_verification
-
-        return run_remote_verification(
-            "sympy",
-            code,
-            timeout_seconds=effective_timeout,
-            require_assertion=require_assertion,
-        )
-
-    return _execute_python_sandbox(
-        code=code,
-        prover="sympy",
-        engine_used="sympy-ast-subprocess",
-        display_code=code,
-        timeout_seconds=effective_timeout,
-        require_assertion=require_assertion,
+if TYPE_CHECKING:
+    from backend.domains.physics.verifiers.sympy_prover import (  # noqa: F401
+        run_sympy_check,
+        run_sympy_verification,
     )
 
-
-def run_sympy_verification(
-    code: str,
-    timeout_seconds: float | None = None,
-    repair_attempts: int = 0,
-    patched_by: str | None = None,
-) -> VerificationArtifact:
-    """Backward-compatible single-prover SymPy wrapper."""
-    chk = run_sympy_check(code, timeout_seconds=timeout_seconds, require_assertion=True)
-    return VerificationArtifact(
-        code=code,
-        status=chk.status,
-        stdout=chk.stdout,
-        stderr=chk.stderr,
-        duration_ms=chk.duration_ms,
-        repair_attempts=repair_attempts,
-        patched_by=patched_by,
-        checks=[chk],
-    )
+sys.modules[__name__] = _impl

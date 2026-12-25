@@ -9,7 +9,8 @@ import random
 import ssl
 import threading
 import time
-from typing import Any, Literal
+from collections.abc import Collection, Sequence
+from typing import Any
 
 import httpx
 
@@ -147,7 +148,11 @@ def check_remote_sandbox_health() -> bool:
     return ok
 
 
-def fetch_remote_toolchains(ttl_seconds: float = 30.0) -> dict[str, dict[str, Any]]:
+def fetch_remote_toolchains(
+    ttl_seconds: float = 30.0,
+    *,
+    fallback_provers: Sequence[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Fetch toolchain availability from GET /toolchains on remote sandbox (cached for ttl_seconds)."""
     global _TOOLCHAIN_CACHE, _TOOLCHAIN_CACHE_TIME
     now = time.perf_counter()
@@ -155,10 +160,9 @@ def fetch_remote_toolchains(ttl_seconds: float = 30.0) -> dict[str, dict[str, An
         if _TOOLCHAIN_CACHE is not None and (now - _TOOLCHAIN_CACHE_TIME < ttl_seconds):
             return {k: dict(v) for k, v in _TOOLCHAIN_CACHE.items()}
 
+    prover_names = tuple(fallback_provers) if fallback_provers is not None else ("sympy", "cadabra2", "lean4")
     fallback: dict[str, dict[str, Any]] = {
-        "sympy": {"available": False, "isolation": "remote-container"},
-        "cadabra2": {"available": False, "isolation": "remote-container"},
-        "lean4": {"available": False, "isolation": "remote-container"},
+        name: {"available": False, "isolation": "remote-container"} for name in prover_names
     }
 
     base_url = get_verifier_url()
@@ -205,13 +209,14 @@ def fetch_remote_toolchains(ttl_seconds: float = 30.0) -> dict[str, dict[str, An
 
 
 def run_remote_verification(
-    prover: Literal["sympy", "cadabra2", "lean4"],
+    prover: str,
     code: str,
     *,
     timeout_seconds: float = 5.0,
     require_assertion: bool = False,
+    allowed_engines: Collection[str] | None = None,
 ) -> ProverCheckResult:
-    """Execute verification request against remote vpi-sandbox service."""
+    """Execute verification request against remote sandbox service."""
     base_url = get_verifier_url()
     if not base_url:
         set_sandbox_up(False)
@@ -354,7 +359,8 @@ def run_remote_verification(
                         duration_ms = 0.0
 
                     engine_used = str(data.get("engine_used", ""))
-                    if engine_used not in ALLOWED_ENGINES:
+                    valid_engines = allowed_engines if allowed_engines is not None else ALLOWED_ENGINES
+                    if engine_used not in valid_engines:
                         engine_used = f"{prover}-sandbox"
 
                     set_sandbox_up(True)

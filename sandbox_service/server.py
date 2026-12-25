@@ -18,7 +18,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 from starlette.applications import Starlette
@@ -27,16 +27,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from backend.core.env import get_env, pop_env
-from backend.provers.cadabra_prover import run_cadabra_verification
-from backend.provers.lean4_prover import run_lean4_verification
 from backend.provers.sandbox import (
-    is_native_verifier_request,
     mark_sandbox_server_process,
     register_secret_mount_dir,
 )
-from backend.provers.suite import detect_prover_toolchains
-from backend.provers.sympy_prover import run_sympy_check
 from backend.schemas import ProverCheckResult
+from sandbox_service.registry import SandboxVerifierRegistry, get_default_registry
 
 logger = logging.getLogger("sandbox_service")
 
@@ -86,10 +82,11 @@ def _apply_prctl_dumpable() -> None:
             logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
 
 
-def _init_security_and_auth() -> None:
+def _init_security_and_auth(registry: SandboxVerifierRegistry | None = None) -> None:
     """Initialize security sandbox flags and read/scrub token from environment."""
     global _AUTH_TOKEN, _MAX_REQUESTS_THRESHOLD
 
+    reg = registry or get_default_registry()
     mark_sandbox_server_process(True)
     os.environ.pop("ASC_VERIFIER_MODE", None)
     os.environ["VPI_VERIFIER_MODE"] = "subprocess"
@@ -131,10 +128,10 @@ def _init_security_and_auth() -> None:
         _AUTH_TOKEN = None
 
     if token_file and Path(token_file).is_file():
-        tcs = detect_prover_toolchains()
+        tcs = reg.detect_toolchains()
         native_present = [
             name
-            for name in ("lean4", "cadabra2")
+            for name in reg.native_verifier_names()
             if isinstance(tcs.get(name), dict) and tcs[name].get("native")
         ]
         if native_present:
@@ -181,7 +178,7 @@ def _init_security_and_auth() -> None:
 
 
 class VerifyRequestBody(BaseModel):
-    prover: Literal["sympy", "cadabra2", "lean4"]
+    prover: str = Field(min_length=1, max_length=64)
     code: str = Field(max_length=MAX_CODE_CHARS)
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=180.0)
     require_assertion: bool = False
@@ -239,12 +236,20 @@ def _check_auth(request: Request) -> bool:
     return hmac.compare_digest(_AUTH_TOKEN, header_val)
 
 
+def _resolve_request_registry(request: Request) -> SandboxVerifierRegistry:
+    reg = getattr(request.app.state, "verifier_registry", None)
+    if isinstance(reg, SandboxVerifierRegistry):
+        return reg
+    return get_default_registry()
+
+
 async def toolchains_endpoint(request: Request) -> Response:
     """Toolchain inventory endpoint."""
     if not _check_auth(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
-    tcs = await asyncio.to_thread(detect_prover_toolchains)
+    reg = _resolve_request_registry(request)
+    tcs = await asyncio.to_thread(reg.detect_toolchains)
     clean_tcs = {}
     for name, spec in tcs.items():
         entry = dict(spec)
@@ -288,10 +293,16 @@ async def verify_endpoint(request: Request) -> Response:
     except Exception as exc:
         return JSONResponse({"error": f"Invalid verification request: {exc}"}, status_code=400)
 
+    reg = _resolve_request_registry(request)
+    prover_name = req.prover.strip().lower()
+    handler = reg.get_handler(prover_name)
+    if handler is None or prover_name not in reg.registered_names():
+        return JSONResponse({"error": f"Unsupported prover: {req.prover}"}, status_code=400)
+
     max_concurrent = _parse_int_env("VPI_SANDBOX_MAX_CONCURRENT", 4, minimum=1)
     max_concurrent_native = _parse_int_env("VPI_SANDBOX_MAX_CONCURRENT_NATIVE", 1, minimum=1)
 
-    is_native = is_native_verifier_request(req.prover, req.code)
+    is_native = reg.is_native_request(prover_name, req.code)
     req_id = uuid.uuid4().hex[:8]
     code_sha = hashlib.sha256(req.code.encode("utf-8", errors="replace")).hexdigest()[:16]
     started = time.perf_counter()
@@ -339,17 +350,11 @@ async def verify_endpoint(request: Request) -> Response:
                 return None
             worker_entered = True
         try:
-            if req.prover == "sympy":
-                return run_sympy_check(
-                    req.code,
-                    timeout_seconds=req.timeout_seconds,
-                    require_assertion=req.require_assertion,
-                )
-            if req.prover == "cadabra2":
-                return run_cadabra_verification(req.code, timeout_seconds=req.timeout_seconds)
-            if req.prover == "lean4":
-                return run_lean4_verification(req.code, timeout_seconds=req.timeout_seconds)
-            return None
+            return handler(
+                req.code,
+                timeout_seconds=req.timeout_seconds,
+                require_assertion=req.require_assertion,
+            )
         finally:
             _release_slot()
 
@@ -404,7 +409,7 @@ async def verify_endpoint(request: Request) -> Response:
                 logger.warning("Failed to send SIGTERM for self-recycle: %s", exc)
 
 
-def create_app() -> Starlette:
+def create_app(registry: SandboxVerifierRegistry | None = None) -> Starlette:
     """Create Starlette ASGI application for the main sandbox listener."""
     routes = [
         Route("/livez", livez_endpoint, methods=["GET"]),
@@ -413,7 +418,10 @@ def create_app() -> Starlette:
         Route("/toolchains", toolchains_endpoint, methods=["GET"]),
         Route("/v1/verify", verify_endpoint, methods=["POST"]),
     ]
-    return Starlette(routes=routes)
+    app = Starlette(routes=routes)
+    if registry is not None:
+        app.state.verifier_registry = registry
+    return app
 
 
 def create_health_app() -> Starlette:
@@ -460,10 +468,9 @@ async def serve() -> None:
     """Start main and loopback health Uvicorn servers concurrently."""
     import uvicorn
 
-    _init_security_and_auth()
-
-    # Pre-import sympy to ensure toolchain is functional before accepting traffic
-    import sympy  # type: ignore[import-untyped] # noqa: F401
+    reg = get_default_registry()
+    _init_security_and_auth(reg)
+    reg.warmup()
 
     host = get_env("SANDBOX_HOST", "0.0.0.0")  # nosec B104
     port = _parse_int_env("VPI_SANDBOX_PORT", 8091, minimum=1)
