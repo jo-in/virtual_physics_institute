@@ -221,7 +221,7 @@ def build_candidate_extract_script(candidate_sympy_code: str, marker: str) -> st
         "\n\n# --- VPI ISOLATED RESULT EXTRACTOR ---\n"
         "import sympy as _vpi_ext_sp\n"
         "_vpi_ext_res = RESULT_EXPR\n"
-        "if isinstance(_vpi_ext_res, bool) or type(_vpi_ext_res).__name__ == 'bool_':\n"
+        "if isinstance(_vpi_ext_res, bool):\n"
         '    raise ValueError("RESULT_EXPR cannot be bool")\n'
         "elif isinstance(_vpi_ext_res, int):\n"
         f"    print('\\n' + {marker_lit} + 'int:' + repr(_vpi_ext_res))\n"
@@ -232,6 +232,8 @@ def build_candidate_extract_script(candidate_sympy_code: str, marker: str) -> st
         "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
         f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
         "else:\n"
+        "    if repr(_vpi_ext_res) in ('True', 'False', 'np.True_', 'np.False_'):\n"
+        '        raise ValueError("RESULT_EXPR cannot be bool")\n'
         "    _vpi_ext_c = complex(_vpi_ext_res)\n"
         "    if _vpi_ext_c.imag == 0.0:\n"
         f"        print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_c.real)))\n"

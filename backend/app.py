@@ -376,21 +376,22 @@ def _on_run_task_done(session_id: str, session: DeliberationSession, task: async
             else:
                 reason = "An internal error stopped this session. See server logs."
             session.mark_failed(reason, flush=False)
-            flush_task = asyncio.create_task(session._flush_persistence())
-            _BACKGROUND_FLUSH_TASKS.add(flush_task)
+            if session.store is not None and not session._suppress_persistence:
+                flush_task = asyncio.create_task(session._flush_persistence())
+                _BACKGROUND_FLUSH_TASKS.add(flush_task)
 
-            def _after_flush(t: asyncio.Task[None]) -> None:
-                _BACKGROUND_FLUSH_TASKS.discard(t)
-                if not t.cancelled() and t.exception() is not None:
-                    logger.error(
-                        "Background failure flush failed",
-                        extra={"session_id": session_id},
-                        exc_info=t.exception(),
-                    )
-                _evict_if_finished(session_id, session)
+                def _after_flush(t: asyncio.Task[None]) -> None:
+                    _BACKGROUND_FLUSH_TASKS.discard(t)
+                    if not t.cancelled() and t.exception() is not None:
+                        logger.error(
+                            "Background failure flush failed",
+                            extra={"session_id": session_id},
+                            exc_info=t.exception(),
+                        )
+                    _evict_if_finished(session_id, session)
 
-            flush_task.add_done_callback(_after_flush)
-            return
+                flush_task.add_done_callback(_after_flush)
+                return
         except Exception:  # noqa: BLE001 - never let reporting raise inside a callback
             logger.error(
                 "Could not record session failure", extra={"session_id": session_id}, exc_info=True

@@ -489,7 +489,8 @@ async def test_pr7_10_phase3_posts_all_planned_critiques_for_same_reviewer(tmp_p
 @pytest.mark.unit
 def test_pr7_11_grader_complex128_and_srepr_exports() -> None:
     script = grader.build_candidate_extract_script("RESULT_EXPR = 1 + 2j", "__M__:")
-    assert "type(_vpi_ext_res).__name__ == 'bool_'" in script
+    sb.validate_verification_ast(script, require_assertion=False)
+    assert "'np.True_', 'np.False_'" in script
     assert "_vpi_ext_c = complex(_vpi_ext_res)" in script
     assert "print('\\n' + '__M__:'" in script
 
