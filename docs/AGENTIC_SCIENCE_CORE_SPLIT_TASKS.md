@@ -24,7 +24,7 @@ VPI_TEST_REAL_VERIFY=1 .venv/bin/pytest
 
 | Phase | Scope | Progress |
 | :--- | :--- | :---: |
-| **Phase 0** | Pre-Flight Decisions & Baseline Lock | `0 / 3` |
+| **Phase 0** | Pre-Flight Decisions & Baseline Lock | `3 / 3` |
 | **Phase 1** | Core Contracts, Env Shim & Physics Plugin Shell | `0 / 5` |
 | **Phase 2** | Schema, Payload, LLM Block-Fields & MCTS Decoupling | `0 / 5` |
 | **Phase 3** | Zero-Egress Sandbox Service & Verifier Registry Split | `0 / 5` |
@@ -32,15 +32,15 @@ VPI_TEST_REAL_VERIFY=1 .venv/bin/pytest
 | **Phase 5** | Orchestrator, Evals & Safety Gate Decoupling | `0 / 5` |
 | **Phase 6** | Physical `uv` Workspace Split, PyPI Packaging & VIBE / Chemistry Scaffolds | `0 / 7` |
 | **Phase 7** | Domain-Purity CI Guardrails, PyPI Release & Final Verification | `0 / 5` |
-| **Total** | **All Split Tasks** | **`0 / 40`** |
+| **Total** | **All Split Tasks** | **`3 / 40`** |
 
 ---
 
 ## Phase 0 — Pre-Flight Decisions & Baseline Lock
 
-- [ ] **T0-1: Create migration branch and lock clean CI baseline** ([`pyproject.toml`](../pyproject.toml)) — Create a dedicated git branch (`git checkout -b refactor/agentic-science-core-split`) and confirm the unmodified baseline passes `.venv/bin/ruff check .`, `.venv/bin/mypy --cache-dir=/dev/null`, `.venv/bin/bandit -q -r backend sandbox_service -c pyproject.toml`, and `.venv/bin/pytest -m "not e2e"`.
-- [ ] **T0-2: Confirm workspace layout & database table-prefix policy** ([`backend/persistence.py`](../backend/persistence.py)) — Record final choices before editing code: (a) start as a `uv` workspace monorepo (`packages/*`) with independently publishable wheels, and (b) keep `table_prefix="vpi_"` as the backward-compatible default for `vpi-physics` while new `vibe-bio` and `vci-chemistry` installs default to `asc_`.
-- [ ] **T0-3: Snapshot public env vars and REST/SSE contract** ([`backend/app.py`](../backend/app.py), [`backend/security.py`](../backend/security.py), [`sandbox_service/server.py`](../sandbox_service/server.py)) — Inventory all `VPI_*` environment variables and `/api/*` routes (e.g., via `grep -rn 'VPI_' backend/ sandbox_service/`) so every variable gets an `ASC_*` canonical name with transparent `VPI_*` fallback and zero silent regressions.
+- [x] **T0-1: Create migration branch and lock clean CI baseline** ([`pyproject.toml`](../pyproject.toml)) — Create a dedicated git branch (`git checkout -b refactor/agentic-science-core-split`) and confirm the unmodified baseline passes `.venv/bin/ruff check .`, `.venv/bin/mypy --cache-dir=/dev/null`, `.venv/bin/bandit -q -r backend sandbox_service -c pyproject.toml`, and `.venv/bin/pytest -m "not e2e"`. *(Completed on `7c0c24a`; see [`AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md`](AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md).)*
+- [x] **T0-2: Confirm workspace layout & database table-prefix policy** ([`backend/persistence.py`](../backend/persistence.py)) — Record final choices before editing code: (a) start as a `uv` workspace monorepo (`packages/*`) with independently publishable wheels, and (b) keep `table_prefix="vpi_"` as the backward-compatible default for `vpi-physics` while new `vibe-bio` and `vci-chemistry` installs default to `asc_`. *(Recorded in [`AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md`](AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md).)*
+- [x] **T0-3: Snapshot public env vars and REST/SSE contract** ([`backend/app.py`](../backend/app.py), [`backend/security.py`](../backend/security.py), [`sandbox_service/server.py`](../sandbox_service/server.py)) — Inventory all `VPI_*` environment variables and `/api/*` routes (e.g., via `grep -rn 'VPI_' backend/ sandbox_service/`) so every variable gets an `ASC_*` canonical name with transparent `VPI_*` fallback and zero silent regressions. *(75 runtime + 1 test `VPI_*` env vars, 47 HTTP routes, and 36 SSE event types snapshotted in [`AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md`](AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md).)*
 
 ---
 
@@ -91,9 +91,9 @@ VPI_TEST_REAL_VERIFY=1 .venv/bin/pytest
 
 ## Phase 4 — Persistence, App Factory & Manifest-Driven Frontend
 
-- [ ] **T4-1: Add `table_prefix` configurability and `domain_id` + `safety_audit` migration** ([`backend/persistence.py`](../backend/persistence.py), `migrations/014_domain_id_and_safety_audit.sql`) — Parameterize `PersistenceStore(table_prefix="asc_")` (with `PhysicsDomainPlugin` passing `"vpi_"` for existing VPI DB compatibility); add migration `014` + matching `_FALLBACK_*_DDL` registered in `_load_migration_files()` adding `domain_id` on sessions/projects and `<prefix>safety_audit` table (SQLite + PostgreSQL compatible).
+- [ ] **T4-1: Add `table_prefix` configurability and `domain_id` + `safety_audit` migration** ([`backend/persistence.py`](../backend/persistence.py), `migrations/017_domain_id_and_safety_audit.sql`) — Parameterize `PersistenceStore(table_prefix="asc_")` (with `PhysicsDomainPlugin` passing `"vpi_"` for existing VPI DB compatibility); add migration `017` + matching `_FALLBACK_*_DDL` registered in `_load_migration_files()` adding `domain_id` on sessions/projects and `<prefix>safety_audit` table (SQLite + PostgreSQL compatible).
   - *Verify:* `.venv/bin/pytest tests/integration/test_migrations_and_retention.py tests/integration/test_postgres_store.py tests/unit/test_postgres_pool.py`
-- [ ] **T4-2: Extract hardcoded physics seeds out of core migrations** ([`backend/persistence.py`](../backend/persistence.py), [`migrations/005_researcher_roster.sql`](../migrations/005_researcher_roster.sql), [`migrations/007_projects.sql`](../migrations/007_projects.sql), [`migrations/009_qcd_vacuum_dark_energy.sql`](../migrations/009_qcd_vacuum_dark_energy.sql)) — Invoke idempotent `domain_plugin.seed_defaults(store)` and `domain_plugin.extra_migrations()` at store startup so Core creates schema only, while Physics/VIBE/Chemistry seed their own rosters, default projects, and auxiliary tables (e.g., `vibe_kb_cache`).
+- [ ] **T4-2: Extract hardcoded physics seeds out of core migrations** ([`backend/persistence.py`](../backend/persistence.py), [`migrations/005_researcher_roster.sql`](../migrations/005_researcher_roster.sql), [`migrations/007_projects.sql`](../migrations/007_projects.sql), [`migrations/009_qcd_vacuum_dark_energy.sql`](../migrations/009_qcd_vacuum_dark_energy.sql), [`migrations/015_tier2_live_projects.sql`](../migrations/015_tier2_live_projects.sql)) — Invoke idempotent `domain_plugin.seed_defaults(store)` and `domain_plugin.extra_migrations()` at store startup so Core creates schema only, while Physics/VIBE/Chemistry seed their own rosters, default projects, and auxiliary tables (e.g., `vibe_kb_cache`).
   - *Verify:* `.venv/bin/pytest tests/integration/test_projects.py tests/integration/test_researcher_roster.py`
 - [ ] **T4-3: Refactor `backend/app.py` into `create_app(domain_plugin)` factory** ([`backend/app.py`](../backend/app.py)) — Turn module-level setup into `create_app(domain_plugin: DomainPlugin) -> FastAPI`, add `GET /api/domain/manifest` returning `domain_plugin.manifest.model_dump()`, mount `domain_plugin.extra_routers()` (moving arXiv LaTeX extraction endpoints to `vpi_physics`), and export `app = create_app(load_domain_plugin())` for `uvicorn backend.app:app`.
   - *Verify:* `.venv/bin/pytest tests/integration/test_app_lifecycle.py tests/integration/test_api_access_control.py tests/integration/test_project_references.py`
