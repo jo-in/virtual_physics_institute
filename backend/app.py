@@ -1255,21 +1255,18 @@ async def create_session(
         # Fail fast, before a session is built and persisted. The inline path re-checks right
         # before starting the task, because building the session yields to other requests.
         if get_worker_mode() == "external":
-            resolved_roster = (
-                active_roster
-                if active_roster is not None
-                else (
+            if active_roster is None:
+                active_roster = (
                     await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
                     if STORE
                     else DEFAULT_ROSTER
                 )
-            )
             preview_configs = resolve_agent_llm_configs(
                 req.llm_config,
                 req.decorrelation_preset,
                 req.agent_llm_overrides,
-                agent_ids=[a.agent_id for a in resolved_roster],
-                agent_roles={a.agent_id: a.role for a in resolved_roster},
+                agent_ids=[a.agent_id for a in active_roster],
+                agent_roles={a.agent_id: a.role for a in active_roster},
             )
             missing = _missing_server_credentials(preview_configs)
             if missing:
