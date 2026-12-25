@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from collections import defaultdict
 from typing import Any
+
+from .core.env import get_env
 
 _TEXT_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _DEFAULT_BUCKETS = (0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 
 
 def metrics_enabled() -> bool:
-    """Return True unless VPI_ENABLE_METRICS is explicitly disabled."""
-    raw = os.environ.get("VPI_ENABLE_METRICS", "1").strip().lower()
+    """Return True unless ASC_ENABLE_METRICS / VPI_ENABLE_METRICS is explicitly disabled."""
+    raw = get_env("ENABLE_METRICS", "1").strip().lower()
     return raw not in {"0", "false", "no"}
 
 

@@ -26,6 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from backend.core.env import get_env, pop_env
 from backend.provers.cadabra_prover import run_cadabra_verification
 from backend.provers.lean4_prover import run_lean4_verification
 from backend.provers.sandbox import (
@@ -52,7 +53,7 @@ _DRAINING = False
 
 
 def _parse_int_env(name: str, default: int, *, minimum: int = 0) -> int:
-    raw = os.environ.get(name, "").strip()
+    raw = get_env(name, "").strip()
     if not raw:
         return default
     try:
@@ -90,14 +91,15 @@ def _init_security_and_auth() -> None:
     global _AUTH_TOKEN, _MAX_REQUESTS_THRESHOLD
 
     mark_sandbox_server_process(True)
+    os.environ["ASC_VERIFIER_MODE"] = "subprocess"
     os.environ["VPI_VERIFIER_MODE"] = "subprocess"
     _apply_prctl_dumpable()
 
-    is_prod = os.environ.get("VPI_ENV", "").strip().lower() == "production"
+    is_prod = get_env("ENV", "").strip().lower() == "production"
 
-    token_str = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN", "").strip()
-    token_file = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN_FILE", "").strip()
-    unlink_token_file = os.environ.pop("VPI_SANDBOX_UNLINK_TOKEN_FILE", "").strip() == "1"
+    token_str = pop_env("SANDBOX_AUTH_TOKEN", "").strip()
+    token_file = pop_env("SANDBOX_AUTH_TOKEN_FILE", "").strip()
+    unlink_token_file = pop_env("SANDBOX_UNLINK_TOKEN_FILE", "").strip() == "1"
     if token_file:
         register_secret_mount_dir(Path(token_file).parent)
 
@@ -149,12 +151,12 @@ def _init_security_and_auth() -> None:
             "VPI_SANDBOX_AUTH_TOKEN or VPI_SANDBOX_AUTH_TOKEN_FILE is required when VPI_ENV=production."
         )
 
-    tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip()
-    tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip()
+    tls_cert = get_env("SANDBOX_TLS_CERT_FILE", "").strip()
+    tls_key = get_env("SANDBOX_TLS_KEY_FILE", "").strip()
     if tls_key:
         register_secret_mount_dir(Path(tls_key).parent)
-    tls_ca = os.environ.get("VPI_SANDBOX_TLS_CLIENT_CA_FILE", "").strip()
-    allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
+    tls_ca = get_env("SANDBOX_TLS_CLIENT_CA_FILE", "").strip()
+    allow_insecure = get_env("ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
 
     if bool(tls_cert) != bool(tls_key):
         raise RuntimeError(
@@ -426,8 +428,8 @@ def create_health_app() -> Starlette:
 
 def run_healthcheck_cli(path: str = "/healthz") -> int:
     """Execute CLI healthcheck testing loopback health endpoint and main TCP port."""
-    health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
-    main_port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
+    health_port = int(get_env("SANDBOX_HEALTH_PORT", "8092"))
+    main_port = int(get_env("SANDBOX_PORT", "8091"))
 
     # 1. Probe loopback health HTTP endpoint
     try:
@@ -463,13 +465,13 @@ async def serve() -> None:
     # Pre-import sympy to ensure toolchain is functional before accepting traffic
     import sympy  # type: ignore[import-untyped] # noqa: F401
 
-    host = os.environ.get("VPI_SANDBOX_HOST", "0.0.0.0")  # nosec B104
+    host = get_env("SANDBOX_HOST", "0.0.0.0")  # nosec B104
     port = _parse_int_env("VPI_SANDBOX_PORT", 8091, minimum=1)
     health_port = _parse_int_env("VPI_SANDBOX_HEALTH_PORT", 8092, minimum=1)
 
-    tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip() or None
-    tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip() or None
-    tls_ca = os.environ.get("VPI_SANDBOX_TLS_CLIENT_CA_FILE", "").strip() or None
+    tls_cert = get_env("SANDBOX_TLS_CERT_FILE", "").strip() or None
+    tls_key = get_env("SANDBOX_TLS_KEY_FILE", "").strip() or None
+    tls_ca = get_env("SANDBOX_TLS_CLIENT_CA_FILE", "").strip() or None
 
     ssl_cert_reqs = ssl.CERT_REQUIRED if tls_ca else ssl.CERT_NONE
 

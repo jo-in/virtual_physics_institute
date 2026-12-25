@@ -26,6 +26,7 @@ WORKDIR /app
 # Own /app as 0:0 (read-only to runtime UID 65532) so sandbox code cannot modify application files.
 COPY --from=builder --chown=0:0 /app/.venv /app/.venv
 COPY --chown=0:0 sandbox_service /app/sandbox_service
+COPY --chown=0:0 backend/core /app/backend/core
 COPY --chown=0:0 backend/provers /app/backend/provers
 COPY --chown=0:0 backend/schemas.py backend/metrics.py /app/backend/
 COPY --chown=0:0 sandbox_service/backend_init_stub.py /app/backend/__init__.py

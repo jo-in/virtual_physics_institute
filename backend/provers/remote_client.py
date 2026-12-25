@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import random
 import ssl
 import threading
@@ -14,6 +13,7 @@ from typing import Any, Literal
 
 import httpx
 
+from ..core.env import get_env
 from ..metrics import set_sandbox_up
 from ..schemas import ProverCheckResult
 from .sandbox import get_verifier_auth_token, get_verifier_url
@@ -49,9 +49,9 @@ _HEALTH_LOCK = threading.Lock()
 
 def _get_ssl_context() -> ssl.SSLContext:
     """Create TLS context enforcing TLS 1.2+ with optional CA bundle and client cert."""
-    ca_bundle = os.environ.get("VPI_VERIFIER_CA_BUNDLE", "").strip() or None
-    client_cert = os.environ.get("VPI_VERIFIER_CLIENT_CERT", "").strip() or None
-    client_key = os.environ.get("VPI_VERIFIER_CLIENT_KEY", "").strip() or None
+    ca_bundle = get_env("VERIFIER_CA_BUNDLE", "").strip() or None
+    client_cert = get_env("VERIFIER_CLIENT_CERT", "").strip() or None
+    client_key = get_env("VERIFIER_CLIENT_KEY", "").strip() or None
 
     ctx = ssl.create_default_context(cafile=ca_bundle)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2

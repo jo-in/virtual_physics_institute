@@ -8,11 +8,20 @@ import sys
 import urllib.request
 
 
+def _get_env(key: str, default: str) -> str:
+    """Stdlib-only ASC_* / VPI_* lookup (never imports backend to keep health probes lightweight)."""
+    for prefix in ("ASC_", "VPI_"):
+        val = os.environ.get(f"{prefix}{key}")
+        if val is not None and val != "":
+            return val
+    return default
+
+
 def _run_probe(path: str, *, check_main_port: bool = True) -> int:
     """Probe the loopback health endpoint (and optionally main TCP port) using stdlib only."""
     try:
-        health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
-        main_port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
+        health_port = int(_get_env("SANDBOX_HEALTH_PORT", "8092"))
+        main_port = int(_get_env("SANDBOX_PORT", "8091"))
     except ValueError as exc:
         print(f"Healthcheck invalid port configuration: {exc}", file=sys.stderr)
         return 1

@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .auth_sessions import AuthSessionStore, hash_secret
 from .budget import QuotaExhaustedError
+from .core.env import get_env
 from .latex_extractor import LatexExtractionError, fetch_and_extract_arxiv_source
 from .llm_provider import (
     DECORRELATION_PRESET_SPECS,
@@ -259,8 +260,8 @@ def set_scale_backends(
 
 
 def get_max_cached_sessions() -> int:
-    """Return configured LRU cap for in-memory cached sessions (VPI_MAX_CACHED_SESSIONS)."""
-    raw = os.environ.get("VPI_MAX_CACHED_SESSIONS", "")
+    """Return configured LRU cap for in-memory cached sessions (ASC_MAX_CACHED_SESSIONS / VPI_MAX_CACHED_SESSIONS)."""
+    raw = get_env("MAX_CACHED_SESSIONS", "")
     if not raw.strip():
         return DEFAULT_MAX_CACHED_SESSIONS
     try:
@@ -767,7 +768,7 @@ async def readiness_details(principal: CurrentPrincipal) -> JSONResponse:
     _require_admin(principal)
     db_ok = await asyncio.to_thread(STORE.ping)
     mode = get_verifier_mode()
-    break_glass = bool(os.environ.get("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() == "1")
+    break_glass = bool(get_env("ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() == "1")
     sandbox_ok = await asyncio.to_thread(check_remote_sandbox_health) if mode == "remote" else None
     provers = await asyncio.to_thread(detect_prover_toolchains)
 

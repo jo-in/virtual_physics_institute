@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from typing import TypeVar, cast
 
+from ..core.env import env_names, get_env
 from ..schemas import ProverCheckResult, VerificationStatus
 
 logger = logging.getLogger("backend.verifier")
@@ -30,7 +31,7 @@ DEFAULT_LEAN_TIMEOUT_SECONDS = 45.0
 
 
 def _read_timeout_env(env_var: str, default: float, *, minimum: float = 1.0, maximum: float = 120.0) -> float:
-    raw = os.environ.get(env_var, "").strip()
+    raw = get_env(env_var, "").strip()
     if not raw:
         return default
     try:
@@ -1192,7 +1193,7 @@ def _is_sandbox_server_process() -> bool:
 
 
 def _is_production() -> bool:
-    return os.environ.get("VPI_ENV", "").strip().lower() == "production"
+    return get_env("ENV", "").strip().lower() == "production"
 
 
 def is_native_verifier_request(prover: str, code: str) -> bool:
@@ -1222,9 +1223,9 @@ def get_verifier_mode() -> str:
     """Return active verification isolation mode: `subprocess`, `remote`, or `container`."""
     if _is_sandbox_server_process():
         return "subprocess"
-    raw = os.environ.get("VPI_VERIFIER_MODE", "").strip().lower()
+    raw = get_env("VERIFIER_MODE", "").strip().lower()
     is_prod = _is_production()
-    require_container = os.environ.get("VPI_REQUIRE_CONTAINER_SANDBOX", "").strip().lower() in {
+    require_container = get_env("REQUIRE_CONTAINER_SANDBOX", "").strip().lower() in {
         "1",
         "true",
         "yes",
@@ -1244,7 +1245,7 @@ def get_verifier_mode() -> str:
         if is_prod and raw == "":
             return "remote"
         if is_prod and raw == "subprocess":
-            if os.environ.get("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() != "1":
+            if get_env("ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() != "1":
                 raise RuntimeError(
                     "VPI_VERIFIER_MODE=subprocess is disallowed in production. "
                     "Deploy vpi-sandbox and use VPI_VERIFIER_MODE=remote, or set "
@@ -1271,15 +1272,15 @@ def get_verifier_mode() -> str:
 
 def get_verifier_url() -> str:
     """Return the base URL of the remote verification sandbox service."""
-    return os.environ.get("VPI_VERIFIER_URL", "").strip().rstrip("/")
+    return get_env("VERIFIER_URL", "").strip().rstrip("/")
 
 
 def get_verifier_auth_token() -> str:
     """Return configured authentication token for the sandbox service, from env or token file."""
-    token = os.environ.get("VPI_SANDBOX_AUTH_TOKEN", "").strip()
+    token = get_env("SANDBOX_AUTH_TOKEN", "").strip()
     if token:
         return token
-    token_file = os.environ.get("VPI_SANDBOX_AUTH_TOKEN_FILE", "").strip()
+    token_file = get_env("SANDBOX_AUTH_TOKEN_FILE", "").strip()
     if token_file:
         p = Path(token_file)
         if p.is_file():
@@ -1293,7 +1294,7 @@ def validate_verifier_settings() -> None:
     is_prod = _is_production()
 
     if is_prod and mode == "subprocess":
-        if os.environ.get("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() == "1":
+        if get_env("ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "").strip() == "1":
             logger.warning(
                 "SECURITY WARNING: Running untrusted verification in-process in production "
                 "via VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1 break-glass."
@@ -1328,7 +1329,7 @@ def validate_verifier_settings() -> None:
                     "VPI_SANDBOX_AUTH_TOKEN or VPI_SANDBOX_AUTH_TOKEN_FILE is required when VPI_ENV=production."
                 )
             if parsed_url.scheme == "http":
-                allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
+                allow_insecure = get_env("ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
                 if not allow_insecure:
                     raise RuntimeError(
                         "VPI_VERIFIER_URL must use https:// in production, or set "
@@ -1338,11 +1339,11 @@ def validate_verifier_settings() -> None:
 
 def get_verifier_image() -> str:
     """Return configured container image for isolated verifier runs."""
-    return os.environ.get("VPI_VERIFIER_IMAGE", "").strip() or DEFAULT_VERIFIER_IMAGE
+    return get_env("VERIFIER_IMAGE", "").strip() or DEFAULT_VERIFIER_IMAGE
 
 
 def _resolve_container_runtime() -> str | None:
-    explicit = os.environ.get("VPI_CONTAINER_RUNTIME", "").strip()
+    explicit = get_env("CONTAINER_RUNTIME", "").strip()
     if explicit:
         return explicit if Path(explicit).is_file() else shutil.which(explicit)
     return shutil.which("docker") or shutil.which("podman")
@@ -1700,7 +1701,7 @@ def _secret_mount_dirs() -> list[str]:
         "/var/run/vpi/sandbox-tls",
         *sorted(_EXTRA_SECRET_MOUNT_DIRS),
     ]
-    for env_key in ("VPI_SANDBOX_AUTH_TOKEN_FILE", "VPI_SANDBOX_TLS_KEY_FILE"):
+    for env_key in (*env_names("SANDBOX_AUTH_TOKEN_FILE"), *env_names("SANDBOX_TLS_KEY_FILE")):
         raw = os.environ.get(env_key, "").strip()
         if raw:
             parent = str(Path(raw).parent)

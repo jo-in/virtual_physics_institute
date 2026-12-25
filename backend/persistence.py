@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .budget import BudgetRecord
+from .core.env import get_env
 from .schemas import (
     DEFAULT_ROSTER,
     AgentProfile,
@@ -44,13 +45,13 @@ Row = tuple[Any, ...]
 
 def _db_pool_bounds() -> tuple[int, int]:
     try:
-        min_size = max(1, int(os.environ.get("VPI_DB_POOL_MIN", str(DEFAULT_DB_POOL_MIN))))
+        min_size = max(1, int(get_env("DB_POOL_MIN", str(DEFAULT_DB_POOL_MIN))))
     except ValueError:
         min_size = DEFAULT_DB_POOL_MIN
     try:
         max_size = max(
             min_size,
-            int(os.environ.get("VPI_DB_POOL_MAX", str(DEFAULT_DB_POOL_MAX))),
+            int(get_env("DB_POOL_MAX", str(DEFAULT_DB_POOL_MAX))),
         )
     except ValueError:
         max_size = max(DEFAULT_DB_POOL_MAX, min_size)
@@ -58,8 +59,8 @@ def _db_pool_bounds() -> tuple[int, int]:
 
 
 def get_session_retention_days() -> int | None:
-    """Return configured session retention window in days (VPI_SESSION_RETENTION_DAYS)."""
-    raw = os.environ.get("VPI_SESSION_RETENTION_DAYS", "").strip()
+    """Return configured session retention window in days (ASC_SESSION_RETENTION_DAYS / VPI_SESSION_RETENTION_DAYS)."""
+    raw = get_env("SESSION_RETENTION_DAYS", "").strip()
     if not raw:
         return None
     try:
@@ -429,7 +430,7 @@ class PersistenceStore:
     def __init__(self, database_url: str | None = None) -> None:
         raw_url = (
             database_url
-            or os.environ.get("VPI_DATABASE_URL")
+            or get_env("DATABASE_URL")
             or os.environ.get("DATABASE_URL")
             or f"sqlite:///{DEFAULT_SQLITE_PATH}"
         ).strip()

@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import signal
 import time
 import uuid
@@ -15,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
+from .core.env import get_env
 from .llm_provider import close_shared_http_client
 from .orchestrator import DeliberationSession, PhaseExecutionError, SandboxUnavailableError
 from .persistence import PersistenceStore
@@ -43,7 +43,7 @@ return 0
 
 def get_worker_mode() -> Literal["inline", "external"]:
     """Return active background execution mode: `inline` (in-process) or `external` (worker queue)."""
-    raw = os.environ.get("VPI_WORKER_MODE", "").strip().lower()
+    raw = get_env("WORKER_MODE", "").strip().lower()
     if raw == "external":
         return "external"
     return "inline"

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from typing import Any, Protocol
 
+from .core.env import get_env
 from .orchestrator.session import TooManySubscribersError, get_max_sse_per_session
 from .schemas import WorldEvent
 
@@ -461,7 +461,7 @@ class PostgresNotifyPubSub:
 
 
 def get_redis_url() -> str:
-    return os.environ.get("VPI_REDIS_URL", "").strip()
+    return get_env("REDIS_URL", "").strip()
 
 
 def build_pubsub_from_env() -> EventPubSub | None:

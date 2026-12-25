@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..core.env import get_env
 from ..metrics import record_prover_run
 from ..schemas import ProverCheckResult, VerificationArtifact, VerificationStatus
 from .cadabra_prover import _resolve_cadabra_binary, run_cadabra_verification
@@ -166,9 +167,9 @@ def run_verification_suite(
 
 
 def get_max_concurrent_verifications() -> int:
-    """Return configured max concurrent verification suites (VPI_MAX_CONCURRENT_VERIFICATIONS)."""
-    raw = os.environ.get("VPI_MAX_CONCURRENT_VERIFICATIONS")
-    if raw is None or not raw.strip():
+    """Return configured max concurrent verification suites (ASC_MAX_CONCURRENT_VERIFICATIONS / VPI_MAX_CONCURRENT_VERIFICATIONS)."""
+    raw = get_env("MAX_CONCURRENT_VERIFICATIONS", "")
+    if not raw.strip():
         return DEFAULT_MAX_CONCURRENT_VERIFICATIONS
     try:
         parsed = int(raw.strip())

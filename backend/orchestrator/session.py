@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from ..budget import BudgetGuard, BudgetRecord, compute_budget_allocation
+from ..core.env import get_env
 from ..latex_extractor import PaperExtraction
 from ..lemma_graph import LemmaGraph
 from ..llm_provider import (
@@ -113,7 +114,7 @@ class TooManySubscribersError(RuntimeError):
 
 def get_max_sse_per_session() -> int:
     """Return configured max SSE subscribers per session."""
-    raw = os.environ.get("VPI_MAX_SSE_PER_SESSION", "")
+    raw = get_env("MAX_SSE_PER_SESSION", "")
     if not raw.strip():
         return DEFAULT_MAX_SSE_PER_SESSION
     try:
@@ -1388,7 +1389,7 @@ class DeliberationSession:
         )
         if artifact.status == "UNAVAILABLE":
             self._consecutive_sandbox_unavailable_count += 1
-            threshold = int(os.environ.get("VPI_SANDBOX_BREAKER_THRESHOLD", "3"))
+            threshold = int(get_env("SANDBOX_BREAKER_THRESHOLD", "3"))
             if self._consecutive_sandbox_unavailable_count >= threshold:
                 self._emit(
                     "verification_unavailable",
@@ -1654,11 +1655,11 @@ class DeliberationSession:
         if not self.llm.is_live_provider:
             return
         try:
-            max_consecutive = max(1, int(os.environ.get("VPI_LIVE_LLM_BREAKER_THRESHOLD", "3")))
+            max_consecutive = max(1, int(get_env("LIVE_LLM_BREAKER_THRESHOLD", "3")))
         except ValueError:
             max_consecutive = 3
         try:
-            max_fatal = max(1, int(os.environ.get("VPI_LIVE_LLM_FATAL_THRESHOLD", "2")))
+            max_fatal = max(1, int(get_env("LIVE_LLM_FATAL_THRESHOLD", "2")))
         except ValueError:
             max_fatal = 2
         if (

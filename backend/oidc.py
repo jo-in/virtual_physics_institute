@@ -31,7 +31,6 @@ import base64
 import hashlib
 import hmac
 import logging
-import os
 import re
 import secrets
 import time
@@ -42,6 +41,7 @@ from urllib.parse import quote_plus, urlencode, urlsplit
 import httpx
 import jwt
 
+from .core.env import get_env
 from .security import Principal, oidc_enabled
 
 logger = logging.getLogger(__name__)
@@ -106,14 +106,14 @@ def _require_secure_url(url: str, what: str) -> None:
 
 
 def _csv(name: str) -> frozenset[str]:
-    return frozenset(p.strip() for p in os.environ.get(name, "").split(",") if p.strip())
+    return frozenset(p.strip() for p in get_env(name, "").split(",") if p.strip())
 
 
 def load_oidc_config() -> OIDCConfig:
     """Read and validate the OIDC settings; raises `OIDCConfigError` when unusable."""
-    issuer = os.environ.get("VPI_OIDC_ISSUER", "").strip().rstrip("/")
-    client_id = os.environ.get("VPI_OIDC_CLIENT_ID", "").strip()
-    redirect_uri = os.environ.get("VPI_OIDC_REDIRECT_URI", "").strip()
+    issuer = get_env("OIDC_ISSUER", "").strip().rstrip("/")
+    client_id = get_env("OIDC_CLIENT_ID", "").strip()
+    redirect_uri = get_env("OIDC_REDIRECT_URI", "").strip()
     if not issuer:
         raise OIDCConfigError("VPI_OIDC_ISSUER is not set")
     if not client_id or not redirect_uri:
@@ -122,20 +122,20 @@ def load_oidc_config() -> OIDCConfig:
     _require_secure_url(redirect_uri, "VPI_OIDC_REDIRECT_URI")
     if urlsplit(redirect_uri).path != CALLBACK_PATH or urlsplit(redirect_uri).query:
         raise OIDCConfigError(f"VPI_OIDC_REDIRECT_URI must end with {CALLBACK_PATH} and have no query string")
-    scopes = tuple(s for s in re.split(r"[,\s]+", os.environ.get("VPI_OIDC_SCOPES", "").strip()) if s)
+    scopes = tuple(s for s in re.split(r"[,\s]+", get_env("OIDC_SCOPES", "").strip()) if s)
     scopes = scopes or ("openid", "profile", "email")
     if "openid" not in scopes:
         scopes = ("openid", *scopes)
     return OIDCConfig(
         issuer=issuer,
         client_id=client_id,
-        client_secret=os.environ.get("VPI_OIDC_CLIENT_SECRET", ""),
+        client_secret=get_env("OIDC_CLIENT_SECRET", ""),
         redirect_uri=redirect_uri,
         scopes=scopes,
-        user_id_claim=os.environ.get("VPI_OIDC_USER_ID_CLAIM", "").strip() or "sub",
-        groups_claim=os.environ.get("VPI_OIDC_GROUPS_CLAIM", "").strip() or "groups",
-        admin_groups=_csv("VPI_OIDC_ADMIN_GROUPS"),
-        allowed_groups=_csv("VPI_OIDC_ALLOWED_GROUPS"),
+        user_id_claim=get_env("OIDC_USER_ID_CLAIM", "").strip() or "sub",
+        groups_claim=get_env("OIDC_GROUPS_CLAIM", "").strip() or "groups",
+        admin_groups=_csv("OIDC_ADMIN_GROUPS"),
+        allowed_groups=_csv("OIDC_ALLOWED_GROUPS"),
     )
 
 
