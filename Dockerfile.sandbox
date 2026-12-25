@@ -1,14 +1,16 @@
 # Multi-stage hardened container image for vpi-sandbox service.
-# Uses Red Hat UBI minimal Python image pinned per IBM/Red Hat container security policy.
-ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-311-minimal:latest
+# Uses Red Hat UBI Python 3.11 image pinned by multi-arch OCI digest (aligned with Dockerfile).
+ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-311@sha256:a0bdb55576fc5b8d6704279307817828ef027e1065533ceba133fe9516003a6c
+
+FROM ghcr.io/astral-sh/uv:0.6.2@sha256:01ddc2a91588f1210396433c79c9f58848ad668ea05bda895f5a1a31f2e5b64f AS uv_bin
 
 FROM ${BASE_IMAGE} AS builder
 
-USER root
+USER 0
 WORKDIR /app
 
 # Copy static uv binary for locked dependency sync
-COPY --from=ghcr.io/astral-sh/uv:0.6.2 /uv /usr/local/bin/uv
+COPY --from=uv_bin /uv /usr/local/bin/uv
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-default-groups --no-install-project --only-group sandbox
@@ -16,16 +18,17 @@ RUN uv sync --frozen --no-default-groups --no-install-project --only-group sandb
 
 FROM ${BASE_IMAGE} AS sympy
 
-USER root
-RUN mkdir -p /work && chmod 755 /work && mkdir -p /app && chown -R 65532:65532 /app
+USER 0
+RUN mkdir -p /work && chmod 755 /work && mkdir -p /app && chown -R 0:0 /app
 
 WORKDIR /app
 
-COPY --from=builder --chown=65532:65532 /app/.venv /app/.venv
-COPY --chown=65532:65532 sandbox_service /app/sandbox_service
-COPY --chown=65532:65532 backend/provers /app/backend/provers
-COPY --chown=65532:65532 backend/schemas.py backend/metrics.py /app/backend/
-COPY --chown=65532:65532 sandbox_service/backend_init_stub.py /app/backend/__init__.py
+# Own /app as 0:0 (read-only to runtime UID 65532) so sandbox code cannot modify application files.
+COPY --from=builder --chown=0:0 /app/.venv /app/.venv
+COPY --chown=0:0 sandbox_service /app/sandbox_service
+COPY --chown=0:0 backend/provers /app/backend/provers
+COPY --chown=0:0 backend/schemas.py backend/metrics.py /app/backend/
+COPY --chown=0:0 sandbox_service/backend_init_stub.py /app/backend/__init__.py
 
 RUN rm -f /app/backend/provers/remote_client.py && chmod -R a+rX /app
 
@@ -36,6 +39,7 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     OPENBLAS_MAIN_FREE=1 \
+    VECLIB_MAXIMUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     OMP_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
@@ -50,6 +54,9 @@ USER 65532:65532
 WORKDIR /tmp
 EXPOSE 8091
 
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["python", "-m", "sandbox_service", "--healthcheck"]
+
 CMD ["python", "-m", "sandbox_service"]
 
 
@@ -61,7 +68,7 @@ ARG INSTALL_CADABRA2=0
 ARG ELAN_VERSION=4.0.0
 ARG ELAN_SHA256=""
 
-USER root
+USER 0
 # Pre-compile read-only PhysLean / Cadabra environment when target is full
 RUN mkdir -p /opt/physlean && chmod -R a+rX /opt/physlean
 

@@ -205,11 +205,21 @@ def _scrub_auth_token_from_result(result: ProverCheckResult) -> ProverCheckResul
     return result
 
 
-async def healthz_endpoint(_request: Request) -> Response:
-    """Unauthenticated health probe endpoint."""
+async def livez_endpoint(_request: Request) -> Response:
+    """Unauthenticated liveness probe: stays 200 during graceful drain so K8s won't kill in-flight work."""
+    return JSONResponse({"status": "alive"}, status_code=200)
+
+
+async def readyz_endpoint(_request: Request) -> Response:
+    """Unauthenticated readiness probe: flips to 503 immediately while draining."""
     if _DRAINING:
         return JSONResponse({"status": "draining"}, status_code=503)
     return JSONResponse({"status": "ok"}, status_code=200)
+
+
+async def healthz_endpoint(_request: Request) -> Response:
+    """Unauthenticated health probe endpoint (backward-compatible readiness alias)."""
+    return await readyz_endpoint(_request)
 
 
 def _check_auth(request: Request) -> bool:
@@ -380,6 +390,8 @@ async def verify_endpoint(request: Request) -> Response:
 def create_app() -> Starlette:
     """Create Starlette ASGI application for the main sandbox listener."""
     routes = [
+        Route("/livez", livez_endpoint, methods=["GET"]),
+        Route("/readyz", readyz_endpoint, methods=["GET"]),
         Route("/healthz", healthz_endpoint, methods=["GET"]),
         Route("/toolchains", toolchains_endpoint, methods=["GET"]),
         Route("/v1/verify", verify_endpoint, methods=["POST"]),
@@ -390,20 +402,24 @@ def create_app() -> Starlette:
 def create_health_app() -> Starlette:
     """Create Starlette ASGI application for loopback-only health listener."""
     routes = [
+        Route("/livez", livez_endpoint, methods=["GET"]),
+        Route("/readyz", readyz_endpoint, methods=["GET"]),
         Route("/healthz", healthz_endpoint, methods=["GET"]),
     ]
     return Starlette(routes=routes)
 
 
-def run_healthcheck_cli() -> int:
+def run_healthcheck_cli(path: str = "/healthz") -> int:
     """Execute CLI healthcheck testing loopback health endpoint and main TCP port."""
     health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
     main_port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
 
     # 1. Probe loopback health HTTP endpoint
     try:
-        url = f"http://127.0.0.1:{health_port}/healthz"
+        url = f"http://127.0.0.1:{health_port}{path}"
+        # Hardcoded loopback HTTP probe URL for local container/K8s healthchecks.
         req = urllib.request.Request(url, headers={"User-Agent": "vpi-sandbox-healthcheck"})  # nosec B310
+        # Hardcoded loopback HTTP probe URL for local container/K8s healthchecks.
         with urllib.request.urlopen(req, timeout=3.0) as resp:  # nosec B310
             if resp.status != 200:
                 print(f"Healthcheck HTTP failed with status {resp.status}", file=sys.stderr)

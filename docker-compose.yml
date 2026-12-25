@@ -1,8 +1,22 @@
 # Secrets are read from `.env` next to this file (copy `.env.example`; never commit `.env`).
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
+    init: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: "1.0"
+    pids_limit: 128
     networks:
       - vpi_net
     environment:
@@ -22,6 +36,17 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    read_only: true
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    mem_limit: 2g
+    cpus: "2.0"
+    pids_limit: 256
     networks:
       - vpi_net
       - vpi_sandbox_net
@@ -83,18 +108,22 @@ services:
       OPENAI_COMPATIBLE_MODEL: ${OPENAI_COMPATIBLE_MODEL:-}
 
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     restart: unless-stopped
     # Unprivileged: non-root user, read-only root filesystem, no capabilities. nginx listens on
     # 8080/8443 inside the container and writes only to the /tmp tmpfs.
     user: "101:101"
     read_only: true
+    init: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 128
     networks:
       vpi_net:
         ipv4_address: ${VPI_NGINX_IP:-172.28.0.10}

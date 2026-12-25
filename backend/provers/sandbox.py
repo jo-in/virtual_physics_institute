@@ -696,8 +696,7 @@ def _setup_sandbox():
         "sympy.printing.preview", "sympy.utilities.runtests", "sympy.interactive",
     })
     _always_blocked_submodules = frozenset({
-        "scipy.io", "scipy.datasets", "numpy.f2py",
-        "sympy.printing.preview", "sympy.utilities.runtests", "sympy.interactive",
+        "scipy.io", "scipy.datasets", "sympy.utilities.runtests",
     })
     _lazy_loader_suffixes = (
         "scipy/__init__.py", "scipy\\__init__.py",
@@ -886,6 +885,26 @@ def _setup_sandbox():
             return eval(compile(parsed, "<string-eval>", "eval"), eval_globals, safe_locals)
 
         _sp_parser.eval_expr = _guarded_eval_expr
+
+        def _blocked_sympy_helper(*_a, **_kw):
+            raise PermissionError("sandbox: blocked sympy helper")
+
+        for _mod_name, _attrs in (
+            ("sympy", ("preview", "init_session", "init_printing", "test", "doctest")),
+            ("sympy.printing", ("preview",)),
+            ("sympy.printing.preview", ("preview",)),
+            ("sympy.interactive", ("init_session", "init_printing")),
+            ("sympy.interactive.session", ("init_session",)),
+            ("sympy.interactive.printing", ("init_printing",)),
+        ):
+            _mobj = _sys.modules.get(_mod_name)
+            if _mobj is not None:
+                for _attr in _attrs:
+                    if hasattr(_mobj, _attr):
+                        try:
+                            setattr(_mobj, _attr, _blocked_sympy_helper)
+                        except Exception:
+                            pass
 
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level != 0:

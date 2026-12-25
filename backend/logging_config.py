@@ -151,6 +151,11 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+def _escape_log_newlines(text: str) -> str:
+    """Escape CR/LF so untrusted values cannot forge fake lines in plain-text logs."""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 class TextLogFormatter(logging.Formatter):
     """Human-readable log formatter carrying correlation context and redacted secrets."""
 
@@ -160,17 +165,21 @@ class TextLogFormatter(logging.Formatter):
         sess_id = getattr(record, "session_id", None) or session_id_var.get()
         ctx_parts: list[str] = []
         if req_id:
-            ctx_parts.append(f"req={req_id}")
+            ctx_parts.append(f"req={_escape_log_newlines(str(req_id))}")
         if sess_id:
-            ctx_parts.append(f"sess={sess_id}")
+            ctx_parts.append(f"sess={_escape_log_newlines(str(sess_id))}")
         ctx = f" [{' '.join(ctx_parts)}]" if ctx_parts else ""
         extras = _extract_safe_extras(record)
         extra_str = ""
         if extras:
-            extra_str = " | " + " ".join(f"{k}={v}" for k, v in extras.items())
-        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {redact_text(record.getMessage())}{extra_str}"
+            extra_str = " | " + " ".join(
+                f"{_escape_log_newlines(str(k))}={_escape_log_newlines(str(v))}"
+                for k, v in extras.items()
+            )
+        msg = _escape_log_newlines(redact_text(record.getMessage()))
+        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {msg}{extra_str}"
         if record.exc_info:
-            line += "\n" + redact_text(self.formatException(record.exc_info))
+            line += "\n" + redact_text(self.formatException(record.exc_info)).replace("\r", "\\r")
         return line
 
 

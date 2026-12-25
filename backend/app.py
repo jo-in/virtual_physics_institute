@@ -1190,12 +1190,12 @@ async def test_llm_endpoint(
 @api.get("/api/storage")
 async def get_storage(principal: CurrentPrincipal) -> dict[str, Any]:
     owner_filter = None if principal.is_admin else principal.user_id
-    saved_sessions = await asyncio.to_thread(
-        STORE.list_sessions, limit=100, owner_id=owner_filter
+    saved_count = await asyncio.to_thread(
+        STORE.count_sessions, owner_id=owner_filter
     )
     return {
         "storage": _safe_storage_summary(principal),
-        "saved_sessions_count": len(saved_sessions),
+        "saved_sessions_count": saved_count,
     }
 
 
@@ -1227,9 +1227,17 @@ async def create_session(
     )
     if req.project_id and project is None:
         raise HTTPException(status_code=404, detail="Project not found")
+    active_roster = None
     if project is not None and project.requires_live_llm:
+        active_roster = (
+            await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
+            if STORE
+            else DEFAULT_ROSTER
+        )
+        active_agent_ids = {a.agent_id for a in active_roster}
         has_live_override = any(
-            cfg.provider != "benchmark" for cfg in (req.agent_llm_overrides or {}).values()
+            agent_id in active_agent_ids and cfg.provider != "benchmark"
+            for agent_id, cfg in (req.agent_llm_overrides or {}).items()
         )
         if (
             req.llm_config.provider == "benchmark"
@@ -1247,11 +1255,12 @@ async def create_session(
         # Fail fast, before a session is built and persisted. The inline path re-checks right
         # before starting the task, because building the session yields to other requests.
         if get_worker_mode() == "external":
-            active_roster = (
-                await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
-                if STORE
-                else DEFAULT_ROSTER
-            )
+            if active_roster is None:
+                active_roster = (
+                    await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
+                    if STORE
+                    else DEFAULT_ROSTER
+                )
             preview_configs = resolve_agent_llm_configs(
                 req.llm_config,
                 req.decorrelation_preset,
@@ -1670,6 +1679,8 @@ async def stream_session_events(
                         if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
                             break
                     except TimeoutError:
+                        if await request.is_disconnected():
+                            break
                         yield ": keep-alive\n\n"
                         rec = await asyncio.to_thread(STORE.load_session_record, session_id)
                         if rec and (
@@ -1717,6 +1728,8 @@ async def stream_session_events(
                     if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
                         break
                 except TimeoutError:
+                    if await request.is_disconnected():
+                        break
                     yield ": keep-alive\n\n"
                     if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
                         break

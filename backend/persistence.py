@@ -925,6 +925,30 @@ class PersistenceStore:
                 return None
             return self._row_to_session_dict(row)
 
+    def count_sessions(
+        self,
+        *,
+        owner_id: str | None = None,
+        project_id: str | None = None,
+    ) -> int:
+        # Only fixed clause fragments are concatenated; every value is a bound parameter.
+        clauses: list[str] = []
+        params: list[Any] = []
+        if owner_id is not None:
+            clauses.append("owner_id = ?")
+            params.append(owner_id)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        # Only fixed clause fragments are interpolated; all filter values are bound parameters.
+        sql = self._q(f"SELECT COUNT(*) FROM vpi_sessions {where}")  # nosec B608
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+
     def list_sessions(
         self,
         limit: int = 30,

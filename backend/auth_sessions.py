@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import secrets
 from dataclasses import dataclass
@@ -47,7 +48,7 @@ def _float_env(name: str, default: float) -> float:
     except ValueError:
         logger.warning("Invalid %s; using default %s", name, default)
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def session_max_age() -> timedelta:
