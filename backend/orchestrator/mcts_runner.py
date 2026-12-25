@@ -15,11 +15,12 @@ from ..payloads import (
     MCTSScorePayload,
     coerce_payload,
 )
-from ..schemas import MCTSNodeCheckpoint, PhaseId, ZoneId
+from ..provers.coupling import apply_verification_strength
+from ..schemas import MCTSNodeCheckpoint, PhaseId, VerificationArtifact, ZoneId
 from .prompts import build_mcts_expansion_prompt, build_mcts_fork_prompt
 
 if TYPE_CHECKING:
-    from ..schemas import Proposal, VerificationArtifact
+    from ..schemas import Proposal
     from .session import DeliberationSession
 
 
@@ -64,9 +65,9 @@ def checkpoint_fallback_template(
         "steps": list(src.get("steps") or []),
         "limiting_cases": list(src.get("limiting_cases") or []),
         "falsifiable_prediction": src.get("falsifiable_prediction", ""),
-        "sympy_code": verif.get("code", ""),
-        "cadabra_code": verif.get("cadabra_code", ""),
-        "lean4_code": verif.get("lean4_code", ""),
+        "sympy_code": "" if session.llm.is_live_provider else verif.get("code", ""),
+        "cadabra_code": "" if session.llm.is_live_provider else verif.get("cadabra_code", ""),
+        "lean4_code": "" if session.llm.is_live_provider else verif.get("lean4_code", ""),
         "_from_parent_snapshot": True,
     }
 
@@ -155,12 +156,14 @@ async def _score_verified_branch(
 async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
     """Run remaining configured automated UCT MCTS rollouts before Phase 5 synthesis."""
     created = 0
+    incremented_gen = False
     while session._can_run_more_mcts_rollouts():
-        if created == 0:
+        if created == 0 and session.generation < session.max_generations:
             session.generation += 1
+            incremented_gen = True
         node = await execute_single_mcts_rollout(session)
         if node is None:
-            if created == 0:
+            if created == 0 and incremented_gen:
                 session.generation = max(1, session.generation - 1)
             break
         created += 1
@@ -304,7 +307,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         0,
         None,
     )
-    child_prop.verification = verif
+    child_prop.verification = apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
     verif = child_prop.verification
     session.mcts_rollouts_completed += 1
@@ -323,6 +326,18 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
             purpose=f"MCTS Rollout #{r_idx} Branch Value Simulation",
             min_remaining=3,
         )
+    elif verif.status == "WARNING":
+        child_prop.pruned = False
+        child_prop.referee_gate_penalty = 1.0
+        scored = await _score_verified_branch(
+            session,
+            child_prop,
+            verif,
+            default_score=6.5,
+            purpose=f"MCTS Rollout #{r_idx} Branch Value Simulation",
+            min_remaining=3,
+        )
+        child_prop.average_score = round(max(0.0, scored - 1.0), 2)
     elif verif.status == "UNAVAILABLE":
         child_prop.pruned = False
         child_prop.referee_gate_penalty = 0.0
@@ -484,7 +499,9 @@ async def fork_from_checkpoint(
                     0,
                     None,
                 )
-                fork_prop.verification = verif
+                fork_prop.verification = apply_verification_strength(
+                    verif, fork_prop.core_ansatz_latex
+                )
                 await session._apply_constraint_spec_check(fork_prop)
                 verif = fork_prop.verification
                 if verif.status == "VERIFIED":
@@ -495,9 +512,20 @@ async def fork_from_checkpoint(
                         default_score=7.5,
                         purpose=f"Manual Fork {pid} Branch Value Simulation",
                     )
+                elif verif.status == "WARNING":
+                    fork_prop.referee_gate_penalty = 1.0
+                    scored = await _score_verified_branch(
+                        session,
+                        fork_prop,
+                        verif,
+                        default_score=6.5,
+                        purpose=f"Manual Fork {pid} Branch Value Simulation",
+                    )
+                    fork_prop.average_score = round(max(0.0, scored - 1.0), 2)
                 elif verif.status == "UNAVAILABLE":
                     fork_prop.average_score = 6.0
                 else:
+                    fork_prop.referee_gate_penalty = 3.5
                     fork_prop.average_score = 2.5
                 fork_prop.pruned = verif.status == "FAILED"
 
@@ -607,14 +635,40 @@ async def _execute_lemma_repair_rollout(
         {"lemma": target_node.model_dump(), "lemma_graph": graph.model_dump()},
     )
 
-    composed_code = graph.compose_final_proposal_code()
-    verif = await session._run_verification(composed_code, "", "", None, 0, None)
     from ..schemas import DerivationStep, Proposal
 
     order = graph.topological_order()
     verified_nodes = [
         graph.nodes[k] for k in order if graph.nodes[k].verification_status == "VERIFIED"
     ]
+    unverified_ids = [
+        k for k in order if graph.nodes[k].verification_status != "VERIFIED"
+    ]
+    all_verified = (
+        target_node.verification_status == "VERIFIED"
+        and bool(order)
+        and not unverified_ids
+    )
+    core_ansatz_latex = verified_nodes[-1].latex if verified_nodes else target_node.latex
+    if all_verified:
+        composed_code = graph.compose_final_proposal_code(require_all_verified=True)
+        verif = await session._run_verification(composed_code, "", "", None, 0, None)
+        verif = apply_verification_strength(verif, core_ansatz_latex)
+    else:
+        verif = VerificationArtifact(
+            code="",
+            status=(
+                "UNAVAILABLE"
+                if target_node.verification_status == "UNAVAILABLE"
+                else "FAILED"
+            ),
+            trust_level="UNVERIFIED",
+            stderr=(
+                target_node.stderr
+                or f"Incomplete lemma DAG: unverified lemmas remain ({', '.join(unverified_ids)})."
+            ),
+        )
+
     steps = [
         DerivationStep(
             step_number=i,
@@ -625,7 +679,11 @@ async def _execute_lemma_repair_rollout(
     ]
     child_prop = Proposal(
         proposal_id=pid,
-        title=f"MCTS Lemma-Repaired DAG ({lid} rescued)",
+        title=(
+            f"MCTS Lemma-Repaired DAG ({lid} rescued)"
+            if target_node.verification_status == "VERIFIED"
+            else f"MCTS Lemma-Repair Attempt ({lid} incomplete)"
+        ),
         author_id=author_id,
         author_name=author.profile.name,
         is_wildcard_scholar=author.profile.is_scholar,
@@ -633,23 +691,41 @@ async def _execute_lemma_repair_rollout(
         methodology_track="lemma_dag",
         physical_regime=graph.conventions.units or "Verified Lemma DAG",
         assumptions=[f"{k}: {v}" for k, v in graph.conventions.conventions.items()],
-        core_ansatz_latex=(verified_nodes[-1].latex if verified_nodes else target_node.latex),
+        core_ansatz_latex=core_ansatz_latex,
         steps=steps,
         limiting_cases=[n.title for n in verified_nodes],
         falsifiable_prediction=(verified_nodes[-1].statement if verified_nodes else target_node.statement),
         verification=verif,
-        pruned=(verif.status == "FAILED"),
     )
-    await session._apply_constraint_spec_check(child_prop)
-    if child_prop.verification.status == "VERIFIED":
+    if child_prop.verification.status in ("VERIFIED", "WARNING"):
+        await session._apply_constraint_spec_check(child_prop)
+    verif = child_prop.verification
+    child_prop.pruned = verif.status == "FAILED"
+    if verif.status == "VERIFIED":
         child_prop.average_score = await _score_verified_branch(
             session,
             child_prop,
-            child_prop.verification,
+            verif,
             default_score=8.8,
             purpose=f"MCTS Lemma Repair #{r_idx} Scoring",
             min_remaining=1,
         )
+    elif verif.status == "WARNING":
+        child_prop.referee_gate_penalty = 1.0
+        scored = await _score_verified_branch(
+            session,
+            child_prop,
+            verif,
+            default_score=7.0,
+            purpose=f"MCTS Lemma Repair #{r_idx} Scoring",
+            min_remaining=1,
+        )
+        child_prop.average_score = round(max(0.0, scored - 1.0), 2)
+    elif verif.status == "UNAVAILABLE":
+        child_prop.average_score = 6.0
+    else:
+        child_prop.referee_gate_penalty = 3.5
+        child_prop.average_score = 2.5
 
     session.proposals.append(child_prop)
     session.mcts_rollouts_completed += 1

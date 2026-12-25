@@ -40,6 +40,7 @@ services:
       VPI_ENABLE_DOCS: ${VPI_ENABLE_DOCS:-0}
       VPI_TRUST_PROXY_HEADERS: ${VPI_TRUST_PROXY_HEADERS:-1}
       # Only the nginx service (fixed address on vpi_net) may set X-Forwarded-* headers.
+      VPI_TRUSTED_PROXIES: ${VPI_TRUSTED_PROXIES:-${VPI_NGINX_IP:-172.28.0.10}}
       VPI_FORWARDED_ALLOW_IPS: ${VPI_FORWARDED_ALLOW_IPS:-${VPI_NGINX_IP:-172.28.0.10}}
       # nginx terminates TLS, so cookies are always Secure and HSTS is always sent.
       VPI_COOKIE_SECURE: ${VPI_COOKIE_SECURE:-true}

@@ -297,7 +297,9 @@ async def test_d4_custom_live_mcts_and_fork_abort_on_failure_and_use_parent_snap
     assert fork_node.node_id == "N-FORK-1"
     fork_prop = next(p for p in session.proposals if p.proposal_id == "P-FORK-1")
     assert fork_prop.physical_regime == "3+1D QED between PEC parallel plates"
-    assert fork_prop.verification.status == "VERIFIED"
+    # P1-33: Live forks must never inherit parent sympy_code when the LLM omits it.
+    assert fork_prop.verification.code == ""
+    assert fork_prop.verification.status == "FAILED"
 
     serialized = json.dumps(fork_prop.model_dump())
     for forbidden in ("k-string", "Douglas-Shenker", "Casimir-Sine", "Page curve", "Bekenstein"):

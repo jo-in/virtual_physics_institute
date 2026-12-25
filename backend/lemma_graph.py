@@ -16,7 +16,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .orchestrator.prompts import NO_FORMAT_INSTRUCTION, scratchpad_instruction
 from .provers.sandbox import UnsafeVerificationCodeError, validate_verification_ast
 from .provers.suite import get_verification_semaphore
 from .provers.sympy_prover import run_sympy_check
@@ -262,9 +261,22 @@ class LemmaGraph(BaseModel):
         validate_verification_ast(script, require_assertion=False)
         return script
 
-    def compose_final_proposal_code(self) -> str:
-        """Concatenate all VERIFIED lemmas in topological order, keeping terminal assertions."""
+    def compose_final_proposal_code(self, *, require_all_verified: bool = True) -> str:
+        """Concatenate VERIFIED lemmas in topological order, keeping terminal assertions.
+
+        When `require_all_verified` is True (default), returns an empty string if any lemma
+        in the DAG is not VERIFIED or has empty verification code so incomplete DAGs cannot
+        produce a passing composite script.
+        """
         topo = self.topological_order()
+        if not topo:
+            return ""
+        if require_all_verified and not all(
+            self.nodes[lid].verification_status == "VERIFIED"
+            and bool(self.nodes[lid].sympy_code.strip())
+            for lid in topo
+        ):
+            return ""
         verified_ids = [
             lid
             for lid in topo
@@ -299,6 +311,8 @@ def build_lemma_plan_prompt(
     constraint_spec_contract: str = "",
 ) -> str:
     """Build user prompt asking the planner LLM for a ConventionRegistry and 2-8 lemma DAG."""
+    from .orchestrator.prompts import NO_FORMAT_INSTRUCTION
+
     arxiv_constraints = [f"{p.arxiv_id}: {p.constraint_text}" for p in papers]
     spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
     return (
@@ -338,6 +352,8 @@ def build_lemma_prove_prompt(
     max_scratchpad_turns: int = 0,
 ) -> str:
     """Build user prompt asking an agent to prove a single lemma in bounded context."""
+    from .orchestrator.prompts import NO_FORMAT_INSTRUCTION, scratchpad_instruction
+
     export_instruction = ""
     if node.exported_expr_name.strip():
         export_instruction = (

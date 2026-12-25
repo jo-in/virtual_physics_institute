@@ -7,12 +7,14 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
+from .llm_provider import close_shared_http_client
 from .orchestrator import DeliberationSession, PhaseExecutionError, SandboxUnavailableError
 from .persistence import PersistenceStore
 from .provers.remote_client import close_remote_sandbox_client
@@ -175,8 +177,19 @@ class RedisSessionLock:
         if self._client is None:
             import redis.asyncio as aioredis
 
-            self._client = aioredis.from_url(self._url)
+            self._client = aioredis.from_url(
+                self._url,
+                socket_connect_timeout=5.0,
+                socket_timeout=10.0,
+            )
         return self._client
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+            self._unlock_script = None
+            self._renew_script = None
 
     async def acquire(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
         ok = await self._redis().set(
@@ -219,15 +232,32 @@ class PostgresAdvisoryLock:
 
         key = session_advisory_lock_key(session_id)
         conn = await psycopg.AsyncConnection.connect(self._dsn, autocommit=True)
-        row = await (await conn.execute("SELECT pg_try_advisory_lock(%s)", (key,))).fetchone()
-        if row and bool(row[0]):
-            self._conns[(session_id, owner)] = conn
-            return True
+        try:
+            row = await (await conn.execute("SELECT pg_try_advisory_lock(%s)", (key,))).fetchone()
+            if row and bool(row[0]):
+                self._conns[(session_id, owner)] = conn
+                return True
+        except Exception:
+            await conn.close()
+            raise
         await conn.close()
         return False
 
     async def renew(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
-        return (session_id, owner) in self._conns
+        conn = self._conns.get((session_id, owner))
+        if conn is None or getattr(conn, "closed", False):
+            self._conns.pop((session_id, owner), None)
+            return False
+        try:
+            await conn.execute("SELECT 1")
+            return True
+        except Exception:  # noqa: BLE001
+            self._conns.pop((session_id, owner), None)
+            try:
+                await conn.close()
+            except Exception:  # noqa: BLE001
+                logger.debug("Error closing dead PostgreSQL advisory lock connection", exc_info=True)
+            return False
 
     async def release(self, session_id: str, owner: str) -> None:
         conn = self._conns.pop((session_id, owner), None)
@@ -248,7 +278,7 @@ class PostgresAdvisoryLock:
             row = await (
                 await conn.execute(
                     "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
-                    "AND objsubid = 1 AND classid = %s AND objid = %s)",
+                    "AND objsubid = 1 AND classid = %s::bigint::oid AND objid = %s::bigint::oid)",
                     (classid, objid),
                 )
             ).fetchone()
@@ -260,18 +290,25 @@ class InMemoryJobQueue:
 
     def __init__(self) -> None:
         self._q: asyncio.Queue[DeliberationJob] = asyncio.Queue()
+        self._queued_sessions: set[str] = set()
         self._cancelled: set[str] = set()
 
     async def enqueue(self, job: DeliberationJob) -> None:
+        if job.session_id in self._queued_sessions:
+            return
+        self._queued_sessions.add(job.session_id)
         await self._q.put(job)
 
     async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None:
         try:
-            return await asyncio.wait_for(self._q.get(), timeout=timeout_seconds)
+            job = await asyncio.wait_for(self._q.get(), timeout=timeout_seconds)
+            self._queued_sessions.discard(job.session_id)
+            return job
         except TimeoutError:
             return None
 
     async def ack(self, job: DeliberationJob) -> None:
+        self._queued_sessions.discard(job.session_id)
         return None
 
     async def mark_cancelled(self, session_id: str) -> None:
@@ -292,35 +329,62 @@ class RedisJobQueue:
 
     QUEUE_KEY = "vpi:jobs:deliberation"
     PROCESSING_KEY = "vpi:jobs:deliberation:processing"
+    QUEUED_SET_KEY = "vpi:jobs:deliberation:queued"
 
     def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
         self._url = (redis_url or "").strip() or get_redis_url()
         self._client = client
+        self._raw_inflight: dict[str, bytes | str] = {}
 
     def _redis(self) -> Any:
         if self._client is None:
             import redis.asyncio as aioredis
 
-            self._client = aioredis.from_url(self._url)
+            self._client = aioredis.from_url(
+                self._url,
+                socket_connect_timeout=5.0,
+                socket_timeout=15.0,
+            )
         return self._client
 
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
     async def enqueue(self, job: DeliberationJob) -> None:
-        await self._redis().rpush(self.QUEUE_KEY, job.to_json())
+        client = self._redis()
+        added = await client.sadd(self.QUEUED_SET_KEY, job.session_id)
+        if not added:
+            return
+        await client.rpush(self.QUEUE_KEY, job.to_json())
 
     async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None:
-        raw = await self._redis().blmove(
+        client = self._redis()
+        raw = await client.blmove(
             self.QUEUE_KEY,
             self.PROCESSING_KEY,
-            timeout=max(1, int(timeout_seconds)),
+            timeout=max(1, min(10, int(timeout_seconds))),
             src="LEFT",
             dest="RIGHT",
         )
         if not raw:
             return None
-        return DeliberationJob.from_json(raw)
+        try:
+            job = DeliberationJob.from_json(raw)
+        except (ValueError, KeyError, TypeError):
+            logger.error("Discarding malformed/poison job from Redis queue", exc_info=True)
+            await client.lrem(self.PROCESSING_KEY, 1, raw)
+            return None
+        await client.srem(self.QUEUED_SET_KEY, job.session_id)
+        self._raw_inflight[job.job_id] = raw
+        return job
 
     async def ack(self, job: DeliberationJob) -> None:
-        await self._redis().lrem(self.PROCESSING_KEY, 1, job.to_json())
+        raw = self._raw_inflight.pop(job.job_id, job.to_json())
+        client = self._redis()
+        await client.lrem(self.PROCESSING_KEY, 1, raw)
+        await client.srem(self.QUEUED_SET_KEY, job.session_id)
 
     async def requeue_inflight(self) -> int:
         client = self._redis()
@@ -364,6 +428,15 @@ class DeliberationWorker:
         self.pubsub = pubsub
         self.lock_ttl_seconds = lock_ttl_seconds
         self.pace_seconds = pace_seconds
+        self._locked_requeues: dict[str, int] = {}
+
+    @staticmethod
+    async def _mark_failed_async(session: Any, reason: str) -> None:
+        if isinstance(session, DeliberationSession):
+            session.mark_failed(reason, flush=False)
+            await session._flush_persistence()
+        else:
+            session.mark_failed(reason)
 
     async def execute_session_job(
         self, session_id: str
@@ -378,23 +451,65 @@ class DeliberationWorker:
             return "locked"
 
         interval = max(0.05, self.lock_ttl_seconds / 3.0)
+        cancel_poll_interval = max(0.05, min(1.0, interval))
+        lock_lost = asyncio.Event()
+        cancelled_mid_phase = asyncio.Event()
+        active_phase_task: asyncio.Task[Any] | None = None
 
         async def _heartbeat() -> None:
+            consecutive_errors = 0
             while True:
                 await asyncio.sleep(interval)
                 try:
-                    await self.lock.renew(session_id, owner, ttl_seconds=self.lock_ttl_seconds)
+                    ok = await self.lock.renew(
+                        session_id, owner, ttl_seconds=self.lock_ttl_seconds
+                    )
+                    consecutive_errors = 0
+                    if not ok:
+                        logger.error(
+                            "Lost distributed session lock ownership; aborting execution",
+                            extra={"session_id": session_id},
+                        )
+                        lock_lost.set()
+                        if active_phase_task is not None and not active_phase_task.done():
+                            active_phase_task.cancel()
+                        return
                 except Exception:  # noqa: BLE001
+                    consecutive_errors += 1
                     logger.warning(
-                        "Failed to renew session lock",
+                        "Failed to renew session lock (%d consecutive)",
+                        consecutive_errors,
+                        extra={"session_id": session_id},
+                        exc_info=True,
+                    )
+                    if consecutive_errors >= 2:
+                        lock_lost.set()
+                        if active_phase_task is not None and not active_phase_task.done():
+                            active_phase_task.cancel()
+                        return
+
+        async def _cancel_watcher() -> None:
+            while True:
+                await asyncio.sleep(cancel_poll_interval)
+                try:
+                    if await self.queue.is_cancelled(session_id):
+                        cancelled_mid_phase.set()
+                        if active_phase_task is not None and not active_phase_task.done():
+                            active_phase_task.cancel()
+                        return
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "Cancel poll failed in worker",
                         extra={"session_id": session_id},
                         exc_info=True,
                     )
 
         heartbeat_task = asyncio.create_task(_heartbeat())
+        cancel_watch_task = asyncio.create_task(_cancel_watcher())
         try:
             publisher = self.pubsub.publish_sync if self.pubsub is not None else None
-            session = DeliberationSession.restore_from_store(
+            session = await asyncio.to_thread(
+                DeliberationSession.restore_from_store,
                 session_id=session_id,
                 store=self.store,
                 pace_seconds=self.pace_seconds,
@@ -406,12 +521,27 @@ class DeliberationWorker:
             session.failure_reason = None
             try:
                 while session.phase != PhaseId.COMPLETED:
-                    if await self.queue.is_cancelled(session_id):
+                    if lock_lost.is_set():
+                        return "locked"
+                    if cancelled_mid_phase.is_set() or await self.queue.is_cancelled(session_id):
                         session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
                         await session._flush_persistence()
                         await self.queue.clear_cancelled(session_id)
                         return "cancelled"
-                    await session.advance_one_phase()
+                    active_phase_task = asyncio.create_task(session.advance_one_phase())
+                    try:
+                        await active_phase_task
+                    except asyncio.CancelledError:
+                        if lock_lost.is_set():
+                            return "locked"
+                        if cancelled_mid_phase.is_set():
+                            session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
+                            await session._flush_persistence()
+                            await self.queue.clear_cancelled(session_id)
+                            return "cancelled"
+                        raise
+                    finally:
+                        active_phase_task = None
                     if self.pace_seconds > 0:
                         await asyncio.sleep(self.pace_seconds)
                 return "completed"
@@ -421,8 +551,9 @@ class DeliberationWorker:
                     extra={"session_id": session_id},
                     exc_info=exc,
                 )
-                session.mark_failed(
-                    "Verification sandbox unavailable; resume this session when it is restored."
+                await self._mark_failed_async(
+                    session,
+                    "Verification sandbox unavailable; resume this session when it is restored.",
                 )
                 return "failed"
             except PhaseExecutionError as exc:
@@ -431,18 +562,19 @@ class DeliberationWorker:
                     extra={"session_id": session_id},
                     exc_info=exc,
                 )
-                session.mark_failed(str(exc))
+                await self._mark_failed_async(session, str(exc))
                 return "failed"
             except Exception as exc:  # noqa: BLE001
                 logger.error("Worker session job failed", extra={"session_id": session_id}, exc_info=exc)
-                session.mark_failed("An internal error stopped this session. See server logs.")
+                await self._mark_failed_async(
+                    session,
+                    "An internal error stopped this session. See server logs.",
+                )
                 return "failed"
         finally:
             heartbeat_task.cancel()
-            try:
-                await heartbeat_task
-            except asyncio.CancelledError:
-                pass
+            cancel_watch_task.cancel()
+            await asyncio.gather(heartbeat_task, cancel_watch_task, return_exceptions=True)
             await self.lock.release(session_id, owner)
 
     async def process_one(self, timeout_seconds: float = 0.5) -> str | None:
@@ -450,15 +582,40 @@ class DeliberationWorker:
         job = await self.queue.dequeue(timeout_seconds=timeout_seconds)
         if job is None:
             return None
+        outcome: str | None = None
         try:
-            return await self.execute_session_job(job.session_id)
+            outcome = await self.execute_session_job(job.session_id)
+            return outcome
         finally:
             await self.queue.ack(job)
+            if outcome == "locked":
+                attempts = self._locked_requeues.get(job.session_id, 0)
+                if attempts < 3 and not await self.queue.is_cancelled(job.session_id):
+                    self._locked_requeues[job.session_id] = attempts + 1
+                    await asyncio.sleep(min(1.0, 0.2 * (attempts + 1)))
+                    await self.queue.enqueue(job)
+                else:
+                    self._locked_requeues.pop(job.session_id, None)
+            else:
+                self._locked_requeues.pop(job.session_id, None)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Continuously process queued jobs until `stop_event` is set."""
+        """Continuously process queued jobs until `stop_event` is set, with transient error backoff."""
+        backoff = 0.5
         while stop_event is None or not stop_event.is_set():
-            await self.process_one(timeout_seconds=0.5)
+            try:
+                await self.process_one(timeout_seconds=0.5)
+                backoff = 0.5
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.error(
+                    "Worker loop error; retrying in %.1fs",
+                    backoff,
+                    exc_info=True,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(10.0, backoff * 2.0)
 
 
 async def run_session_job(ctx: dict[str, Any], session_id: str) -> str:
@@ -473,10 +630,45 @@ async def run_session_job(ctx: dict[str, Any], session_id: str) -> str:
     return await worker.execute_session_job(session_id)
 
 
+async def _arq_on_startup(ctx: dict[str, Any]) -> None:
+    validate_verifier_settings()
+    redis_url = get_redis_url()
+    ctx["store"] = PersistenceStore()
+    ctx["queue"] = RedisJobQueue(redis_url=redis_url) if redis_url else InMemoryJobQueue()
+    ctx["lock"] = RedisSessionLock(redis_url=redis_url) if redis_url else InMemorySessionLock()
+    ctx["pubsub"] = build_pubsub_from_env()
+
+
+async def _arq_on_shutdown(ctx: dict[str, Any]) -> None:
+    for key in ("pubsub", "queue", "lock"):
+        backend = ctx.get(key)
+        close_fn = getattr(backend, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:  # noqa: BLE001
+                logger.debug("Error closing ARQ %s backend", key, exc_info=True)
+    try:
+        await close_shared_http_client()
+    except Exception:  # noqa: BLE001
+        logger.debug("Error closing shared HTTP client in ARQ shutdown", exc_info=True)
+    try:
+        close_remote_sandbox_client()
+    except Exception:  # noqa: BLE001
+        logger.debug("Error closing remote sandbox client in ARQ shutdown", exc_info=True)
+    store = ctx.get("store")
+    if store is not None:
+        store.close()
+
+
 class WorkerSettings:
     """ARQ worker configuration (`arq backend.worker.WorkerSettings`)."""
 
     functions = [run_session_job]
+    on_startup = _arq_on_startup
+    on_shutdown = _arq_on_shutdown
 
 
 async def _run_cli_worker() -> None:  # pragma: no cover - CLI entrypoint
@@ -486,17 +678,32 @@ async def _run_cli_worker() -> None:  # pragma: no cover - CLI entrypoint
     if not redis_url:
         raise RuntimeError("VPI_REDIS_URL must be set to run the standalone worker.")
     pubsub = build_pubsub_from_env()
+    queue = RedisJobQueue(redis_url=redis_url)
+    lock = RedisSessionLock(redis_url=redis_url)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
     worker = DeliberationWorker(
         store=store,
-        queue=RedisJobQueue(redis_url=redis_url),
-        lock=RedisSessionLock(redis_url=redis_url),
+        queue=queue,
+        lock=lock,
         pubsub=pubsub,
     )
     try:
-        await worker.run_forever()
+        await worker.run_forever(stop_event=stop_event)
     finally:
         if pubsub is not None:
             await pubsub.close()
+        await queue.close()
+        await lock.close()
+        try:
+            await close_shared_http_client()
+        except Exception:  # noqa: BLE001
+            logger.debug("Failed to close shared HTTP client on worker exit", exc_info=True)
         try:
             close_remote_sandbox_client()
         except Exception:  # noqa: BLE001

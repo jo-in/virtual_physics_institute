@@ -488,7 +488,7 @@ def list_eval_cases(
 ) -> list[EvalCase]:
     """Return requested benchmark cases in order, optionally filtered by `tier`."""
     if case_ids is not None:
-        cases = [get_eval_case(cid) for cid in case_ids]
+        cases = [get_eval_case(cid) for cid in dict.fromkeys(case_ids)]
     else:
         cases = list(EVAL_CASES.values())
 

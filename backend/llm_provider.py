@@ -63,6 +63,7 @@ class _CallOptions:
     schema_name: str = "vpi_response"
     max_tokens_override: int | None = None
     timeout_override: float | None = None
+    use_delimited: bool = False
 
 
 _CALL_OPTIONS_VAR: ContextVar[_CallOptions | None] = ContextVar(
@@ -147,6 +148,35 @@ def _anthropic_model_profile(model: str) -> _AnthropicModelProfile:
         supports_output_config_format=False,
         default_max_tokens=min(8192, default_max),
     )
+
+
+def _max_output_tokens_ceiling(provider: str, model: str) -> int:
+    """Return a safe upper bound on output tokens for truncation retries per provider/model."""
+    m = (model or "").strip().lower()
+    downstream = m.split("/")[-1]
+    if provider == "anthropic":
+        return 8192 if _anthropic_model_profile(m).thinking_mode == "none" else 32768
+    if provider == "openai":
+        if _is_openai_o_series(m) or m.startswith(("gpt-5", "gpt-4.1")):
+            return 32768
+        if "gpt-4o" in m:
+            return 16384
+        if m.startswith(("gpt-4-turbo", "gpt-3.5")):
+            return 4096
+        return 16384
+    if provider == "deepseek":
+        return 32768 if "reasoner" in m else 8192
+    if provider == "gemini":
+        return 32768 if ("2.5" in m or "3" in m) else 8192
+    if provider == "ollama":
+        return 16384
+    if provider == "openai_compatible":
+        if "gpt-4o" in downstream:
+            return 16384
+        if "deepseek-chat" in downstream or "claude-3-5" in downstream:
+            return 8192
+        return 16384
+    return 16384
 
 
 def _record_call_usage(usage: tuple[int, int]) -> None:
@@ -482,6 +512,8 @@ _DELIMITED_BLOCK_RE = re.compile(
     r"<<<BLOCK:([A-Za-z0-9_]+)>>>[ \t]*\r?\n?(.*?)\r?\n?[ \t]*<<<END_BLOCK:\1>>>",
     re.DOTALL,
 )
+_UNCLOSED_BLOCK_MARKER_RE = re.compile(r"<<<(?:END_)?BLOCK:")
+_JSON_OBJ_START_RE = re.compile(r'\{\s*"')
 _STEP_LATEX_BLOCK_RE = re.compile(r"^step_(\d+)_latex$", re.IGNORECASE)
 
 PROPOSAL_BLOCK_FIELDS: tuple[str, ...] = (
@@ -557,6 +589,8 @@ def parse_delimited_response(
         return ""
 
     remaining = _DELIMITED_BLOCK_RE.sub(_collect, cleaned).strip()
+    if _UNCLOSED_BLOCK_MARKER_RE.search(remaining):
+        raise LLMOutputParseError("unclosed or mismatched delimited block marker in response")
     has_blocks = bool(extracted or step_latex)
 
     if remaining and "{" in remaining:
@@ -629,10 +663,13 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
 
     decoder = json.JSONDecoder()
     search_text = candidates[-1]
+    starts_with_brace = search_text.lstrip().startswith("{")
     pos = 0
     while True:
         idx = search_text.find("{", pos)
         if idx == -1:
+            break
+        if idx > 0 and (starts_with_brace or _JSON_OBJ_START_RE.search(search_text[:idx])):
             break
         try:
             parsed, _ = decoder.raw_decode(search_text, idx)
@@ -993,6 +1030,7 @@ class BudgetedLLMClient:
                     json_schema=effective_schema,
                     schema_name=schema_name,
                     max_tokens_override=max_tokens_override,
+                    use_delimited=use_delimited,
                 )
             )
             try:
@@ -1050,12 +1088,13 @@ class BudgetedLLMClient:
                         },
                     )
                     if isinstance(exc, LLMResponseTruncatedError):
+                        ceiling = _max_output_tokens_ceiling(cfg.provider, eff_model)
                         base_max = (
                             _anthropic_model_profile(eff_model).default_max_tokens
                             if cfg.provider == "anthropic"
-                            else DEFAULT_ANTHROPIC_MAX_TOKENS
+                            else min(DEFAULT_ANTHROPIC_MAX_TOKENS, ceiling)
                         )
-                        max_tokens_override = min(32768, base_max * 2)
+                        max_tokens_override = min(ceiling, max(base_max, base_max * 2))
                         retry_hint = (
                             "Your previous response was truncated at the token limit before completing "
                             "the JSON object. Return a complete, concise, valid JSON object."
@@ -1183,11 +1222,12 @@ class BudgetedLLMClient:
         # Key travels in a header, never in the URL (URLs leak into logs and exception messages).
         url = f"{base}/v1beta/models/{model}:generateContent"
         gen_cfg: dict[str, Any] = {
-            "responseMimeType": "application/json",
             "temperature": 0.4,
         }
-        if opts.json_schema is not None:
-            gen_cfg["responseJsonSchema"] = opts.json_schema
+        if not opts.use_delimited:
+            gen_cfg["responseMimeType"] = "application/json"
+            if opts.json_schema is not None:
+                gen_cfg["responseJsonSchema"] = opts.json_schema
         if opts.max_tokens_override is not None:
             gen_cfg["maxOutputTokens"] = opts.max_tokens_override
         body: dict[str, Any] = {
@@ -1270,7 +1310,7 @@ class BudgetedLLMClient:
         else:
             body["temperature"] = 0.4
 
-        if opts.json_schema is not None and profile.supports_output_config_format:
+        if opts.json_schema is not None and not opts.use_delimited and profile.supports_output_config_format:
             output_config["format"] = {
                 "type": "json_schema",
                 "schema": opts.json_schema,
@@ -1319,25 +1359,25 @@ class BudgetedLLMClient:
 
         is_o = _is_openai_o_series(model)
         sys_role = "developer" if is_o else "system"
-        if opts.json_schema is not None and is_openai_strict_schema(opts.json_schema):
-            response_format: dict[str, Any] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": opts.schema_name,
-                    "strict": True,
-                    "schema": opts.json_schema,
-                },
-            }
-        else:
-            response_format = {"type": "json_object"}
         body: dict[str, Any] = {
             "model": model,
-            "response_format": response_format,
             "messages": [
                 {"role": sys_role, "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if not opts.use_delimited:
+            if opts.json_schema is not None and is_openai_strict_schema(opts.json_schema):
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": opts.schema_name,
+                        "strict": True,
+                        "schema": opts.json_schema,
+                    },
+                }
+            else:
+                body["response_format"] = {"type": "json_object"}
         if opts.max_tokens_override is not None:
             body["max_completion_tokens" if is_o else "max_tokens"] = opts.max_tokens_override
         if is_o:
@@ -1394,7 +1434,8 @@ class BudgetedLLMClient:
             body["max_tokens"] = opts.max_tokens_override
         if not is_reasoner:
             body["temperature"] = 0.4
-            body["response_format"] = {"type": "json_object"}
+            if not opts.use_delimited:
+                body["response_format"] = {"type": "json_object"}
 
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
@@ -1439,8 +1480,10 @@ class BudgetedLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if not is_r1:
+        if not is_r1 and not opts.use_delimited:
             body["format"] = opts.json_schema if opts.json_schema is not None else "json"
+        if opts.max_tokens_override is not None:
+            body["options"] = {"num_predict": opts.max_tokens_override}
         client = self._client()
         timeout = opts.timeout_override if opts.timeout_override is not None else get_llm_timeout_seconds()
         resp = await client.post(
@@ -1487,25 +1530,25 @@ class BudgetedLLMClient:
         skip_temperature = _is_openai_o_series(downstream) or not _anthropic_model_profile(
             downstream
         ).supports_sampling
-        if opts.json_schema is not None and is_openai_strict_schema(opts.json_schema):
-            response_format: dict[str, Any] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": opts.schema_name,
-                    "strict": True,
-                    "schema": opts.json_schema,
-                },
-            }
-        else:
-            response_format = {"type": "json_object"}
         body: dict[str, Any] = {
             "model": model,
-            "response_format": response_format,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if not opts.use_delimited:
+            if opts.json_schema is not None and is_openai_strict_schema(opts.json_schema):
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": opts.schema_name,
+                        "strict": True,
+                        "schema": opts.json_schema,
+                    },
+                }
+            else:
+                body["response_format"] = {"type": "json_object"}
         if not skip_temperature:
             body["temperature"] = 0.4
         if opts.max_tokens_override is not None:

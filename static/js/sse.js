@@ -41,6 +41,9 @@ export function connectSSE(sessionId, afterSeq = 0) {
     state.eventSource.close();
     state.eventSource = null;
   }
+  if (state.phase === "completed" || state.failureReason) {
+    return;
+  }
   const startSeq = Math.max(0, Number(afterSeq) || 0);
   const url =
     startSeq > 0
@@ -74,7 +77,7 @@ export function connectSSE(sessionId, afterSeq = 0) {
 
   es.onerror = () => {
     if (state.eventSource !== es) return;
-    if (state.phase === "completed") {
+    if (state.phase === "completed" || state.failureReason) {
       es.close();
     } else {
       updateLiveTicker("Live event stream reconnecting…");

@@ -93,7 +93,7 @@ export function renderFinalReport() {
         )}</div>
         ${
           state.phase && state.phase !== "completed"
-            ? '<button type="button" class="btn btn-primary btn-sm" data-resume-session="1">↻ Resume Run to Complete</button>'
+            ? '<button type="button" class="btn btn-primary btn-sm" data-resume-active-session="1">↻ Resume Run to Complete</button>'
             : ""
         }
       </div>`
@@ -166,7 +166,7 @@ export function renderFinalReport() {
                 <div style="margin-top:10px;">
                   <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
                     <strong>${escapeHtml(c.prover.toUpperCase())} (${escapeHtml(c.engine_used)}, ${c.duration_ms} ms)</strong>
-                    <span class="status-pill status-${c.status}">${escapeHtml(cLabel)}</span>
+                    <span class="status-pill status-${escapeHtml(c.status)}">${escapeHtml(cLabel)}</span>
                   </div>
                   <pre class="code-block">${escapeHtml(c.code)}\n\n# Output:\n${escapeHtml(
                   c.stdout || c.stderr || "(no output)"

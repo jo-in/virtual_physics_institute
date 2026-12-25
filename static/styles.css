@@ -848,6 +848,7 @@ select,
 input[type="text"],
 input[type="password"],
 input[type="number"],
+input[type="url"],
 textarea {
   width: 100%;
   background: var(--bg-input);
@@ -1578,6 +1579,22 @@ table.rubric-table {
   border-radius: 10px;
   background: var(--bg-card);
   border: 1px solid var(--border);
+}
+
+.error-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(220, 38, 38, 0.14);
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  color: #fca5a5;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+[data-theme="light"] .error-banner {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #991b1b;
 }
 
 .library-add-row {

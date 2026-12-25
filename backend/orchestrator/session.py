@@ -158,8 +158,10 @@ class DeliberationSession:
         event_publisher: Callable[[str, WorldEvent], None] | None = None,
         arxiv_fetcher: Callable[[str, int], Awaitable[list[ArxivPaper]]] | None = None,
         paper_extractions: list[PaperExtraction] | None = None,
+        verification_timeout_seconds: float | None = None,
     ) -> None:
         self.session_id = session_id or uuid.uuid4().hex[:10]
+        self.verification_timeout_seconds: float | None = verification_timeout_seconds
         self.owner_id = owner_id
         self.project_id = project_id
         self.problem = problem
@@ -230,7 +232,7 @@ class DeliberationSession:
         }
 
         self.events: list[WorldEvent] = []
-        self._subscribers: list[asyncio.Queue[WorldEvent]] = []
+        self._subscribers: list[asyncio.Queue[WorldEvent | None]] = []
         self._lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
         self._sync_persist_lock = threading.Lock()
@@ -279,6 +281,7 @@ class DeliberationSession:
         self.votes: list[RubricVote] = []
         self.winning_proposal_id: str | None = None
         self.failure_reason: str | None = None
+        self._last_failed_phase: PhaseId | None = None
         self.active_node_id: str = "root"
         self.report: DualFormatReport | None = None
         self._backpropagated_proposals: set[str] = set()
@@ -395,6 +398,8 @@ class DeliberationSession:
         session.papers = [ArxivPaper(**p) for p in st.get("papers", [])]
         session.arxiv_fetch_error = st.get("arxiv_fetch_error")
         session._literature_grounded = bool(session.papers or session.arxiv_fetch_error)
+        if session.project_id:
+            session.paper_extractions = store.list_project_reference_extractions(session.project_id)
         session.proposals = [Proposal(**p) for p in st.get("proposals", [])]
         session.critiques = [StepCritique(**c) for c in st.get("critiques", [])]
         session.audit_flags = list(st.get("audit_flags", []))
@@ -449,18 +454,21 @@ class DeliberationSession:
         session._suppress_persistence = False
         return session
 
-    def subscribe(self, *, maxsize: int = DEFAULT_SSE_QUEUE_MAXSIZE) -> asyncio.Queue[WorldEvent]:
+    def subscribe(self, *, maxsize: int = DEFAULT_SSE_QUEUE_MAXSIZE) -> asyncio.Queue[WorldEvent | None]:
         if len(self._subscribers) >= get_max_sse_per_session():
             raise TooManySubscribersError(
                 "Too many active SSE subscribers for this session; close another tab and retry."
             )
-        q: asyncio.Queue[WorldEvent] = asyncio.Queue(maxsize=maxsize)
+        q: asyncio.Queue[WorldEvent | None] = asyncio.Queue(maxsize=maxsize)
         self._subscribers.append(q)
         return q
 
-    def unsubscribe(self, q: asyncio.Queue[WorldEvent]) -> None:
+    def unsubscribe(self, q: asyncio.Queue[WorldEvent | None]) -> None:
         if q in self._subscribers:
             self._subscribers.remove(q)
+
+    def has_subscribers(self) -> bool:
+        return bool(self._subscribers)
 
     def add_directive(self, directive: str, *, flush: bool = True) -> None:
         cleaned = directive.strip()
@@ -607,23 +615,33 @@ class DeliberationSession:
         if not allow_converge or top_prop is None:
             return False, "NOT_CONVERGED"
         v = top_prop.verification
-        if v.status != "VERIFIED" or top_prop.average_score < 8.5 or v.script_tests_claim is False:
+        if v.status != "VERIFIED" or top_prop.average_score < 8.5:
             return False, "NOT_CONVERGED"
         if v.trust_level == "SPEC_VERIFIED":
             return True, "CONVERGED_SPEC_VERIFIED"
-        if v.trust_level == "SELF_VERIFIED_WEAK":
+        if v.script_tests_claim is False or v.trust_level == "SELF_VERIFIED_WEAK":
             return False, "NOT_CONVERGED"
         return False, "UNCONFIRMED_CONSENSUS"
 
-    def compile_incomplete_report(self, *, reason: str = "") -> DualFormatReport:
+    def compile_incomplete_report(
+        self,
+        *,
+        reason: str = "",
+        failed_phase: str | None = None,
+        flush: bool = True,
+    ) -> DualFormatReport:
         """Assemble a zero-LLM-cost partial report from preserved work without completing the session."""
         if not self.proposals:
             raise ValueError("No proposals available to compile an incomplete report.")
         winner = self._select_winner()
         final_verif = winner.verification.model_copy(deep=True)
         abort_detail = (reason or self.failure_reason or "deliberation did not complete").strip()
+        phase_label = (
+            failed_phase
+            or (self._last_failed_phase.value if self._last_failed_phase is not None else self.phase.value)
+        )
         incomplete_notice = (
-            f"Run stopped during phase '{self.phase.value}' (Generation {self.generation}): "
+            f"Run stopped during phase '{phase_label}' (Generation {self.generation}): "
             f"{abort_detail}. This incomplete report preserves completed proposals, verification "
             "outputs, critiques, and partial ballots. Resume the session to finish deliberation."
         )
@@ -636,7 +654,7 @@ class DeliberationSession:
             ]
             paper_md = (
                 f"{paper_md}\n### 6. Preserved Partial Session Summary\n"
-                f"Stopped in phase `{self.phase.value}` (Generation {self.generation}; "
+                f"Stopped in phase `{phase_label}` (Generation {self.generation}; "
                 f"{len(self.proposals)} proposal(s), {len(self.critiques)} critique(s), "
                 f"{len(self.votes)} ballot(s) preserved).\n\n"
                 + "\n".join(vote_summary_lines)
@@ -663,19 +681,24 @@ class DeliberationSession:
         )
         self.report = report
         self._emit("partial_report_ready", {"report": report.model_dump()})
-        self._flush_persistence_sync()
+        if flush:
+            self._flush_persistence_sync()
         return report
 
-    def mark_failed(self, reason: str) -> None:
+    def mark_failed(self, reason: str, *, flush: bool = True) -> None:
         """Record that continuous execution aborted; preserves partial work via an incomplete report."""
         self.failure_reason = reason
-        if self.proposals and self.report is None:
+        reported_phase = (self._last_failed_phase or self.phase).value
+        if self.proposals and (self.report is None or self.report.is_incomplete):
             try:
-                self.compile_incomplete_report(reason=reason)
+                self.compile_incomplete_report(
+                    reason=reason, failed_phase=reported_phase, flush=False
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Could not auto-compile incomplete report on failure: %s", exc)
-        self._emit("session_failed", {"reason": reason, "failed_in_phase": self.phase.value})
-        self._flush_persistence_sync()
+        self._emit("session_failed", {"reason": reason, "failed_in_phase": reported_phase})
+        if flush:
+            self._flush_persistence_sync()
 
     def mark_cancelled(
         self, reason: str = "Cancelled by Seminar Chair", *, flush: bool = True
@@ -748,10 +771,22 @@ class DeliberationSession:
                                     "total_calls_used": self.budget.total_calls_used,
                                 },
                             )
+                    self._last_failed_phase = None
                     return self.phase
                 except BaseException:
+                    failed_phase = self.phase
+                    self._last_failed_phase = failed_phase
                     self.phase = pre_phase
                     self.generation = pre_gen
+                    if failed_phase != pre_phase:
+                        self._emit(
+                            "phase_changed",
+                            {
+                                "phase": self.phase.value,
+                                "generation": self.generation,
+                                "rolled_back_from": failed_phase.value,
+                            },
+                        )
                     raise
                 finally:
                     await self._flush_persistence()
@@ -901,7 +936,7 @@ class DeliberationSession:
                 "cadabra_code": "",
                 "lean4_code": "",
             }
-            if self.llm.is_live_for_agent(author_id) and not tpl.get("_from_parent_snapshot")
+            if self.llm.is_live_for_agent(author_id)
             else tpl
         )
         fields = coerce_payload(data, ProposalPayload, effective_tpl, context=f"proposal:{proposal_id}")
@@ -1170,6 +1205,40 @@ class DeliberationSession:
         prop.verification.spec_checks_total = outcome.checks_total
         prop.verification.spec_check_results = list(outcome.results)
 
+        if any(r.status == "UNAVAILABLE" for r in outcome.results):
+            prop.verification.status = "UNAVAILABLE"
+            prop.verification.trust_level = "UNVERIFIED"
+            unavail_note = (
+                f"[FROZEN CONSTRAINT SPEC UNAVAILABLE] Verifier sandbox unavailable while "
+                f"evaluating constraint spec for {prop.proposal_id}."
+            )
+            prop.verification.stderr = (
+                f"{prop.verification.stderr}\n{unavail_note}".strip()
+                if prop.verification.stderr
+                else unavail_note
+            )
+            nid = f"N-{prop.proposal_id}"
+            if nid in self.mcts.nodes:
+                self.mcts.update_node_from_proposal(nid, prop, self._blackboard_dict())
+            self._emit(
+                "verification_unavailable",
+                {"proposal_id": prop.proposal_id, "reason": unavail_note},
+            )
+            self._emit(
+                "constraint_spec_evaluated",
+                {
+                    "proposal_id": prop.proposal_id,
+                    "spec_pass_rate": outcome.spec_pass_rate,
+                    "checks_passed": outcome.checks_passed,
+                    "checks_total": outcome.checks_total,
+                    "required_all_passed": False,
+                    "proposal_status": prop.verification.status,
+                    "trust_level": prop.verification.trust_level,
+                    "results": [r.model_dump() for r in outcome.results],
+                },
+            )
+            return
+
         if not outcome.required_all_passed and prop.verification.status in ("VERIFIED", "WARNING"):
             failed_names = [r.name for r in outcome.results if r.required and not r.passed]
             prop.verification.status = "FAILED"
@@ -1244,11 +1313,31 @@ class DeliberationSession:
             == self.report.final_verification.spec_checks_total
         ):
             self.report.final_verification.trust_level = "SPEC_VERIFIED"
+
+        top_prop = (
+            next((p for p in self.proposals if p.proposal_id == self.winning_proposal_id), None)
+            if self.winning_proposal_id
+            else (self._select_winner() if self.proposals else None)
+        )
+        if top_prop is not None:
+            allow_conv = (
+                self.generation >= 2
+                or self._search_batch_completed
+                or self.phase == PhaseId.COMPLETED
+            )
+            self.converged, self.convergence_status = self.evaluate_convergence(
+                top_prop, allow_converge=allow_conv
+            )
+            if self.report is not None and not self.report.is_incomplete:
+                self.report.convergence_status = self.convergence_status
+
         self._emit(
             "constraint_spec_approved",
             {
                 "constraint_spec": self.constraint_spec.model_dump(),
                 "upgraded_proposal_ids": upgraded_ids,
+                "converged": self.converged,
+                "convergence_status": self.convergence_status,
             },
         )
         return self.constraint_spec
@@ -1265,11 +1354,16 @@ class DeliberationSession:
         """Dispatch multi-prover verification through semaphore, preserving test monkeypatching."""
         import backend.orchestrator as orch_pkg
 
+        eff_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.verification_timeout_seconds
+        )
         artifact = await run_verification_suite_async(
             sympy_code,
             cadabra_code,
             lean4_code,
-            timeout_seconds,
+            eff_timeout,
             repair_attempts,
             patched_by,
             runner=orch_pkg.run_verification_suite,
@@ -1423,29 +1517,35 @@ class DeliberationSession:
     async def _flush_persistence(self) -> None:
         if self.store is None or self._suppress_persistence:
             return
-        store = self.store
-        lemma_graph = self.lemma_graph
-
-        def _sync_write() -> None:
-            with self._sync_persist_lock:
-                session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
-                try:
-                    store.write_rows(
-                        session_row=session_row,
-                        event_rows=event_rows,
-                        ledger_rows=ledger_rows,
-                        node_rows=node_rows,
-                    )
-                    if lemma_graph is not None:
-                        store.save_lemma_graph(lemma_graph)
-                except Exception:
-                    self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
-                    raise
-
         async with self._persist_lock:
             if self.store is None or self._suppress_persistence:
                 return
-            await asyncio.to_thread(_sync_write)
+            store = self.store
+            # Snapshot mutable state on the event-loop thread before offloading DB I/O.
+            with self._sync_persist_lock:
+                session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
+                lemma_graph_snapshot = (
+                    self.lemma_graph.model_copy(deep=True)
+                    if self.lemma_graph is not None
+                    else None
+                )
+
+            def _write_batch() -> None:
+                store.write_rows(
+                    session_row=session_row,
+                    event_rows=event_rows,
+                    ledger_rows=ledger_rows,
+                    node_rows=node_rows,
+                )
+                if lemma_graph_snapshot is not None:
+                    store.save_lemma_graph(lemma_graph_snapshot)
+
+            try:
+                await asyncio.to_thread(_write_batch)
+            except Exception:
+                with self._sync_persist_lock:
+                    self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
+                raise
 
     def _on_llm_success(self, _info: dict[str, Any]) -> None:
         """Reset consecutive live LLM failure counters after any successful live call."""
@@ -1591,6 +1691,14 @@ class DeliberationSession:
             try:
                 q.put_nowait(ev)
             except asyncio.QueueFull:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
                 self.unsubscribe(q)
                 logger.warning(
                     "Dropped slow SSE subscriber after queue overflow",

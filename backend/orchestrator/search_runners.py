@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 from ..mcts import compute_proposal_reward
+from ..provers.coupling import apply_verification_strength
 from ..schemas import ZoneId
 from .mcts_runner import _score_verified_branch, checkpoint_fallback_template
 from .prompts import build_beam_expansion_prompt, build_halving_refinement_prompt
@@ -136,7 +137,7 @@ async def _expand_and_verify_candidate(
         0,
         None,
     )
-    child_prop.verification = verif
+    child_prop.verification = apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
     verif = child_prop.verification
 
@@ -149,6 +150,18 @@ async def _expand_and_verify_candidate(
             purpose=f"{purpose} Scoring",
             min_remaining=2,
         )
+    elif verif.status == "WARNING":
+        child_prop.pruned = False
+        child_prop.referee_gate_penalty = 1.0
+        scored = await _score_verified_branch(
+            session,
+            child_prop,
+            verif,
+            default_score=max(6.0, default_verified_score - 1.0),
+            purpose=f"{purpose} Scoring",
+            min_remaining=2,
+        )
+        child_prop.average_score = round(max(0.0, scored - 1.0), 2)
     elif verif.status == "UNAVAILABLE":
         child_prop.pruned = False
         child_prop.referee_gate_penalty = 0.0
@@ -210,7 +223,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
     for depth_idx in range(1, beam_depths + 1):
         if not active_beam:
             break
-        if session.generation < session.max_generations or depth_idx == 1:
+        if session.generation < session.max_generations:
             session.generation += 1
 
         session._emit(
@@ -337,6 +350,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
     slots.sort(key=_proposal_search_rank, reverse=True)
 
     round_num = 0
+    created_total = 0
     while len(slots) > 1:
         round_num += 1
         if round_num == 1 and session.generation < session.max_generations:
@@ -346,6 +360,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
         fidelity = "sympy_dimensional_stress" if round_num == 1 else "deep_tri_prover_refinement"
 
         representatives: list[Proposal] = []
+        replaced_contenders: list[Proposal] = []
         for idx, contender in enumerate(slots, start=1):
             available = [
                 a for a in session.expander_ids() if session.budget.can_spend(a, allow_reserve=False)
@@ -402,17 +417,24 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 prior_score=0.90,
                 default_verified_score=default_score,
             )
+            if child is not None:
+                created_total += 1
             if child is not None and not child.pruned and child.verification.status != "FAILED":
                 representatives.append(child)
+                replaced_contenders.append(contender)
             else:
                 representatives.append(contender)
             await session._pause()
 
         ranked = sorted(representatives, key=_proposal_search_rank, reverse=True)
         survivors = ranked[:keep]
+        survivor_ids = {p.proposal_id for p in survivors}
         eliminated = ranked[keep:]
         for elim in eliminated:
             _prune_proposal_and_node(session, elim)
+        for old in replaced_contenders:
+            if old.proposal_id not in survivor_ids:
+                _prune_proposal_and_node(session, old)
 
         session._emit(
             "halving_round_completed",
@@ -442,6 +464,13 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 "eliminated_ids": [],
             },
         )
+
+    if (
+        session.llm.is_live_provider
+        and created_total > 0
+        and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
+    ):
+        await session._run_phase4_referee_gate_and_vote()
 
     session._search_batch_completed = True
     top_prop = (

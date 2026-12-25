@@ -130,9 +130,9 @@ def check_remote_sandbox_health() -> bool:
         return False
 
     url = f"{base_url}/healthz"
-    client = _get_client()
     ok = False
     try:
+        client = _get_client()
         with client.stream("GET", url, timeout=httpx.Timeout(2.0)) as resp:
             if resp.status_code == 200:
                 payload = _read_bounded_json(resp)
@@ -168,9 +168,9 @@ def fetch_remote_toolchains(ttl_seconds: float = 30.0) -> dict[str, dict[str, An
     token = get_verifier_auth_token()
     headers = {"X-Sandbox-Token": token} if token else {}
     url = f"{base_url}/toolchains"
-    client = _get_client()
 
     try:
+        client = _get_client()
         with client.stream("GET", url, headers=headers, timeout=httpx.Timeout(2.0)) as resp:
             if resp.status_code == 200:
                 data = _read_bounded_json(resp)
@@ -234,7 +234,19 @@ def run_remote_verification(
         "require_assertion": require_assertion,
     }
 
-    client = _get_client()
+    try:
+        client = _get_client()
+    except Exception as exc:
+        logger.warning("Failed to initialize remote sandbox client: %s", exc)
+        set_sandbox_up(False)
+        return ProverCheckResult(
+            prover=prover,
+            code=code,
+            status="UNAVAILABLE",
+            engine_used=f"{prover}-sandbox-unavailable",
+            stderr=f"SANDBOX_UNAVAILABLE: Client initialization error ({exc.__class__.__name__})",
+            duration_ms=0.0,
+        )
 
     backoffs = [0.25, 0.5, 1.0]
     max_wait_seconds = 2.0

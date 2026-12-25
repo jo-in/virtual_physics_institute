@@ -170,7 +170,7 @@ export function renderProjectsList() {
           <div style="font-size:13px;">
             <strong>${escapeHtml(p.title)}</strong>
             ${p.is_default ? '<span class="badge">Default</span>' : ""}
-            ${p.requires_live_llm ? '<span class="badge" style="background:var(--accent-dim);color:var(--accent);">Live LLM Only</span>' : ""}
+            ${p.requires_live_llm ? '<span class="badge" style="background:var(--accent-soft);color:var(--accent);">Live LLM Only</span>' : ""}
             ${active ? '<span class="badge badge-scholar">Active</span>' : ""}
           </div>
           <div class="subtitle project-excerpt">${escapeHtml(p.core_question)}</div>
@@ -263,9 +263,19 @@ export function typesetMath(element) {
 }
 
 export function formatInlineMd(str) {
-  let s = escapeHtml(str);
+  const inlineMath = [];
+  const sentinel = `VPIINLINE${Math.random().toString(36).slice(2, 10)}X`;
+  const protectedStr = String(str ?? "").replace(/(?<!\$)\$(?!\$)([^$\n]+?)\$/g, (m) => {
+    const token = `${sentinel}${inlineMath.length}`;
+    inlineMath.push(escapeHtml(m));
+    return token;
+  });
+  let s = escapeHtml(protectedStr);
   s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  inlineMath.forEach((mathHtml, idx) => {
+    s = s.replace(`${sentinel}${idx}`, () => mathHtml);
+  });
   return s;
 }
 
@@ -380,6 +390,8 @@ export function updateLiveTicker(text) {
   if (el) el.textContent = text;
 }
 
+const MAX_FEED_ITEMS = 200;
+
 export function appendFeedItem(title, body, isScholar) {
   const feed = document.getElementById("event-feed");
   if (!feed) return;
@@ -394,6 +406,9 @@ export function appendFeedItem(title, body, isScholar) {
     <div>${escapeHtml((body || "").slice(0, 240))}</div>
   `;
   feed.prepend(item);
+  while (feed.children.length > MAX_FEED_ITEMS) {
+    feed.lastElementChild.remove();
+  }
 }
 
 export function markTileUnread(tileId) {

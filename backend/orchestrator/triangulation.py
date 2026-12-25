@@ -182,6 +182,23 @@ def _strip_assertions(code: str) -> str:
     return ast.unparse(transformed)
 
 
+def _hoist_star_imports(code: str) -> tuple[list[str], str]:
+    """Hoist top-level `from ... import *` statements out of function-wrapped code."""
+    tree = ast.parse(code, mode="exec")
+    hoisted: list[str] = []
+    remaining_body: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and any(alias.name == "*" for alias in stmt.names):
+            hoisted.append(ast.unparse(stmt))
+        else:
+            remaining_body.append(stmt)
+    if not remaining_body:
+        return hoisted, "pass"
+    mod = ast.Module(body=remaining_body, type_ignores=[])
+    ast.fix_missing_locations(mod)
+    return hoisted, ast.unparse(mod)
+
+
 def _build_pair_agreement_script(
     code_a: str,
     code_b: str,
@@ -200,8 +217,12 @@ def _build_pair_agreement_script(
     validate_verification_ast(stripped_a, require_assertion=False)
     validate_verification_ast(stripped_b, require_assertion=False)
 
-    indented_a = textwrap.indent(stripped_a.strip() or "pass", "    ")
-    indented_b = textwrap.indent(stripped_b.strip() or "pass", "    ")
+    hoisted_a, body_a = _hoist_star_imports(stripped_a)
+    hoisted_b, body_b = _hoist_star_imports(stripped_b)
+    hoisted_imports = list(dict.fromkeys([*hoisted_a, *hoisted_b]))
+
+    indented_a = textwrap.indent(body_a.strip() or "pass", "    ")
+    indented_b = textwrap.indent(body_b.strip() or "pass", "    ")
 
     assumptions_map = symbol_assumptions or {}
     declared_names: list[str] = []
@@ -226,6 +247,7 @@ def _build_pair_agreement_script(
         [
             "import sympy as _osp",
             "import cmath as _ocmath",
+            *hoisted_imports,
             "",
             "def _run_a():",
             indented_a,

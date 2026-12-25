@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
@@ -26,11 +27,14 @@ from .sandbox import (
 _LEAN_CHEAT_TOKENS = re.compile(
     r"\b(sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
     r"ofReduceBool|ofReduceNat|trustCompiler|set_option|"
-    r"elab|elab_rules|run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
+    r"include_str|include_bin|"
+    r"elab|elab_rules|by_elab|command_elab|term_elab|tactic_elab|"
+    r"run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
     r"macro|macro_rules|notation|syntax|declare_syntax_cat)\b"
+    r"|@\[[^\]]*\b(?:builtin_)?init\b"
     r"|#eval|#exec|#print\s+axioms\b"
     r"|«|»"
-    r"|\bIO\s*\.|\bSystem\s*\.|\bLean\s*\.|\bopen\s+(?:IO|System|Lean)\b"
+    r"|\b(?:_root_\s*\.\s*)?(?:IO|System|Lean)\s*\.|\bopen\s+(?:_root_\s*\.\s*)?(?:IO|System|Lean)\b"
 )
 _LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
@@ -173,6 +177,12 @@ def _lean_expr_to_sympy(expr: str) -> str:
     s = re.sub(r"\bReal\.sqrt\b", "sp.sqrt", s)
     s = s.replace("^", "**")
     s = re.sub(r"(?<![A-Za-z0-9_.])(\d+)(?![A-Za-z0-9_.])", r"sp.Integer(\1)", s)
+    try:
+        ast.parse(s, mode="eval")
+    except SyntaxError as exc:
+        raise UnsafeVerificationCodeError(
+            f"Invalid Lean 4 expression syntax after transpilation: {exc}"
+        ) from exc
     return s
 
 
@@ -316,7 +326,20 @@ def run_lean4_verification(
             duration_ms=round(elapsed_ms, 2),
         )
 
-    if get_verifier_mode() == "remote":
+    try:
+        mode = get_verifier_mode()
+    except RuntimeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover="lean4",
+            engine_used="lean4-soundness-gate",
+            code=lean_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Lean 4 Configuration Error: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )
+    if mode == "remote":
         from .remote_client import run_remote_verification
 
         return run_remote_verification(
@@ -450,10 +473,13 @@ def run_lean4_verification(
             duration_ms=round(elapsed_ms, 2),
         )
 
-    return _execute_python_sandbox(
+    res = _execute_python_sandbox(
         code=kernel_py,
         prover="lean4",
         engine_used="lean4-equational-kernel",
         display_code=lean_code,
         timeout_seconds=min(timeout_seconds, 5.0),
     )
+    if res.status == "VERIFIED":
+        return res.model_copy(update={"status": "WARNING"})
+    return res

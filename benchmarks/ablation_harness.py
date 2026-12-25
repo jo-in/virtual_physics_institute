@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
 from datetime import UTC, datetime
@@ -183,7 +184,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _split_csv(raw: str) -> list[str]:
-    return [p.strip() for p in raw.split(",") if p.strip()]
+    return list(dict.fromkeys(p.strip() for p in raw.split(",") if p.strip()))
+
+
+def _is_finite_positive(val: float) -> bool:
+    return math.isfinite(val) and val > 0.0
 
 
 def render_value_add_table(report: EvalReport) -> str:
@@ -192,12 +197,16 @@ def render_value_add_table(report: EvalReport) -> str:
     ref = by_name.get("baseline_budget_matched") or by_name.get("baseline_retry") or by_name.get("baseline_single")
     ref_name = ref.arm_name if ref is not None else "baseline"
     ref_rate = ref.ground_truth_pass_rate if ref is not None else 0.0
+    aborted_by_arm: dict[str, int] = {}
+    for run in report.runs:
+        if run.status == "FAILED" and run.error.startswith("Aborted: cumulative sweep USD ceiling"):
+            aborted_by_arm[run.arm_name] = aborted_by_arm.get(run.arm_name, 0) + 1
 
     lines = [
         f"## Multi-Agent Value-Add Verdict (vs. `{ref_name}`)",
         "",
-        "| Arm | Mode | Oracle Pass Rate | Δ vs. Budget-Matched | False-Pos Rate | Mean Calls | Total USD | USD / Pass |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | Mode | Oracle Pass Rate | Aborted | Δ vs. Budget-Matched | False-Pos Rate | Mean Calls | Total USD | USD / Pass |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in report.arm_summaries:
         delta_pct = (s.ground_truth_pass_rate - ref_rate) * 100.0
@@ -207,9 +216,10 @@ def render_value_add_table(report: EvalReport) -> str:
             if s.ground_truth_pass_count > 0 and s.total_cost_usd > 0
             else "n/a"
         )
+        aborted_cnt = aborted_by_arm.get(s.arm_name, 0)
         lines.append(
             f"| `{s.arm_name}` | `{s.mode}` | {s.ground_truth_pass_rate * 100:.1f}% "
-            f"({s.ground_truth_pass_count}/{s.cases_total}) | {delta_str} | "
+            f"({s.ground_truth_pass_count}/{s.cases_total}) | {aborted_cnt} | {delta_str} | "
             f"{s.false_positive_rate * 100:.1f}% | {s.mean_calls:.1f} | "
             f"${s.total_cost_usd:.4f} | {usd_per_pass} |"
         )
@@ -233,17 +243,25 @@ async def run_budgeted_ablation(
     timeout_seconds: float = 15.0,
 ) -> tuple[EvalReport, bool]:
     """Execute (arm, case) pairs with a hard cumulative USD cap across the entire sweep."""
+    if not _is_finite_positive(max_usd_total):
+        raise ValueError("max_usd_total must be a finite positive number.")
+    if max_usd_per_run is not None and not _is_finite_positive(max_usd_per_run):
+        raise ValueError("max_usd_per_run must be a finite positive number when set.")
+    if not _is_finite_positive(timeout_seconds):
+        raise ValueError("timeout_seconds must be a finite positive number.")
+
     runs: list[EvalRunResult] = []
     runs_by_arm: dict[str, list[EvalRunResult]] = {arm.name: [] for arm in arms}
     total_pairs = max(1, len(arms) * len(cases))
-    default_per_run = max_usd_total / total_pairs
-    per_run_cap = min(max_usd_per_run, max_usd_total) if max_usd_per_run is not None else default_per_run
     cumulative_usd = 0.0
     budget_halted = False
     is_live = llm_config.provider != "benchmark"
 
+    pair_idx = 0
     for arm in arms:
         for case in cases:
+            pairs_remaining = max(1, total_pairs - pair_idx)
+            pair_idx += 1
             remaining_total = max_usd_total - cumulative_usd
             if is_live and remaining_total <= 0.0:
                 budget_halted = True
@@ -261,7 +279,15 @@ async def run_budgeted_ablation(
                     symbolic_oracle_status="SKIPPED",
                 )
             else:
-                run_cap = min(per_run_cap, remaining_total) if is_live else None
+                if is_live:
+                    dynamic_share = remaining_total / pairs_remaining
+                    run_cap: float | None = (
+                        min(max_usd_per_run, remaining_total)
+                        if max_usd_per_run is not None
+                        else dynamic_share
+                    )
+                else:
+                    run_cap = None
                 if arm.mode == "baseline":
                     result = await run_single_model_baseline(
                         case=case,
@@ -320,8 +346,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.max_usd_total <= 0:
-        print("Error: --max-usd-total must be positive.", file=sys.stderr)
+    if not _is_finite_positive(args.max_usd_total):
+        print("Error: --max-usd-total must be a finite positive number.", file=sys.stderr)
+        return 2
+    if args.max_usd_per_run is not None and not _is_finite_positive(args.max_usd_per_run):
+        print("Error: --max-usd-per-run must be a finite positive number.", file=sys.stderr)
+        return 2
+    if not _is_finite_positive(args.timeout_seconds):
+        print("Error: --timeout-seconds must be a finite positive number.", file=sys.stderr)
         return 2
 
     try:

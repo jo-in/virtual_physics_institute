@@ -121,6 +121,21 @@ def test_redis_job_queue_blmove_ack_and_requeue() -> None:
     class FakeRedis:
         def __init__(self) -> None:
             self.lists: dict[str, list[str]] = {}
+            self.sets: dict[str, set[str]] = {}
+
+        async def sadd(self, key: str, value: str) -> int:
+            s = self.sets.setdefault(key, set())
+            if value in s:
+                return 0
+            s.add(value)
+            return 1
+
+        async def srem(self, key: str, value: str) -> int:
+            s = self.sets.get(key)
+            if s and value in s:
+                s.remove(value)
+                return 1
+            return 0
 
         async def rpush(self, key: str, value: str) -> int:
             self.lists.setdefault(key, []).append(value)
@@ -238,16 +253,16 @@ def test_postgres_notify_pubsub_on_publish_done(caplog: pytest.LogCaptureFixture
     async def _run() -> None:
         pubsub = PostgresNotifyPubSub("postgresql://unused")
 
-        async def _fail() -> None:
+        async def _fail(_sid: str, _ev: Any) -> None:
             raise RuntimeError("notify boom")
 
-        task = asyncio.create_task(_fail())
-        pubsub._pending.add(task)
-        task.add_done_callback(pubsub._on_publish_done)
+        pubsub.publish = _fail  # type: ignore[method-assign]
         with caplog.at_level(logging.WARNING, logger="backend.pubsub"):
-            await asyncio.gather(task, return_exceptions=True)
+            pubsub.publish_sync("sess-1", object())  # type: ignore[arg-type]
+            if pubsub._pub_queue is not None:
+                await pubsub._pub_queue.join()
+            await pubsub.close()
 
-        assert task not in pubsub._pending
         assert any("PostgreSQL publish failed" in rec.message for rec in caplog.records)
 
     asyncio.run(_run())

@@ -404,6 +404,9 @@ VALUES
 )
 ON CONFLICT (project_id) DO NOTHING;
 """
+_FALLBACK_MCTS_INTRINSIC_VALUE_DDL = """
+ALTER TABLE vpi_mcts_checkpoints ADD COLUMN intrinsic_value REAL;
+"""
 _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_world_events WHERE session_id = ?",
     "DELETE FROM vpi_budget_ledger WHERE session_id = ?",
@@ -629,6 +632,7 @@ class PersistenceStore:
             ("013_reference_extractions", _FALLBACK_REFERENCE_EXTRACTIONS_DDL),
             ("014_session_agent_count", _FALLBACK_SESSION_AGENT_COUNT_DDL),
             ("015_tier2_live_projects", _FALLBACK_TIER2_LIVE_PROJECTS_DDL),
+            ("016_mcts_intrinsic_value", _FALLBACK_MCTS_INTRINSIC_VALUE_DDL),
         ]
 
     def apply_migrations(self) -> list[str]:
@@ -750,8 +754,9 @@ class PersistenceStore:
             node_id, session_id, parent_node_id, children_json, branch_label,
             proposal_id, author_id, author_name, depth, visits, total_value,
             mean_value, prior_score, uct_score, verification_status, pruned,
-            is_manual_fork, fork_directive, blackboard_json, proposal_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_manual_fork, fork_directive, blackboard_json, proposal_json, created_at,
+            intrinsic_value
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (session_id, node_id) DO UPDATE SET
             children_json = EXCLUDED.children_json,
             visits = EXCLUDED.visits,
@@ -761,7 +766,8 @@ class PersistenceStore:
             verification_status = EXCLUDED.verification_status,
             pruned = EXCLUDED.pruned,
             blackboard_json = EXCLUDED.blackboard_json,
-            proposal_json = EXCLUDED.proposal_json
+            proposal_json = EXCLUDED.proposal_json,
+            intrinsic_value = EXCLUDED.intrinsic_value
     """
 
     @staticmethod
@@ -872,6 +878,7 @@ class PersistenceStore:
             json.dumps(node.blackboard_snapshot),
             json.dumps(node.proposal_snapshot),
             node.created_at,
+            node.intrinsic_value,
         )
 
     def write_rows(
@@ -1093,7 +1100,8 @@ class PersistenceStore:
             SELECT node_id, session_id, parent_node_id, children_json, branch_label,
                    proposal_id, author_id, author_name, depth, visits, total_value,
                    mean_value, prior_score, uct_score, verification_status, pruned,
-                   is_manual_fork, fork_directive, blackboard_json, proposal_json, created_at
+                   is_manual_fork, fork_directive, blackboard_json, proposal_json, created_at,
+                   intrinsic_value
             FROM vpi_mcts_checkpoints
             WHERE session_id = ?
             ORDER BY depth ASC, created_at ASC
@@ -1117,6 +1125,7 @@ class PersistenceStore:
                     visits=int(r[9]),
                     total_value=float(r[10]),
                     mean_value=float(r[11]),
+                    intrinsic_value=(float(r[21]) if r[21] is not None else None),
                     prior_score=float(r[12]),
                     uct_score=float(r[13]),
                     verification_status=r[14],
@@ -1581,9 +1590,7 @@ class PersistenceStore:
     def upsert_project_reference(self, project_id: str, paper: ArxivPaper) -> ArxivPaper:
         """Insert or update a user-pinned reference paper for `project_id`."""
         now = datetime.now(UTC).isoformat()
-        existing_sql = self._q(
-            "SELECT reference_id FROM vpi_project_references WHERE project_id = ? AND url = ?"
-        )
+        candidate_ref_id = (paper.reference_id or "").strip() or secrets.token_hex(8)
         upsert_sql = self._q(
             """
             INSERT INTO vpi_project_references (
@@ -1598,17 +1605,15 @@ class PersistenceStore:
                 primary_category = excluded.primary_category,
                 summary = excluded.summary,
                 key_constraint = excluded.key_constraint
+            RETURNING reference_id
             """
         )
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(existing_sql, (project_id, paper.url))
-            row = cur.fetchone()
-            ref_id = str(row[0]) if row is not None else secrets.token_hex(8)
             cur.execute(
                 upsert_sql,
                 (
-                    ref_id,
+                    candidate_ref_id,
                     project_id,
                     paper.arxiv_id,
                     paper.title,
@@ -1621,6 +1626,8 @@ class PersistenceStore:
                     now,
                 ),
             )
+            row = cur.fetchone()
+            ref_id = str(row[0]) if row is not None else candidate_ref_id
         return paper.model_copy(update={"reference_id": ref_id, "user_added": True})
 
     def delete_project_reference(self, project_id: str, reference_id: str) -> bool:
@@ -1766,12 +1773,14 @@ class PersistenceStore:
                 updated_at = excluded.updated_at
             """
         )
+        delete_nodes_sql = self._q("DELETE FROM vpi_lemma_nodes WHERE session_id = ?")
         with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 upsert_graph_sql,
                 (graph.session_id, graph.conventions.model_dump_json(), now),
             )
+            cur.execute(delete_nodes_sql, (graph.session_id,))
             for node in graph.nodes.values():
                 cur.execute(
                     upsert_node_sql,

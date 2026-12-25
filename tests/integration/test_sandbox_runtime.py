@@ -110,7 +110,7 @@ def test_lean_kernel_no_longer_assumes_every_variable_positive() -> None:
         "theorem t (x : ℝ) (hx : x > 0) : Real.sqrt (x^2) = x := by\n  simp"
     )
     if with_hypothesis.engine_used == "lean4-equational-kernel":
-        assert with_hypothesis.status == "VERIFIED"
+        assert with_hypothesis.status == "WARNING"
         assert "NOT a Lean proof" in with_hypothesis.stdout
 
 

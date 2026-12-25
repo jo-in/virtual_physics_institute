@@ -219,7 +219,7 @@ def get_eval_arm(name: str) -> EvalArm:
 
 def list_eval_arms(names: list[str] | None = None) -> list[EvalArm]:
     """Return requested EvalArms in order (or DEFAULT_SWEEP_ARMS when `names` is None)."""
-    selected = list(DEFAULT_SWEEP_ARMS) if names is None else names
+    selected = list(dict.fromkeys(DEFAULT_SWEEP_ARMS if names is None else names))
     return [get_eval_arm(n) for n in selected]
 
 
@@ -306,6 +306,7 @@ async def run_vpi_arm(
         persist_initial=False,
         max_usd_budget=max_usd_budget,
         arxiv_fetcher=(None if allow_arxiv else _empty_arxiv_fetcher),
+        verification_timeout_seconds=timeout_seconds,
     )
 
     is_live = session.llm.is_live_provider

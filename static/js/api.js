@@ -108,7 +108,10 @@ export async function apiFetch(input, init) {
   const url = typeof input === "string" ? input : input.url;
   if (resp.status === 401 && url.startsWith("/api/") && !url.startsWith("/api/auth/")) {
     _loginPromise = _loginPromise || promptForLogin().finally(() => (_loginPromise = null));
-    if (await _loginPromise) return _nativeFetch(input, init);
+    if (await _loginPromise) {
+      await initAuthControls();
+      return _nativeFetch(input, init);
+    }
   }
   return resp;
 }
@@ -142,26 +145,27 @@ export function installAuthFetch() {
 export async function initAuthControls() {
   const status = await fetchAuthStatus();
   state.isAdmin = !(status && status.auth_required && status.role !== "admin");
-  if (!state.isAdmin) {
-    for (const id of [
-      "btn-toggle-add-researcher",
-      "btn-restore-roster",
-      "btn-toggle-new-project",
-      "library-add-toolbar",
-    ]) {
-      const el = document.getElementById(id);
-      if (el) el.classList.add("hidden");
-    }
+  for (const id of [
+    "btn-toggle-add-researcher",
+    "btn-restore-roster",
+    "btn-toggle-new-project",
+    "library-add-toolbar",
+  ]) {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("hidden", !state.isAdmin);
   }
   const btn = document.getElementById("signout-btn");
   if (!btn) return;
   if (!status || !status.auth_required || !status.authenticated || !status.user_id) return;
   btn.title = `Signed in as ${status.user_id} (${status.role}). Click to sign out.`;
   btn.classList.remove("hidden");
-  btn.addEventListener("click", async () => {
-    await _nativeFetch("/api/auth/logout", { method: "POST" });
-    window.location.assign("/");
-  });
+  if (!btn.dataset.bound) {
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", async () => {
+      await _nativeFetch("/api/auth/logout", { method: "POST" });
+      window.location.assign("/");
+    });
+  }
 }
 
 export async function refreshCompressedBlackboard() {

@@ -234,17 +234,28 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
     if session.derivation_mode == "lemma_dag" and session.llm.is_live_provider:
         dag_prop = await _run_phase1_lemma_dag(session)
         if dag_prop is not None:
-            session.proposals.append(dag_prop)
-            session.mcts.add_child_checkpoint(
-                node_id=f"N-{dag_prop.proposal_id}",
-                parent_node_id="root",
-                branch_label=f"{dag_prop.proposal_id}: {dag_prop.title[:56]}",
-                proposal=dag_prop,
-                author_id=dag_prop.author_id,
-                author_name=dag_prop.author_name,
-                blackboard_snapshot=session._blackboard_dict(),
-                prior_score=0.88,
+            existing_idx = next(
+                (i for i, p in enumerate(session.proposals) if p.proposal_id == dag_prop.proposal_id),
+                None,
             )
+            if existing_idx is not None:
+                session.proposals[existing_idx] = dag_prop
+            else:
+                session.proposals.append(dag_prop)
+            nid = f"N-{dag_prop.proposal_id}"
+            if nid in session.mcts.nodes:
+                session.mcts.update_node_from_proposal(nid, dag_prop, session._blackboard_dict())
+            else:
+                session.mcts.add_child_checkpoint(
+                    node_id=nid,
+                    parent_node_id="root",
+                    branch_label=f"{dag_prop.proposal_id}: {dag_prop.title[:56]}",
+                    proposal=dag_prop,
+                    author_id=dag_prop.author_id,
+                    author_name=dag_prop.author_name,
+                    blackboard_snapshot=session._blackboard_dict(),
+                    prior_score=0.88,
+                )
             session._emit("proposal_posted", {"proposal": dag_prop.model_dump()})
             session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
             await session._pause()
@@ -438,8 +449,38 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
     active = [p for p in session.proposals if not p.pruned and p.generation == session.generation]
 
     for prop in active:
-        if prop.verification.status == "VERIFIED" and prop.verification.checks:
+        if prop.verification.checks and (
+            prop.verification.status in ("VERIFIED", "WARNING")
+            or (
+                prop.verification.status == "FAILED"
+                and prop.verification.repair_attempts >= session.max_repair_retries
+            )
+        ):
             continue
+        if prop.methodology_track == "lemma_dag" and session.lemma_graph is not None:
+            dag_nodes = list(session.lemma_graph.nodes.values())
+            unverified_ids = [
+                n.lemma_id for n in dag_nodes if n.verification_status != "VERIFIED"
+            ]
+            if unverified_ids or not dag_nodes:
+                has_failed = any(n.verification_status == "FAILED" for n in dag_nodes)
+                has_unavail = any(n.verification_status == "UNAVAILABLE" for n in dag_nodes)
+                prop.verification.status = (
+                    "UNAVAILABLE" if (has_unavail and not has_failed) else "FAILED"
+                )
+                prop.verification.trust_level = "UNVERIFIED"
+                if not prop.verification.stderr:
+                    prop.verification.stderr = (
+                        f"Incomplete lemma DAG: unverified lemmas ({', '.join(unverified_ids)})."
+                    )
+                nid = f"N-{prop.proposal_id}"
+                if nid in session.mcts.nodes:
+                    session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
+                session._emit(
+                    "verification_completed",
+                    {"proposal_id": prop.proposal_id, "verification": prop.verification.model_dump()},
+                )
+                continue
         session._move_agent(
             prop.author_id,
             ZoneId.COMPUTE_LAB,
@@ -476,7 +517,9 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             scholar_live = scholar_id is not None and session.llm.is_live_for_agent(scholar_id)
             author_live = session.llm.is_live_for_agent(prop.author_id)
             if scholar_live or author_live:
-                for attempt in range(1, session.max_repair_retries + 1):
+                for attempt in range(
+                    prop.verification.repair_attempts + 1, session.max_repair_retries + 1
+                ):
                     if prop.verification.status != "FAILED":
                         break
                     if (
@@ -833,7 +876,8 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                 if (
                     target_prop is not None
                     and target_prop.verification.status == "VERIFIED"
-                    and target_prop.verification.trust_level != "ADVERSARIALLY_VERIFIED"
+                    and target_prop.verification.trust_level
+                    not in ("ADVERSARIALLY_VERIFIED", "SPEC_VERIFIED")
                 ):
                     target_prop.verification.status = "WARNING"
                     target_prop.verification.trust_level = "SELF_VERIFIED_WEAK"
@@ -1090,16 +1134,21 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
     b_max = session.budget.max_calls_per_agent
     rounds = 1 if b_max < 12 else (2 if b_max < 60 else 3)
 
-    # Idempotent retry: count critiques already posted per (reviewer, target) in this generation.
+    # Idempotent retry: track critiques already posted per reviewer/round and (reviewer, target).
     existing_pair_rounds: dict[tuple[str, str], set[int]] = {}
+    completed_reviewers_by_round: dict[int, set[str]] = {}
     for c in session.critiques:
         if c.generation == session.generation:
             existing_pair_rounds.setdefault((c.reviewer_id, c.target_proposal_id), set()).add(
                 c.round_number
             )
+            if c.round_number > 0:
+                completed_reviewers_by_round.setdefault(c.round_number, set()).add(c.reviewer_id)
 
     for r in range(1, rounds + 1):
-        for idx, (rev_id, target_prop, ct) in enumerate(plan_debate_pairs(session, r)):
+        for _idx, (rev_id, target_prop, ct) in enumerate(plan_debate_pairs(session, r)):
+            if rev_id in completed_reviewers_by_round.get(r, set()):
+                continue
             if r in existing_pair_rounds.get((rev_id, target_prop.proposal_id), set()):
                 continue
             if not session.budget.can_spend(rev_id, allow_reserve=False):
@@ -1246,8 +1295,19 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                     rebuttal_text = str(reb_data.get("rebuttal", rebuttal_text))
                     resolved_flag = bool(reb_data.get("resolved", resolved_flag))
 
+            existing_ids = {c.critique_id for c in session.critiques}
+            next_num = (
+                sum(
+                    1
+                    for c in session.critiques
+                    if c.generation == session.generation and c.round_number == r
+                )
+                + 1
+            )
+            while f"C-G{session.generation}-R{r}-{next_num}" in existing_ids:
+                next_num += 1
             critique = StepCritique(
-                critique_id=f"C-G{session.generation}-R{r}-{idx+1}",
+                critique_id=f"C-G{session.generation}-R{r}-{next_num}",
                 generation=session.generation,
                 round_number=r,
                 reviewer_id=rev_id,
@@ -1264,6 +1324,8 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                 resolved=resolved_flag,
             )
             session.critiques.append(critique)
+            completed_reviewers_by_round.setdefault(r, set()).add(rev_id)
+            existing_pair_rounds.setdefault((rev_id, target_prop.proposal_id), set()).add(r)
             session._emit("critique_posted", {"critique": critique.model_dump()})
             await session._pause()
 
@@ -1592,9 +1654,13 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
         include_step_latex_blocks=True,
     )
     if theorist_live and synth_call.fallback_reason is not None:
+        from .session import PhaseExecutionError
+
         theorist.status_text = f"Synthesis failed ({synth_call.fallback_reason})"
         session._check_live_llm_breaker("Gen evolution synthesis")
-        return
+        raise PhaseExecutionError(
+            f"Generation {session.generation} synthesis failed: {synth_call.fallback_reason}."
+        )
     data = synth_call.data
 
     evolved = session._build_proposal_from_data(
@@ -1632,9 +1698,15 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
     """Produce Part I (ASD-STE100 Plain English) + Part II (Technical Physics Paper)."""
     session._set_phase(PhaseId.SYNTHESIZE_PUBLISH)
 
-    best_mcts = session.mcts.best_verified_node()
-    if best_mcts and best_mcts.proposal_id:
-        session.winning_proposal_id = best_mcts.proposal_id
+    if session.search_mode == "mcts" or not session.winning_proposal_id:
+        best_mcts = session.mcts.best_verified_node()
+        if best_mcts and best_mcts.proposal_id:
+            mcts_prop = next(
+                (p for p in session.proposals if p.proposal_id == best_mcts.proposal_id),
+                None,
+            )
+            if mcts_prop is not None and not mcts_prop.pruned:
+                session.winning_proposal_id = best_mcts.proposal_id
 
     winner = session._select_winner()
     session.winning_proposal_id = winner.proposal_id
@@ -1723,6 +1795,11 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             and final_verif.status == "VERIFIED"
         ):
             final_verif.trust_level = "ADVERSARIALLY_VERIFIED"
+        elif (
+            winner.verification.trust_level == "SELF_VERIFIED_WEAK"
+            and final_verif.status == "VERIFIED"
+        ):
+            final_verif.trust_level = "SELF_VERIFIED_WEAK"
     if (
         not is_custom_live
         and final_verif.status not in ("VERIFIED", "UNAVAILABLE")
@@ -2038,6 +2115,16 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
 
     appendix_caveat = " ".join(p.strip() for p in caveat_parts if p.strip())
 
+    if appendix_subject == winner.proposal_id:
+        effective_winner = winner.model_copy(update={"verification": final_verif})
+        session.converged, session.convergence_status = session.evaluate_convergence(
+            effective_winner,
+            allow_converge=(session.generation >= 2 or session._search_batch_completed),
+        )
+    elif final_verif.status != "VERIFIED":
+        session.converged = False
+        session.convergence_status = "NOT_CONVERGED"
+
     session.report = DualFormatReport(
         title=report_title,
         winning_proposal_id=winner.proposal_id,
@@ -2074,56 +2161,64 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
     """WS-4: Plan a ConventionRegistry + LemmaGraph DAG and prove ready lemmas in topological order."""
     planner_id = session.role_agent("formal_theorist", spendable=True, allow_reserve=False)
     if planner_id is None:
-        return None
+        planner_id = session.role_agent("formal_theorist") or next(iter(session.agents), None)
+        if planner_id is None:
+            return None
 
     planner = session.agents[planner_id]
-    session._move_agent(
-        planner_id,
-        ZoneId.CHALKBOARD,
-        "Planning Verified Lemma DAG decomposition",
-        "Decomposing problem into a dependency-ordered Lemma DAG and Convention Registry.",
-    )
-    spec_contract = (
-        session.constraint_spec.prompt_contract() if session.constraint_spec is not None else ""
-    )
-    plan_res = await session.llm.call_agent_json_ex(
-        agent_id=planner_id,
-        agent_Role_prompt=(
-            f"You are {planner.profile.name}, {planner.profile.role_title}. "
-            "Decompose the physics problem into a verified Lemma DAG."
-        ),
-        phase=session.phase.value,
-        generation=session.generation,
-        purpose="WS-4 Lemma DAG Decomposition Plan",
-        user_prompt=build_lemma_plan_prompt(
-            session.problem,
-            session.directives,
-            session.papers,
-            constraint_spec_contract=spec_contract,
-        ),
-        fallback_payload={},
-        allow_reserve=False,
-        json_schema=LEMMA_PLAN_JSON_SCHEMA,
-        schema_name="vpi_lemma_plan",
-    )
-    if plan_res.fallback_reason is not None:
-        session._check_live_llm_breaker("Phase 1 lemma plan")
-        return None
+    if session.lemma_graph is not None and session.lemma_graph.nodes:
+        graph: LemmaGraph = session.lemma_graph
+    else:
+        if not session.budget.can_spend(planner_id, allow_reserve=False):
+            return None
+        session._move_agent(
+            planner_id,
+            ZoneId.CHALKBOARD,
+            "Planning Verified Lemma DAG decomposition",
+            "Decomposing problem into a dependency-ordered Lemma DAG and Convention Registry.",
+        )
+        spec_contract = (
+            session.constraint_spec.prompt_contract() if session.constraint_spec is not None else ""
+        )
+        plan_res = await session.llm.call_agent_json_ex(
+            agent_id=planner_id,
+            agent_Role_prompt=(
+                f"You are {planner.profile.name}, {planner.profile.role_title}. "
+                "Decompose the physics problem into a verified Lemma DAG."
+            ),
+            phase=session.phase.value,
+            generation=session.generation,
+            purpose="WS-4 Lemma DAG Decomposition Plan",
+            user_prompt=build_lemma_plan_prompt(
+                session.problem,
+                session.directives,
+                session.papers,
+                constraint_spec_contract=spec_contract,
+            ),
+            fallback_payload={},
+            allow_reserve=False,
+            json_schema=LEMMA_PLAN_JSON_SCHEMA,
+            schema_name="vpi_lemma_plan",
+        )
+        if plan_res.fallback_reason is not None:
+            session._check_live_llm_breaker("Phase 1 lemma plan")
+            return None
 
-    graph: LemmaGraph | None = parse_lemma_plan_payload(
-        plan_res.data, session_id=session.session_id
-    )
-    if graph is None:
-        return None
+        parsed_graph = parse_lemma_plan_payload(plan_res.data, session_id=session.session_id)
+        if parsed_graph is None:
+            return None
 
-    session.lemma_graph = graph
-    session._emit("lemma_graph_planned", {"lemma_graph": graph.model_dump()})
-    await session._pause()
+        graph = parsed_graph
+        session.lemma_graph = graph
+        session._emit("lemma_graph_planned", {"lemma_graph": graph.model_dump()})
+        await session._pause()
 
     proposers = session.expander_ids()
     order = graph.topological_order()
     for idx, lid in enumerate(order):
         node = graph.nodes[lid]
+        if node.verification_status == "VERIFIED":
+            continue
         if any(graph.nodes[dep].verification_status != "VERIFIED" for dep in node.depends_on):
             continue
 
@@ -2174,7 +2269,7 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
 
         # Targeted lemma-level repair retries if initial lemma verification failed
         for retry in range(1, session.max_repair_retries + 1):
-            if node.verification_status == "VERIFIED":
+            if node.verification_status in ("VERIFIED", "UNAVAILABLE"):
                 break
             if not session.budget.can_spend(aid, allow_reserve=False):
                 break
@@ -2227,9 +2322,28 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
         )
         for i, n in enumerate(verified_nodes or all_nodes, start=1)
     ]
-    composed_code = graph.compose_final_proposal_code()
+    composed_code = graph.compose_final_proposal_code(require_all_verified=True)
     terminal = verified_nodes[-1] if verified_nodes else all_nodes[-1]
-    all_verified = len(verified_nodes) == len(all_nodes) and bool(all_nodes)
+    unverified_ids = [lid for lid in order if graph.nodes[lid].verification_status != "VERIFIED"]
+    all_verified = bool(all_nodes) and not unverified_ids
+    if all_verified:
+        dag_verif = VerificationArtifact(
+            code=composed_code,
+            status="VERIFIED",
+            trust_level="SELF_VERIFIED",
+        )
+    else:
+        has_failed = any(n.verification_status == "FAILED" for n in all_nodes)
+        has_unavail = any(n.verification_status == "UNAVAILABLE" for n in all_nodes)
+        dag_verif = VerificationArtifact(
+            code="",
+            status="UNAVAILABLE" if (has_unavail and not has_failed) else "FAILED",
+            trust_level="UNVERIFIED",
+            stderr=(
+                f"Incomplete lemma DAG: {len(verified_nodes)}/{len(all_nodes)} lemmas verified "
+                f"(unverified: {', '.join(unverified_ids)})."
+            ),
+        )
 
     return Proposal(
         proposal_id="P-DAG-1",
@@ -2247,9 +2361,5 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
         steps=steps,
         limiting_cases=[n.title for n in verified_nodes],
         falsifiable_prediction=terminal.statement,
-        verification=VerificationArtifact(
-            code=composed_code,
-            status="VERIFIED" if all_verified else "PENDING",
-            trust_level="SELF_VERIFIED" if all_verified else "UNVERIFIED",
-        ),
+        verification=dag_verif,
     )
