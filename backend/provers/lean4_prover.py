@@ -37,7 +37,31 @@ _LEAN_CHEAT_TOKENS = re.compile(
     r"|\b(?:_root_\s*\.\s*)?(?:IO|System|Lean)\s*\.|\bopen\s+(?:_root_\s*\.\s*)?(?:IO|System|Lean)\b"
 )
 _LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
-_LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
+_LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_.']*)")
+_LEAN_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.']*)")
+_LEAN_END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$")
+
+
+def _extract_qualified_lean_decls(code: str) -> list[str]:
+    """Extract declared theorem/lemma names qualified by enclosing `namespace ... end` blocks."""
+    ns_stack: list[str] = []
+    decls: list[str] = []
+    for line in code.splitlines():
+        ns_m = _LEAN_NAMESPACE_RE.match(line)
+        if ns_m:
+            ns_stack.append(ns_m.group(1))
+            continue
+        end_m = _LEAN_END_RE.match(line)
+        if end_m and ns_stack:
+            target = end_m.group(1)
+            if target is None or ns_stack[-1] == target:
+                ns_stack.pop()
+            continue
+        for decl_m in _LEAN_DECL_NAME_RE.finditer(line):
+            name = decl_m.group(1)
+            full_name = ".".join([*ns_stack, name]) if ns_stack else name
+            decls.append(full_name)
+    return decls
 _LEAN_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
 _LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
 
@@ -362,7 +386,7 @@ def run_lean4_verification(
                 for ln in stripped.splitlines()
                 if not ln.strip().startswith(("import PhysLean", "import Mathlib"))
             )
-        declared_theorems = _LEAN_DECL_NAME_RE.findall(code_to_run)
+        declared_theorems = _extract_qualified_lean_decls(code_to_run)
         axiom_checks = "\n".join(f"#print axioms {thm}" for thm in declared_theorems)
         if axiom_checks:
             code_to_run = f"{code_to_run.rstrip()}\n\n{axiom_checks}\n"

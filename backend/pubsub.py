@@ -249,7 +249,7 @@ class RedisPubSub:
                 listener_task is None or listener_task.done()
             ):
                 raise RuntimeError("Pub/sub listener exited before subscribing")
-        except Exception:
+        except BaseException:
             await self.unsubscribe(session_id, q)
             raise
         return q
@@ -419,7 +419,7 @@ class PostgresNotifyPubSub:
                 listener_task is None or listener_task.done()
             ):
                 raise RuntimeError("Pub/sub listener exited before subscribing")
-        except Exception:
+        except BaseException:
             await self.unsubscribe(session_id, q)
             raise
         return q

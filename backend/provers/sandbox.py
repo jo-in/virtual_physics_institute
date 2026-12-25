@@ -298,7 +298,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 if alias.name == "testing":
                     numpy_aliases.add(alias.asname or alias.name)
 
-    def _check_binding_name(ident: str | None) -> None:
+    def _check_binding_name(ident: str | None, *, allow_safe_dunder: bool = False) -> None:
         if ident is None:
             return
         _check_ascii_identifier(ident)
@@ -306,7 +306,15 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
             raise UnsafeVerificationCodeError(
                 f"Rebinding built-in exception name '{ident}' is disallowed in verification scripts."
             )
-        if ident in FORBIDDEN_BUILTINS or ident in FORBIDDEN_NAMES or ident.startswith("__"):
+        is_safe_dunder = (
+            allow_safe_dunder
+            and ident.startswith("__")
+            and ident.endswith("__")
+            and ident not in _FORBIDDEN_DUNDER_DEFS
+        )
+        if ident in FORBIDDEN_BUILTINS or ident in FORBIDDEN_NAMES or (
+            ident.startswith("__") and not is_safe_dunder
+        ):
             raise UnsafeVerificationCodeError(
                 f"Forbidden identifier '{ident}' in verification script."
             )
@@ -330,7 +338,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Dunder method definition '{node.name}' is disallowed in verification scripts."
                 )
-            _check_binding_name(node.name)
+            _check_binding_name(node.name, allow_safe_dunder=True)
         elif isinstance(node, ast.ClassDef):
             _check_binding_name(node.name)
         elif isinstance(node, ast.arg):
@@ -946,6 +954,53 @@ def _setup_sandbox():
                         except Exception:
                             pass
 
+    _guarded_root_attrs = {
+        "numpy": frozenset({"testing", "ctypeslib", "f2py"}),
+        "scipy": frozenset({"io", "datasets"}),
+    }
+    _orig_mod_getattrs = {}
+
+    def _scrub_forbidden_module_attrs():
+        for _root_name, _blocked_attrs in _guarded_root_attrs.items():
+            _root_mod = _sys.modules.get(_root_name)
+            if _root_mod is None:
+                continue
+            for _attr in _blocked_attrs:
+                if _attr in _root_mod.__dict__:
+                    try:
+                        delattr(_root_mod, _attr)
+                    except Exception:
+                        pass
+            if _root_name not in _orig_mod_getattrs:
+                _prev_getattr = _root_mod.__dict__.get("__getattr__")
+                _orig_mod_getattrs[_root_name] = _prev_getattr
+
+                def _make_guarded_getattr(_rn, _ba, _pg):
+                    def _guarded_getattr(_attr_name):
+                        if _attr_name in _ba:
+                            _frame = _sys._getframe(1)
+                            if _frame is not None and _frame.f_code.co_filename == "<verification>":
+                                raise PermissionError(
+                                    f"sandbox: submodule '{_rn}.{_attr_name}' is blocked"
+                                )
+                            _loaded = _sys.modules.get(f"{_rn}.{_attr_name}")
+                            if _loaded is not None:
+                                return _loaded
+                        if _pg is not None:
+                            return _pg(_attr_name)
+                        raise AttributeError(f"module '{_rn}' has no attribute '{_attr_name}'")
+
+                    return _guarded_getattr
+
+                try:
+                    setattr(
+                        _root_mod,
+                        "__getattr__",
+                        _make_guarded_getattr(_root_name, _blocked_attrs, _prev_getattr),
+                    )
+                except Exception:
+                    pass
+
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level != 0:
             raise PermissionError("sandbox: relative imports are blocked")
@@ -967,6 +1022,7 @@ def _setup_sandbox():
             _sp_mod = _orig_import("sympy", None, None, (), 0)
             _sp_parser_mod = _orig_import("sympy.parsing.sympy_parser", None, None, ("eval_expr",), 0)
             _setup_sympy_eval_guard(_sp_mod, _sp_parser_mod, _restricted)
+        _scrub_forbidden_module_attrs()
         return mod
 
     _allowed_names = (
@@ -983,22 +1039,42 @@ def _setup_sandbox():
     _restricted["__import__"] = _safe_import
     _require_assert = len(_sys.argv) > 3 and _sys.argv[3] == "1"
 
+    def _is_trivial_assert_expr(_expr):
+        if isinstance(_expr, _ast.Constant):
+            return bool(_expr.value)
+        if isinstance(_expr, _ast.UnaryOp) and isinstance(_expr.op, _ast.Not):
+            if isinstance(_expr.operand, _ast.Constant):
+                return not bool(_expr.operand.value)
+        if (
+            isinstance(_expr, _ast.Compare)
+            and len(_expr.ops) == 1
+            and isinstance(_expr.ops[0], (_ast.Eq, _ast.Is))
+            and _ast.dump(_expr.left) == _ast.dump(_expr.comparators[0])
+        ):
+            return True
+        return False
+
     class _AssertCounter(_ast.NodeTransformer):
         def visit_Assert(self, node):
             self.generic_visit(node)
-            hit = _ast.Call(
-                func=_ast.Name(id="__vpi_assert_hit__", ctx=_ast.Load()),
-                args=[],
+            _meaningful = not _is_trivial_assert_expr(node.test)
+            node.test = _ast.Call(
+                func=_ast.Name(id="__vpi_check_assert__", ctx=_ast.Load()),
+                args=[node.test, _ast.Constant(value=_meaningful)],
                 keywords=[],
             )
-            node.test = _ast.BoolOp(op=_ast.And(), values=[node.test, hit])
             return node
 
     def _run_user_code(code_str, ns):
         _assert_count = [0]
+        _assert_failed = [False]
 
-        def _mark_assert():
-            _assert_count[0] += 1
+        def _check_assert(val, is_meaningful):
+            if not bool(val):
+                _assert_failed[0] = True
+                return False
+            if is_meaningful:
+                _assert_count[0] += 1
             return True
 
         _in_user_exec[0] = True
@@ -1007,8 +1083,10 @@ def _setup_sandbox():
                 _tree = _ast.parse(code_str, "<verification>", "exec")
                 _tree = _AssertCounter().visit(_tree)
                 _ast.fix_missing_locations(_tree)
-                ns["__vpi_assert_hit__"] = _mark_assert
+                ns["__vpi_check_assert__"] = _check_assert
                 exec(compile(_tree, "<verification>", "exec"), ns)
+                if _assert_failed[0]:
+                    raise AssertionError("Verification script had a failed assertion.")
                 if _assert_count[0] == 0:
                     raise AssertionError("Verification script executed 0 assertions at runtime.")
             else:
@@ -1513,13 +1591,38 @@ def _run_bounded_subprocess(
     )
 
 
+_EXTRA_SECRET_MOUNT_DIRS: set[str] = set()
+
+
+def register_secret_mount_dir(path: str | Path) -> None:
+    """Register a secret mount directory to mask with tmpfs when bubblewrap is usable."""
+    raw = str(path).strip()
+    if raw and raw != "/":
+        _EXTRA_SECRET_MOUNT_DIRS.add(raw)
+
+
 @functools.lru_cache(maxsize=4)
 def _bwrap_is_usable(bwrap_bin: str) -> bool:
-    """Probe whether bubblewrap user namespaces are permitted under the current seccomp/cap policy."""
+    """Probe whether bubblewrap user namespaces and mount flags are permitted under current policy."""
     try:
-        # Static probe command with no user-controlled input.
+        # Static probe command matching the mount flags used by _run_native_contained (no user input).
         res = subprocess.run(  # nosec B603
-            [bwrap_bin, "--ro-bind", "/", "/", "--", "/bin/true"],
+            [
+                bwrap_bin,
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                # Mounts a private in-memory tmpfs over /tmp inside the bwrap probe namespace (bandit B108).
+                "--tmpfs",
+                "/tmp",  # nosec B108
+                "--die-with-parent",
+                "--",
+                "/bin/true",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3.0,
@@ -1532,7 +1635,12 @@ def _bwrap_is_usable(bwrap_bin: str) -> bool:
 
 def _secret_mount_dirs() -> list[str]:
     """Return existing container/K8s secret directories to mask when bubblewrap is usable."""
-    candidates: list[str] = ["/run/secrets", "/var/run/vpi/sandbox", "/var/run/vpi/sandbox-tls"]
+    candidates: list[str] = [
+        "/run/secrets",
+        "/var/run/vpi/sandbox",
+        "/var/run/vpi/sandbox-tls",
+        *sorted(_EXTRA_SECRET_MOUNT_DIRS),
+    ]
     for env_key in ("VPI_SANDBOX_AUTH_TOKEN_FILE", "VPI_SANDBOX_TLS_KEY_FILE"):
         raw = os.environ.get(env_key, "").strip()
         if raw:

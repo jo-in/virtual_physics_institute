@@ -224,13 +224,15 @@ def build_candidate_extract_script(candidate_sympy_code: str, marker: str) -> st
         "if isinstance(_vpi_ext_res, bool):\n"
         '    raise ValueError("RESULT_EXPR cannot be bool")\n'
         "elif isinstance(_vpi_ext_res, int):\n"
-        f"    print('\\n' + {marker_lit} + 'int:' + repr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'int:' + repr(int(_vpi_ext_res)))\n"
         "elif isinstance(_vpi_ext_res, float):\n"
-        f"    print('\\n' + {marker_lit} + 'float:' + repr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_res)))\n"
         "elif isinstance(_vpi_ext_res, complex):\n"
-        f"    print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'complex:' + repr(complex(_vpi_ext_res)))\n"
         "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
         f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
+        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.MatrixBase):\n"
+        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_sp.ImmutableDenseMatrix(_vpi_ext_res)))\n"
         "else:\n"
         "    if repr(_vpi_ext_res) in ('True', 'False', 'np.True_', 'np.False_'):\n"
         '        raise ValueError("RESULT_EXPR cannot be bool")\n'

@@ -1358,14 +1358,20 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
 
     compressed = json.dumps(session._blackboard_dict())
 
-    # Idempotent retry: preserve ballots already cast in this generation and skip those voters.
+    # Idempotent retry: preserve ballots already cast in this generation and skip only
+    # already-scored (voter, target) pairs so newly spawned Gen-1 search children are still voted on.
     gen_votes: list[RubricVote] = [
         v for v in session.votes if v.generation == session.generation
     ]
-    already_voted_ids = {v.voter_id for v in gen_votes}
+    already_voted_pairs = {(v.voter_id, v.target_proposal_id) for v in gen_votes}
     live_vote_failures = 0
     for voter_id, voter in session.agents.items():
-        if voter_id in already_voted_ids:
+        eligible_targets = [
+            p
+            for p in active
+            if p.author_id != voter_id and (voter_id, p.proposal_id) not in already_voted_pairs
+        ]
+        if not eligible_targets:
             continue
         if not session.budget.can_spend(voter_id, allow_reserve=False):
             continue
@@ -1376,9 +1382,6 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
             "Scoring proposals on 4-axis rubric",
             f"Submitting formal rubric evaluation for Generation {session.generation}.",
         )
-        eligible_targets = [p for p in active if p.author_id != voter_id]
-        if not eligible_targets:
-            continue
 
         voter_live = session.llm.is_live_for_agent(voter_id)
         default_ballot = {"ballots": [session._default_rubric_scores(p) for p in eligible_targets]}
@@ -1782,7 +1785,15 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         if winner.verification.script_tests_claim is not None:
             final_verif.script_tests_claim = winner.verification.script_tests_claim
             final_verif.script_relevance_rationale = winner.verification.script_relevance_rationale
-        if winner.verification.status == "WARNING" and final_verif.status == "VERIFIED":
+        if winner.verification.status == "FAILED":
+            final_verif.status = "FAILED"
+            final_verif.trust_level = "UNVERIFIED"
+            note = (
+                "Preserved FAILED status from prior constraint-spec / adversarial verification."
+            )
+            if note not in final_verif.stderr:
+                final_verif.stderr = f"{final_verif.stderr}\n{note}".strip()
+        elif winner.verification.status == "WARNING" and final_verif.status == "VERIFIED":
             final_verif.status = "WARNING"
             final_verif.trust_level = "SELF_VERIFIED_WEAK"
         elif (
@@ -2124,7 +2135,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         effective_winner = winner.model_copy(update={"verification": final_verif})
         session.converged, session.convergence_status = session.evaluate_convergence(
             effective_winner,
-            allow_converge=(session.generation >= 2 or session._search_batch_completed),
+            allow_converge=True,
         )
     else:
         session.converged = False

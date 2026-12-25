@@ -148,11 +148,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         )
     if EVENT_PUBSUB is None and redis_url:
         EVENT_PUBSUB = build_pubsub_from_env()
+    if redis_url and isinstance(SESSION_LOCK, InMemorySessionLock):
+        SESSION_LOCK = RedisSessionLock(redis_url=redis_url)
     if get_worker_mode() == "external" and redis_url:
         if isinstance(JOB_QUEUE, InMemoryJobQueue):
             JOB_QUEUE = RedisJobQueue(redis_url=redis_url)
-        if isinstance(SESSION_LOCK, InMemorySessionLock):
-            SESSION_LOCK = RedisSessionLock(redis_url=redis_url)
     try:
         yield
     finally:
@@ -226,6 +226,7 @@ STORE = PersistenceStore()
 SESSIONS: OrderedDict[str, DeliberationSession] = OrderedDict()
 SESSION_TASKS: dict[str, asyncio.Task[None]] = {}
 SESSION_TASK_OWNERS: dict[str, str] = {}
+SESSION_CANCEL_REQUESTED: set[str] = set()
 _HYDRATION_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 _BACKGROUND_FLUSH_TASKS: set[asyncio.Task[None]] = set()
 JOB_QUEUE: JobQueueBackend = InMemoryJobQueue()
@@ -302,14 +303,18 @@ def set_persistence_store(new_store: PersistenceStore, clear_cache: bool = True)
         SESSIONS.clear()
         SESSION_TASKS.clear()
         SESSION_TASK_OWNERS.clear()
+        SESSION_CANCEL_REQUESTED.clear()
 
 
 def _evict_if_finished(session_id: str, session: DeliberationSession) -> None:
     """Drop a finished (completed or failed) session from memory; the store can rehydrate it on demand.
 
-    Skipped while an operation still holds the session lock, and when the cache holds a different
-    object for this id (e.g. after `set_persistence_store`).
+    Skipped while an operation still holds the session lock, when a recoverable non-completed session
+    holds non-persisted client API keys, and when the cache holds a different object for this id
+    (e.g. after `set_persistence_store`).
     """
+    if session.phase != PhaseId.COMPLETED and session._requires_client_api_key:
+        return
     finished = session.phase == PhaseId.COMPLETED or session.failure_reason is not None
     if finished and not session._lock.locked() and SESSIONS.get(session_id) is session:
         del SESSIONS[session_id]
@@ -363,6 +368,34 @@ def _on_run_task_done(session_id: str, session: DeliberationSession, task: async
         del SESSION_TASKS[session_id]
         SESSION_TASK_OWNERS.pop(session_id, None)
     if task.cancelled():
+        if session_id in SESSION_CANCEL_REQUESTED:
+            SESSION_CANCEL_REQUESTED.discard(session_id)
+            if session.phase != PhaseId.COMPLETED and session.failure_reason is None:
+                try:
+                    session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
+                    if session.store is not None and not session._suppress_persistence:
+                        flush_task = asyncio.create_task(session._flush_persistence())
+                        _BACKGROUND_FLUSH_TASKS.add(flush_task)
+
+                        def _after_cancel_flush(t: asyncio.Task[None]) -> None:
+                            _BACKGROUND_FLUSH_TASKS.discard(t)
+                            if not t.cancelled() and t.exception() is not None:
+                                logger.error(
+                                    "Background cancellation flush failed",
+                                    extra={"session_id": session_id},
+                                    exc_info=t.exception(),
+                                )
+                            _evict_if_finished(session_id, session)
+
+                        flush_task.add_done_callback(_after_cancel_flush)
+                        return
+                except Exception:  # noqa: BLE001 - never raise inside a done callback
+                    logger.error(
+                        "Could not record deferred session cancellation",
+                        extra={"session_id": session_id},
+                        exc_info=True,
+                    )
+            _evict_if_finished(session_id, session)
         return
     exc = task.exception()
     if exc is not None:
@@ -506,35 +539,86 @@ async def _session_mutation_lock(session_id: str) -> AsyncIterator[None]:
                 "cancel or wait for completion before retrying."
             ),
         )
+    if _has_active_run_task(session_id):
+        try:
+            await SESSION_LOCK.release(session_id, owner)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "API session mutation lock release failed after race check",
+                extra={"session_id": session_id},
+                exc_info=True,
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Session is actively auto-running; cancel or wait for completion "
+                "before mutating session state."
+            ),
+        )
+
+    caller_task = asyncio.current_task()
+    lock_lost = False
+
+    def _abort_on_lock_loss() -> None:
+        nonlocal lock_lost
+        lock_lost = True
+        sess = SESSIONS.get(session_id)
+        if sess is not None:
+            sess._suppress_persistence = True
+        if caller_task is not None and not caller_task.done():
+            caller_task.cancel()
 
     async def _renew_loop() -> None:
+        consecutive_errors = 0
         while True:
             await asyncio.sleep(ttl / 3.0)
             try:
                 ok = await SESSION_LOCK.renew(session_id, owner, ttl_seconds=ttl)
                 if not ok:
-                    logger.warning("API session mutation lock renewal returned False", extra={"session_id": session_id})
+                    logger.warning(
+                        "API session mutation lock renewal returned False; aborting mutation",
+                        extra={"session_id": session_id},
+                    )
+                    _abort_on_lock_loss()
                     return
+                consecutive_errors = 0
             except Exception:  # noqa: BLE001
-                logger.warning("API session mutation lock renewal failed", extra={"session_id": session_id}, exc_info=True)
+                consecutive_errors += 1
+                logger.warning(
+                    "API session mutation lock renewal failed (%d/2)",
+                    consecutive_errors,
+                    extra={"session_id": session_id},
+                    exc_info=True,
+                )
+                if consecutive_errors >= 2:
+                    _abort_on_lock_loss()
+                    return
 
     renew_task = asyncio.create_task(_renew_loop())
     try:
         yield
+    except asyncio.CancelledError:
+        if lock_lost:
+            raise HTTPException(
+                status_code=409,
+                detail="Session mutation lock lost during operation; retry after confirming session state.",
+            ) from None
+        raise
     finally:
         renew_task.cancel()
         try:
             await renew_task
         except asyncio.CancelledError:
             pass
-        try:
-            await SESSION_LOCK.release(session_id, owner)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "API session mutation lock release failed",
-                extra={"session_id": session_id},
-                exc_info=True,
-            )
+        if not lock_lost:
+            try:
+                await SESSION_LOCK.release(session_id, owner)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "API session mutation lock release failed",
+                    extra={"session_id": session_id},
+                    exc_info=True,
+                )
 
 
 def _snapshot_for_principal(session: DeliberationSession, principal: Principal) -> dict[str, Any]:
@@ -1325,7 +1409,14 @@ async def create_session(
                 agent_ids=[a.agent_id for a in active_roster],
                 agent_roles={a.agent_id: a.role for a in active_roster},
             )
-            missing = _missing_server_credentials(preview_configs)
+            client_supplied_key = bool(
+                req.llm_config.api_key
+                or any(c.api_key for c in (req.agent_llm_overrides or {}).values())
+            )
+            missing = _missing_server_credentials(
+                preview_configs,
+                include_openai_compatible=client_supplied_key,
+            )
             if missing:
                 raise HTTPException(
                     status_code=409,
@@ -1439,6 +1530,7 @@ async def cancel_session(
         _, pending = await asyncio.wait({task}, timeout=5.0)
         if pending:
             still_stopping = True
+            SESSION_CANCEL_REQUESTED.add(session_id)
             logger.warning("Cancel timed out waiting for task", extra={"session_id": session_id})
         else:
             if SESSION_TASKS.get(session_id) is task:
@@ -1515,6 +1607,7 @@ async def resume_persisted_session(
         if get_worker_mode() == "external":
             if not await SESSION_LOCK.is_locked(session_id):
                 await _check_queue_capacity()
+                should_enqueue = False
                 async with _session_mutation_lock(session_id):
                     session = await _get_or_restore_session_async(
                         session_id, principal, fresh=_is_distributed_mode()
@@ -1522,17 +1615,34 @@ async def resume_persisted_session(
                     if session.phase != PhaseId.COMPLETED:
                         session.failure_reason = None
                         await session._flush_persistence()
-                await JOB_QUEUE.clear_cancelled(session_id)
-                await JOB_QUEUE.enqueue(
-                    DeliberationJob.create(session_id, owner_id=principal.user_id)
-                )
+                        should_enqueue = True
+                if should_enqueue:
+                    await JOB_QUEUE.clear_cancelled(session_id)
+                    await JOB_QUEUE.enqueue(
+                        DeliberationJob.create(session_id, owner_id=principal.user_id)
+                    )
         else:
-            is_ext_locked = await SESSION_LOCK.is_locked(session_id)
-            existing = SESSION_TASKS.get(session_id)
-            if (existing is None or existing.done()) and not session._lock.locked() and not is_ext_locked:
-                _check_run_capacity(session.owner_id)
-                session.failure_reason = None
-                _start_run_task(session_id, session)
+            start_owner = f"resume-{uuid.uuid4().hex}"
+            if await SESSION_LOCK.acquire(session_id, start_owner, ttl_seconds=30.0):
+                try:
+                    existing = SESSION_TASKS.get(session_id)
+                    if (
+                        (existing is None or existing.done())
+                        and not session._lock.locked()
+                        and session.phase != PhaseId.COMPLETED
+                    ):
+                        _check_run_capacity(session.owner_id)
+                        session.failure_reason = None
+                        _start_run_task(session_id, session)
+                finally:
+                    try:
+                        await SESSION_LOCK.release(session_id, start_owner)
+                    except Exception:  # noqa: BLE001
+                        logger.warning(
+                            "Inline resume lock release failed",
+                            extra={"session_id": session_id},
+                            exc_info=True,
+                        )
     return _snapshot_for_principal(session, principal)
 
 
@@ -1722,6 +1832,8 @@ async def stream_session_events(
 
         async def _pubsub_event_generator() -> AsyncIterator[str]:
             sent_seq = last_event_id
+            pending_gap_seq: int | None = None
+            streamed_beyond_gap: set[int] = set()
             inc_sse_streams()
             try:
                 history = await asyncio.to_thread(
@@ -1738,6 +1850,14 @@ async def stream_session_events(
                     rec["phase"] == PhaseId.COMPLETED.value
                     or rec["state"].get("failure_reason") is not None
                 ):
+                    final_missed = await asyncio.to_thread(
+                        STORE.load_events, session_id, after_seq=sent_seq
+                    )
+                    for m_ev in final_missed:
+                        if m_ev.seq <= sent_seq:
+                            continue
+                        sent_seq = m_ev.seq
+                        yield _format_sse(m_ev)
                     return
 
                 while True:
@@ -1745,9 +1865,13 @@ async def stream_session_events(
                         ev = await asyncio.wait_for(queue.get(), timeout=15.0)
                         if ev is None:
                             break
-                        if ev.seq <= sent_seq:
+                        if ev.seq <= sent_seq or ev.seq in streamed_beyond_gap:
                             continue
-                        if ev.payload.get("truncated") or ev.seq > sent_seq + 1:
+                        if (
+                            pending_gap_seq is not None
+                            or ev.payload.get("truncated")
+                            or ev.seq > sent_seq + 1
+                        ):
                             missed = await asyncio.to_thread(
                                 STORE.load_events, session_id, after_seq=sent_seq
                             )
@@ -1760,18 +1884,52 @@ async def stream_session_events(
                                 if m_ev.seq <= sent_seq:
                                     continue
                                 sent_seq = m_ev.seq
+                                if m_ev.seq in streamed_beyond_gap:
+                                    streamed_beyond_gap.discard(m_ev.seq)
+                                    continue
                                 yield _format_sse(m_ev)
                                 if m_ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
                                     return
-                            if ev.payload.get("truncated") or ev.seq <= sent_seq:
+                            if pending_gap_seq is not None and sent_seq >= pending_gap_seq:
+                                pending_gap_seq = None
+                                streamed_beyond_gap.clear()
+                            if ev.payload.get("truncated"):
+                                if ev.seq > sent_seq:
+                                    pending_gap_seq = (
+                                        ev.seq
+                                        if pending_gap_seq is None
+                                        else min(pending_gap_seq, ev.seq)
+                                    )
                                 continue
-                        sent_seq = ev.seq
+                            if ev.seq <= sent_seq:
+                                continue
+                        if pending_gap_seq is not None:
+                            streamed_beyond_gap.add(ev.seq)
+                        else:
+                            sent_seq = ev.seq
                         yield _format_sse(ev)
                         if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
                             break
                     except TimeoutError:
                         if await request.is_disconnected():
                             break
+                        if pending_gap_seq is not None:
+                            missed = await asyncio.to_thread(
+                                STORE.load_events, session_id, after_seq=sent_seq
+                            )
+                            for m_ev in missed:
+                                if m_ev.seq <= sent_seq:
+                                    continue
+                                sent_seq = m_ev.seq
+                                if m_ev.seq in streamed_beyond_gap:
+                                    streamed_beyond_gap.discard(m_ev.seq)
+                                    continue
+                                yield _format_sse(m_ev)
+                                if m_ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                                    return
+                            if sent_seq >= pending_gap_seq:
+                                pending_gap_seq = None
+                                streamed_beyond_gap.clear()
                         yield ": keep-alive\n\n"
                         rec = await asyncio.to_thread(STORE.load_session_record, session_id)
                         if rec and (
@@ -1782,7 +1940,7 @@ async def stream_session_events(
                                 STORE.load_events, session_id, after_seq=sent_seq
                             )
                             for m_ev in final_missed:
-                                if m_ev.seq <= sent_seq:
+                                if m_ev.seq <= sent_seq or m_ev.seq in streamed_beyond_gap:
                                     continue
                                 sent_seq = m_ev.seq
                                 yield _format_sse(m_ev)
@@ -1813,6 +1971,11 @@ async def stream_session_events(
                 yield _format_sse(past)
 
             if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+                for tail in list(session.events):
+                    if tail.seq <= sent_seq:
+                        continue
+                    sent_seq = tail.seq
+                    yield _format_sse(tail)
                 return
 
             while True:
@@ -1831,6 +1994,11 @@ async def stream_session_events(
                         break
                     yield ": keep-alive\n\n"
                     if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+                        for tail in list(session.events):
+                            if tail.seq <= sent_seq:
+                                continue
+                            sent_seq = tail.seq
+                            yield _format_sse(tail)
                         break
         finally:
             dec_sse_streams()

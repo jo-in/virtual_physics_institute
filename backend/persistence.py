@@ -405,7 +405,7 @@ VALUES
 ON CONFLICT (project_id) DO NOTHING;
 """
 _FALLBACK_MCTS_INTRINSIC_VALUE_DDL = """
-ALTER TABLE vpi_mcts_checkpoints ADD COLUMN intrinsic_value REAL;
+ALTER TABLE vpi_mcts_checkpoints ADD COLUMN intrinsic_value DOUBLE PRECISION;
 """
 _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_world_events WHERE session_id = ?",

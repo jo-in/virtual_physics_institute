@@ -223,6 +223,7 @@ def configure_logging(*, force: bool = False) -> logging.Logger:
             pkg_logger.removeHandler(handler)
 
     handler = logging.StreamHandler()
+    handler.addFilter(_RedactingFilter())
     fmt = _resolved_log_format()
     handler.setFormatter(JsonLogFormatter() if fmt == "json" else TextLogFormatter())
     pkg_logger.addHandler(handler)

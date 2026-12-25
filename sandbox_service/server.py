@@ -28,7 +28,11 @@ from starlette.routing import Route
 
 from backend.provers.cadabra_prover import run_cadabra_verification
 from backend.provers.lean4_prover import run_lean4_verification
-from backend.provers.sandbox import is_native_verifier_request, mark_sandbox_server_process
+from backend.provers.sandbox import (
+    is_native_verifier_request,
+    mark_sandbox_server_process,
+    register_secret_mount_dir,
+)
 from backend.provers.suite import detect_prover_toolchains
 from backend.provers.sympy_prover import run_sympy_check
 from backend.schemas import ProverCheckResult
@@ -94,6 +98,8 @@ def _init_security_and_auth() -> None:
     token_str = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN", "").strip()
     token_file = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN_FILE", "").strip()
     unlink_token_file = os.environ.pop("VPI_SANDBOX_UNLINK_TOKEN_FILE", "").strip() == "1"
+    if token_file:
+        register_secret_mount_dir(Path(token_file).parent)
 
     if not token_str and token_file:
         p = Path(token_file)
@@ -127,7 +133,7 @@ def _init_security_and_auth() -> None:
         native_present = [
             name
             for name in ("lean4", "cadabra2")
-            if isinstance(tcs.get(name), dict) and tcs[name].get("available")
+            if isinstance(tcs.get(name), dict) and tcs[name].get("native")
         ]
         if native_present:
             logger.warning(
@@ -145,6 +151,8 @@ def _init_security_and_auth() -> None:
 
     tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip()
     tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip()
+    if tls_key:
+        register_secret_mount_dir(Path(tls_key).parent)
     tls_ca = os.environ.get("VPI_SANDBOX_TLS_CLIENT_CA_FILE", "").strip()
     allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
 
@@ -165,7 +173,7 @@ def _init_security_and_auth() -> None:
     max_reqs = _parse_int_env("VPI_SANDBOX_MAX_REQUESTS", 0, minimum=0)
     if max_reqs > 0:
         # +/- 10% jitter
-        _MAX_REQUESTS_THRESHOLD = int(max_reqs * random.uniform(0.9, 1.1))  # nosec B311
+        _MAX_REQUESTS_THRESHOLD = max(1, int(max_reqs * random.uniform(0.9, 1.1)))  # nosec B311
     else:
         _MAX_REQUESTS_THRESHOLD = 0
 
@@ -308,16 +316,19 @@ async def verify_endpoint(request: Request) -> Response:
     slot_released = False
     worker_entered = False
 
-    def _release_slot() -> None:
+    def _release_slot_locked() -> None:
         global _ACTIVE_REQUESTS, _ACTIVE_NATIVE_REQUESTS
         nonlocal slot_released
+        if slot_released:
+            return
+        slot_released = True
+        _ACTIVE_REQUESTS = max(0, _ACTIVE_REQUESTS - 1)
+        if is_native:
+            _ACTIVE_NATIVE_REQUESTS = max(0, _ACTIVE_NATIVE_REQUESTS - 1)
+
+    def _release_slot() -> None:
         with _CONCURRENCY_LOCK:
-            if slot_released:
-                return
-            slot_released = True
-            _ACTIVE_REQUESTS = max(0, _ACTIVE_REQUESTS - 1)
-            if is_native:
-                _ACTIVE_NATIVE_REQUESTS = max(0, _ACTIVE_NATIVE_REQUESTS - 1)
+            _release_slot_locked()
 
     def _run_in_worker() -> ProverCheckResult | None:
         nonlocal worker_entered
@@ -345,9 +356,8 @@ async def verify_endpoint(request: Request) -> Response:
             result = await asyncio.to_thread(_run_in_worker)
         except BaseException:
             with _CONCURRENCY_LOCK:
-                should_release = not worker_entered and not slot_released
-            if should_release:
-                _release_slot()
+                if not worker_entered and not slot_released:
+                    _release_slot_locked()
             raise
         if result is None:
             return JSONResponse({"error": f"Unsupported prover: {req.prover}"}, status_code=400)

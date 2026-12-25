@@ -1098,12 +1098,18 @@ class BudgetedLLMClient:
                     if isinstance(exc, LLMResponseTruncatedError):
                         ceiling = _max_output_tokens_ceiling(cfg.provider, eff_model)
                         if cfg.provider == "anthropic":
-                            env_base = get_anthropic_max_tokens()
-                            prof_base = _anthropic_model_profile(eff_model).default_max_tokens
-                            base_max = max(env_base, prof_base)
-                            max_tokens_override = min(
-                                _MAX_ANTHROPIC_MAX_TOKENS, max(ceiling, base_max * 2)
-                            )
+                            prof = _anthropic_model_profile(eff_model)
+                            prof_base = prof.default_max_tokens
+                            if prof.thinking_mode == "none":
+                                max_tokens_override = min(
+                                    ceiling, max(prof_base, prof_base * 2)
+                                )
+                            else:
+                                env_base = get_anthropic_max_tokens()
+                                base_max = max(env_base, prof_base)
+                                max_tokens_override = min(
+                                    _MAX_ANTHROPIC_MAX_TOKENS, max(ceiling, base_max * 2)
+                                )
                         else:
                             base_max = min(DEFAULT_ANTHROPIC_MAX_TOKENS, ceiling)
                             max_tokens_override = min(ceiling, max(base_max, base_max * 2))

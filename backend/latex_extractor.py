@@ -8,6 +8,7 @@ import io
 import lzma
 import re
 import tarfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -232,7 +233,7 @@ def extract_tex_from_archive_bytes(
                     tex_entries.append((member.name, data.decode("utf-8", errors="replace")))
     except LatexExtractionError:
         raise
-    except (tarfile.TarError, EOFError, OSError, lzma.LZMAError):
+    except (tarfile.TarError, EOFError, OSError, lzma.LZMAError, zlib.error):
         tar_opened = False
 
     if tar_opened:
@@ -256,7 +257,7 @@ def extract_tex_from_archive_bytes(
                 decompressed = _read_stream_bounded(gz, max_decompressed_bytes)
         except LatexExtractionError:
             raise
-        except (OSError, EOFError) as exc:
+        except (OSError, EOFError, zlib.error) as exc:
             raise LatexExtractionError("Failed to decompress gzip TeX payload.") from exc
         text = decompressed.decode("utf-8", errors="replace")
         if not text.strip():

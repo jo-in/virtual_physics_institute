@@ -239,6 +239,8 @@ class DeliberationSession:
         self._db_write_lock = threading.Lock()
         self._persist_epoch: int = 0
         self._committed_persist_epoch: int = 0
+        self._committed_node_epochs: dict[str, int] = {}
+        self._committed_ledger_epochs: dict[int, int] = {}
         self._pending_event_rows: list[Row] = []
         self._pending_ledger_rows: list[Row] = []
         self._pending_node_rows: list[Row] = []
@@ -1526,12 +1528,22 @@ class DeliberationSession:
         try:
             with self._db_write_lock:
                 is_newest = epoch > self._committed_persist_epoch
+                filtered_ledger = [
+                    r for r in ledger_rows if epoch > self._committed_ledger_epochs.get(int(r[1]), 0)
+                ]
+                filtered_nodes = [
+                    r for r in node_rows if epoch > self._committed_node_epochs.get(str(r[0]), 0)
+                ]
                 self.store.write_rows(
                     session_row=session_row if is_newest else None,
                     event_rows=event_rows,
-                    ledger_rows=ledger_rows,
-                    node_rows=node_rows,
+                    ledger_rows=filtered_ledger,
+                    node_rows=filtered_nodes,
                 )
+                for r in filtered_ledger:
+                    self._committed_ledger_epochs[int(r[1])] = epoch
+                for r in filtered_nodes:
+                    self._committed_node_epochs[str(r[0])] = epoch
                 if is_newest:
                     if lemma_graph_snapshot is not None:
                         self.store.save_lemma_graph(lemma_graph_snapshot)
@@ -1562,12 +1574,26 @@ class DeliberationSession:
             def _write_batch() -> None:
                 with self._db_write_lock:
                     is_newest = epoch > self._committed_persist_epoch
+                    filtered_ledger = [
+                        r
+                        for r in ledger_rows
+                        if epoch > self._committed_ledger_epochs.get(int(r[1]), 0)
+                    ]
+                    filtered_nodes = [
+                        r
+                        for r in node_rows
+                        if epoch > self._committed_node_epochs.get(str(r[0]), 0)
+                    ]
                     store.write_rows(
                         session_row=session_row if is_newest else None,
                         event_rows=event_rows,
-                        ledger_rows=ledger_rows,
-                        node_rows=node_rows,
+                        ledger_rows=filtered_ledger,
+                        node_rows=filtered_nodes,
                     )
+                    for r in filtered_ledger:
+                        self._committed_ledger_epochs[int(r[1])] = epoch
+                    for r in filtered_nodes:
+                        self._committed_node_epochs[str(r[0])] = epoch
                     if is_newest:
                         if lemma_graph_snapshot is not None:
                             store.save_lemma_graph(lemma_graph_snapshot)

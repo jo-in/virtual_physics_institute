@@ -289,8 +289,8 @@ class PostgresAdvisoryLock:
                     "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
                     "AND objsubid = 1 AND granted = true "
                     "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
-                    "AND classid::bigint = %s AND objid::bigint = %s)",
-                    (classid, objid),
+                    "AND classid = %s::oid AND objid = %s::oid)",
+                    (str(classid), str(objid)),
                 )
             ).fetchone()
             return bool(row and row[0])
@@ -415,9 +415,27 @@ class RedisJobQueue:
         client = self._redis()
         await client.lrem(self.PROCESSING_KEY, 1, raw)
 
-    async def requeue_inflight(self) -> int:
+    async def requeue_inflight(self, lock: SessionLockBackend | None = None) -> int:
         client = self._redis()
         count = 0
+        if lock is not None:
+            items = await client.lrange(self.PROCESSING_KEY, 0, -1)
+            for raw in reversed(items):
+                try:
+                    job = DeliberationJob.from_json(raw)
+                except (ValueError, KeyError, TypeError):
+                    await client.lrem(self.PROCESSING_KEY, 1, raw)
+                    continue
+                if await lock.is_locked(job.session_id):
+                    continue
+                removed = await client.lrem(self.PROCESSING_KEY, 1, raw)
+                if not removed:
+                    continue
+                added = await client.sadd(self.QUEUED_SET_KEY, job.session_id)
+                if added:
+                    await client.lpush(self.QUEUE_KEY, raw)
+                    count += 1
+            return count
         while True:
             raw = await client.lmove(self.PROCESSING_KEY, self.QUEUE_KEY, src="RIGHT", dest="LEFT")
             if raw is None:
@@ -637,18 +655,22 @@ class DeliberationWorker:
             return outcome
         finally:
             if outcome is not None:
-                await self.queue.ack(job)
                 if outcome == "locked":
                     attempts = self._locked_requeues.get(job.session_id, 0)
-                    if attempts < 10 and not await self.queue.is_cancelled(job.session_id):
+                    max_attempts = 30 if self.pace_seconds > 0 else 10
+                    if attempts < max_attempts and not await self.queue.is_cancelled(job.session_id):
                         self._locked_requeues[job.session_id] = attempts + 1
                         base_delay = 0.05 if self.pace_seconds == 0 else 0.5
                         await asyncio.sleep(min(5.0, base_delay * (attempts + 1)))
                         await self.queue.enqueue(job)
                     else:
                         self._locked_requeues.pop(job.session_id, None)
+                    await self.queue.ack(job)
                 else:
                     self._locked_requeues.pop(job.session_id, None)
+                    await self.queue.ack(job)
+            elif isinstance(self.queue, RedisJobQueue):
+                self.queue._raw_inflight.pop(job.job_id, None)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         """Continuously process queued jobs until `stop_event` is set, with transient error backoff."""
@@ -745,6 +767,12 @@ async def _run_cli_worker() -> None:  # pragma: no cover - CLI entrypoint
         pubsub=pubsub,
     )
     try:
+        try:
+            requeued = await queue.requeue_inflight(lock=lock)
+            if requeued:
+                logger.info("Requeued %d orphaned inflight job(s) on worker startup", requeued)
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to requeue orphaned inflight jobs on startup", exc_info=True)
         await worker.run_forever(stop_event=stop_event)
     finally:
         if pubsub is not None:

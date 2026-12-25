@@ -79,6 +79,32 @@ def _strip_cadabra_comments(cdb_code: str) -> str:
     return "".join(out)
 
 
+_PYTHON_STRING_PREFIXES = frozenset({"r", "u", "b", "f", "fr", "rf", "br", "rb"})
+
+
+def _is_string_prefix_before(code: str, quote_idx: int) -> bool:
+    """Return True if the token immediately preceding `quote_idx` is a Python string prefix."""
+    end = quote_idx
+    start = end
+    while start > 0 and (code[start - 1].isalnum() or code[start - 1] == "_"):
+        start -= 1
+    if start == end:
+        return False
+    return code[start:end].lower() in _PYTHON_STRING_PREFIXES
+
+
+def _is_primed_index_quote(code: str, quote_idx: int) -> bool:
+    """Return True when `'` at `quote_idx` is a Cadabra2 primed index/symbol rather than a string quote."""
+    if quote_idx <= 0:
+        return False
+    prev = code[quote_idx - 1]
+    if prev in ("'", "}", ")", "]"):
+        return True
+    if prev.isalnum() or prev == "_":
+        return not _is_string_prefix_before(code, quote_idx)
+    return False
+
+
 def _strip_cadabra_comments_and_strings(cdb_code: str) -> str:
     """Strip `# ...` comments and string literal contents while preserving Cadabra2 primed indices."""
     out: list[str] = []
@@ -109,21 +135,16 @@ def _strip_cadabra_comments_and_strings(cdb_code: str) -> str:
                 continue
             i += 1
             continue
+        if ch == "'" and _is_primed_index_quote(cdb_code, i):
+            # Primed index/symbol in Cadabra2 (e.g., a', a''', R_{a' b'}), not a string literal.
+            out.append(ch)
+            i += 1
+            continue
         if cdb_code[i : i + 3] in ('"""', "'''"):
             in_quote = cdb_code[i : i + 3]
             i += 3
             continue
-        if ch == '"':
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "'":
-            prev = cdb_code[i - 1] if i > 0 else ""
-            if prev and (prev.isalnum() or prev in ("_", "'", "}", ")", "]")):
-                # Primed index/symbol in Cadabra2 (e.g., a', R_{a' b'}), not a string literal.
-                out.append(ch)
-                i += 1
-                continue
+        if ch in ('"', "'"):
             in_quote = ch
             i += 1
             continue

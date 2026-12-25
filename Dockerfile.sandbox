@@ -62,7 +62,7 @@ CMD ["python", "-m", "sandbox_service"]
 
 FROM sympy AS full
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 ARG INSTALL_LEAN4=0
 ARG INSTALL_CADABRA2=0
 # Pin elan release version and require an explicit SHA-256 checksum when INSTALL_LEAN4=1.

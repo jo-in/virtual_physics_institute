@@ -28,7 +28,7 @@ from backend.orchestrator.session import DeliberationSession
 from backend.persistence import PersistenceStore
 from backend.provers import sandbox as sb
 from backend.provers.sympy_prover import run_sympy_check
-from backend.pubsub import PostgresNotifyPubSub, RedisPubSub
+from backend.pubsub import RedisPubSub
 from backend.schemas import LLMConfig, PhaseId, WorldEvent
 from backend.worker import (
     DeliberationJob,
@@ -189,7 +189,9 @@ async def test_pr7_13_process_one_does_not_ack_when_execute_raises(tmp_path: Pat
 
 
 @pytest.mark.unit
-async def test_pr7_15_async_flush_does_not_overwrite_newer_sync_flush(tmp_path: Path) -> None:
+async def test_pr7_15_async_flush_does_not_overwrite_newer_sync_flush(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     store = PersistenceStore(f"sqlite:///{(tmp_path / 'epoch.db').as_posix()}")
     try:
         session = DeliberationSession(
@@ -199,39 +201,65 @@ async def test_pr7_15_async_flush_does_not_overwrite_newer_sync_flush(tmp_path: 
             pace_seconds=0.0,
             store=store,
         )
-        # Take an older snapshot via async flush that pauses before DB write
-        orig_write = store.write_rows
-        entered_async_write = threading.Event()
-        release_async_write = threading.Event()
-        calls: list[str | None] = []
+        from backend.schemas import MCTSNodeCheckpoint
 
-        def _slow_first_write(**kwargs: Any) -> None:
-            sr = kwargs.get("session_row")
-            calls.append(str(sr) if sr is not None else None)
-            if len(calls) == 1:
-                entered_async_write.set()
-                release_async_write.wait(timeout=5.0)
-            orig_write(**kwargs)
-
-        store.write_rows = _slow_first_write  # type: ignore[method-assign]
+        # Seed epoch 1 state + node + ledger rows, then intercept asyncio.to_thread so a newer
+        # sync flush (epoch 2) commits BEFORE epoch 1's _write_batch runs.
         session.failure_reason = "old_reason"
-        async_task = asyncio.create_task(session._flush_persistence())
-        await asyncio.to_thread(entered_async_write.wait, 2.0)
+        old_node = MCTSNodeCheckpoint(
+            node_id="N-P1",
+            session_id=session.session_id,
+            branch_label="P1",
+            proposal_id="P1",
+            author_id="theorist",
+            author_name="Dr. Noether",
+            depth=1,
+            visits=1,
+            total_value=5.0,
+            mean_value=5.0,
+            prior_score=5.0,
+            intrinsic_value=5.0,
+        )
+        session._pending_node_rows.append(store.node_row(old_node))
+        session._pending_ledger_rows.append(
+            (session.session_id, 1, "theorist", 1, 8, 7, 1, "phase1", "test", "openai", "gpt-4o", 0, 0, 0.0)
+        )
 
-        # While async write is blocked, advance state and flush synchronously?
-        # Wait: _db_write_lock serializes the actual write; simulate a sync flush starting before
-        # async thread acquires _db_write_lock by bumping _persist_epoch directly via sync flush
-        # before the async write completes.
-        release_async_write.set()
-        await async_task
+        orig_to_thread = asyncio.to_thread
+        ran_sync = False
 
-        # Now directly verify epoch guard: a stale epoch write skips overwriting session_row
-        session.failure_reason = "newest_reason"
-        session._flush_persistence_sync()
-        committed = session._committed_persist_epoch
-        assert committed >= 2
+        async def _intercept_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal ran_sync
+            if not ran_sync:
+                ran_sync = True
+                session.failure_reason = "newest_reason"
+                new_node = old_node.model_copy(
+                    update={"visits": 2, "total_value": 18.0, "mean_value": 9.0, "intrinsic_value": 9.0}
+                )
+                session._pending_node_rows.append(store.node_row(new_node))
+                session._pending_ledger_rows.append(
+                    (session.session_id, 1, "theorist", 1, 8, 7, 1, "phase1", "test", "openai", "gpt-4o", 100, 50, 0.02)
+                )
+                session._flush_persistence_sync()
+            return await orig_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", _intercept_to_thread)
+        await session._flush_persistence()
+
+        assert ran_sync is True
+        assert session._committed_persist_epoch >= 2
         rec = store.load_session_record(session.session_id)
         assert rec is not None and rec["state"]["failure_reason"] == "newest_reason"
+        nodes = store.load_mcts_nodes(session.session_id)
+        nodes_by_id = {n.node_id: n for n in nodes}
+        assert "N-P1" in nodes_by_id
+        assert nodes_by_id["N-P1"].visits == 2 and nodes_by_id["N-P1"].mean_value == 9.0
+        with store._connect() as conn:
+            row = conn.execute(
+                "SELECT prompt_tokens, completion_tokens FROM vpi_budget_ledger WHERE session_id = ? AND ledger_seq = 1",
+                (session.session_id,),
+            ).fetchone()
+            assert row is not None and tuple(row) == (100, 50)
     finally:
         store.close()
 
@@ -243,26 +271,55 @@ async def test_pr7_15_async_flush_does_not_overwrite_newer_sync_flush(tmp_path: 
 
 @pytest.mark.unit
 async def test_pr7_3_pubsub_listener_teardown_does_not_pop_replacement_task() -> None:
-    for cls in (RedisPubSub, PostgresNotifyPubSub):
-        ps = cls("redis://unused" if cls is RedisPubSub else "postgresql://unused")
-        old_ready = asyncio.Event()
-        new_ready = asyncio.Event()
-        replacement_task = asyncio.create_task(asyncio.sleep(10))
-        try:
-            ps._listeners["s1"] = replacement_task
-            ps._listener_ready["s1"] = new_ready
+    subscribed_ev = asyncio.Event()
+    release_cleanup = asyncio.Event()
 
-            # Run a dummy _listen-style finally with current_task != replacement_task
-            if ps._listeners.get("s1") is asyncio.current_task():
-                ps._listeners.pop("s1", None)
-            if ps._listener_ready.get("s1") is old_ready:
-                ps._listener_ready.pop("s1", None)
+    class _FakePubSubClient:
+        async def subscribe(self, _channel: str) -> None:
+            subscribed_ev.set()
 
-            assert ps._listeners.get("s1") is replacement_task
-            assert ps._listener_ready.get("s1") is new_ready
-        finally:
-            replacement_task.cancel()
-            await asyncio.gather(replacement_task, return_exceptions=True)
+        async def listen(self) -> Any:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await release_cleanup.wait()
+                raise
+            yield {}  # pragma: no cover
+
+        async def unsubscribe(self, _channel: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeRedis:
+        def pubsub(self) -> _FakePubSubClient:
+            return _FakePubSubClient()
+
+    fake_redis = _FakeRedis()
+    ps = RedisPubSub("redis://unused", client=fake_redis)
+    ps._listen_client = fake_redis
+    ps._fanout.add("s1", 8)
+    old_ready = asyncio.Event()
+    ps._listener_ready["s1"] = old_ready
+    old_task = asyncio.create_task(ps._listen("s1", old_ready))
+    ps._listeners["s1"] = old_task
+    await asyncio.wait_for(subscribed_ev.wait(), timeout=2.0)
+
+    # Cancel old_task while a new client registers a replacement listener for "s1"
+    old_task.cancel()
+    new_ready = asyncio.Event()
+    replacement_task = asyncio.create_task(asyncio.sleep(30))
+    ps._listeners["s1"] = replacement_task
+    ps._listener_ready["s1"] = new_ready
+    try:
+        release_cleanup.set()
+        await asyncio.gather(old_task, return_exceptions=True)
+        assert ps._listeners.get("s1") is replacement_task
+        assert ps._listener_ready.get("s1") is new_ready
+    finally:
+        replacement_task.cancel()
+        await asyncio.gather(replacement_task, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -645,6 +702,12 @@ def test_pr7_followup_5_approve_spec_respects_failed_report_final_verification()
         title="Winner",
         author_id="theorist",
         author_name="Dr. Noether",
+        physical_regime="test",
+        assumptions=["a"],
+        core_ansatz_latex="E = mc^2",
+        steps=[],
+        limiting_cases=["v -> 0"],
+        falsifiable_prediction="test",
         generation=2,
         average_score=9.5,
         verification=VerificationArtifact(
@@ -660,7 +723,10 @@ def test_pr7_followup_5_approve_spec_respects_failed_report_final_verification()
         title="Final",
         winning_proposal_id="P1",
         final_verification_subject="P1",
-        ste100_markdown="ok",
+        contributors=["Dr. Noether"],
+        generations_completed=2,
+        total_llm_calls_used=1,
+        ste100_plain_english_markdown="ok",
         technical_paper_markdown="ok",
         final_verification=VerificationArtifact(
             code="assert False",
@@ -763,8 +829,8 @@ def test_pr7_followup_11_12_13_19_20_frontend_nginx_and_docs() -> None:
     assert "if (ok) await initAuthControls();" in api_js
     assert 'btn.classList.add("hidden");' in api_js
 
-    # #13: nginx case-insensitive map, 900s advance timeout, no limit_req on SSE, .env.example note
-    assert "~*^(localhost|127\\.0\\.0\\.1|\\[::1\\])" in nginx_conf
+    # #13: nginx case-insensitive quoted map, 900s advance timeout, no limit_req on SSE, .env.example note
+    assert "'~*^(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]{1,5})?$'" in nginx_conf
     assert "location ~ ^/api/sessions/[^/]+/(advance|mcts-rollout|fork)$" in nginx_conf
     assert "proxy_read_timeout 900s;" in nginx_conf
     sse_section = nginx_conf.split("location ~ ^/api/sessions/[^/]+/events$", 1)[1].split("}", 1)[0]
@@ -773,5 +839,400 @@ def test_pr7_followup_11_12_13_19_20_frontend_nginx_and_docs() -> None:
 
     # #20: docs synced
     assert "python:3.11-slim" in k8s_doc
-    assert "requeue_inflight()" in k8s_doc
+    assert "requeue_inflight(lock=lock)" in k8s_doc
     assert "$vpi_host_allowed" in dep_doc
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.static
+def test_pr7_round3_infra_dockerfile_compose_k8s_and_migration() -> None:
+    from backend import persistence
+
+    df_sb = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    assert "\nARG TARGETARCH\n" in df_sb
+    assert "ARG TARGETARCH=amd64" not in df_sb
+
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "VPI_ALLOWED_HOSTS: ${VPI_ALLOWED_HOSTS:-}" in compose
+
+    k8s_doc = (ROOT / "docs" / "KUBERNETES.md").read_text(encoding="utf-8")
+    assert 'VPI_TRUSTED_PROXIES: "10.128.0.0/14"' in k8s_doc
+
+    arch_doc = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "016_mcts_intrinsic_value.sql" in arch_doc
+
+    mig16 = (ROOT / "migrations" / "016_mcts_intrinsic_value.sql").read_text(encoding="utf-8").strip()
+    assert "DOUBLE PRECISION" in mig16
+    assert persistence._FALLBACK_MCTS_INTRINSIC_VALUE_DDL.strip() == mig16
+
+
+@pytest.mark.unit
+def test_pr7_round3_sandbox_safe_dunder_assert_soundness_and_secret_dirs(tmp_path: Path) -> None:
+    # Safe dunder methods like __init__ are allowed while forbidden dunders remain blocked
+    sb.validate_verification_ast(
+        "class Vec:\n    def __init__(self, x):\n        self.x = x\nassert Vec(3).x == 3\n",
+        require_assertion=True,
+    )
+    with pytest.raises(sb.UnsafeVerificationCodeError):
+        sb.validate_verification_ast(
+            "class S:\n    def __exit__(self, *a):\n        return True\nassert 2 + 2 == 4\n",
+            require_assertion=True,
+        )
+
+    # Swallowing failed assert via finally: raise ValueError(...) must FAIL at runtime
+    swallow_code = (
+        "x = 1\nassert x == 1\ntry:\n    try:\n        assert x == 999\n"
+        "    finally:\n        raise ValueError('swallow')\nexcept ValueError:\n    pass\n"
+    )
+    res_swallow = run_sympy_check(swallow_code)
+    assert res_swallow.status == "FAILED"
+
+    # Trivial `assert True` must not satisfy runtime assertion counter when real assert is skipped
+    trivial_bypass = "flag = 0\nif flag:\n    assert 1 == 2\nassert True\n"
+    res_trivial = run_sympy_check(trivial_bypass)
+    assert res_trivial.status == "FAILED"
+
+    # Registered secret mount dirs survive env var pop
+    custom_dir = tmp_path / "custom_secrets"
+    custom_dir.mkdir()
+    sb.register_secret_mount_dir(custom_dir)
+    try:
+        dirs = sb._secret_mount_dirs()
+        assert os.path.realpath(str(custom_dir)) in dirs
+    finally:
+        sb._EXTRA_SECRET_MOUNT_DIRS.discard(str(custom_dir))
+
+
+@pytest.mark.unit
+def test_pr7_round3_cadabra_lean4_logging_latex_and_paper_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import latex_extractor, logging_config
+    from backend.provers import cadabra_prover, lean4_prover
+
+    # Cadabra: prefixed strings stripped, triple-primed indices preserved
+    with pytest.raises(sb.UnsafeVerificationCodeError):
+        cadabra_prover.validate_cadabra_code("x = r'assert_zero(x)'\n")
+    stripped = cadabra_prover._strip_cadabra_comments_and_strings("a''' + b\ncanonicalise(ex)\n")
+    assert "a'''" in stripped and "canonicalise(ex)" in stripped
+
+    # Lean4: namespaced and dotted theorems qualified for #print axioms
+    lean_src = "namespace Physics\ntheorem energy_pos : True := trivial\nend Physics\nlemma Foo.bar : True := trivial\n"
+    assert lean4_prover._extract_qualified_lean_decls(lean_src) == ["Physics.energy_pos", "Foo.bar"]
+
+    # Logging: handler filter redacts child backend.* logger records
+    pkg = logging_config.configure_logging(force=True)
+    assert any(
+        any(isinstance(f, logging_config._RedactingFilter) for f in h.filters)
+        for h in pkg.handlers
+    )
+
+    # latex_extractor: corrupt gzip raising zlib.error converts to LatexExtractionError
+    corrupt_gz = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + b"\xff" * 8
+    with pytest.raises(latex_extractor.LatexExtractionError):
+        latex_extractor.extract_tex_from_archive_bytes(corrupt_gz)
+
+
+@pytest.mark.unit
+async def test_pr7_round3_paper_resolver_invalid_charset_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(paper_resolver, "_assert_public_host", AsyncMock(return_value=["93.184.216.34"]))
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"<html>ok</html>",
+            headers={"Content-Type": "text/html; charset=nonexistent-encoding-xyz"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        body, final_url = await paper_resolver._safe_fetch(
+            "https://arxiv.org/abs/2401.00001", http_client=client
+        )
+    assert "ok" in body
+    assert final_url == "https://arxiv.org/abs/2401.00001"
+
+
+@pytest.mark.unit
+async def test_pr7_round3_anthropic_legacy_ceiling_and_gpt5_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from backend.budget import BudgetGuard
+    from backend.llm_provider import (
+        BudgetedLLMClient,
+        LLMResponseTruncatedError,
+        _get_call_options,
+    )
+
+    # Legacy Anthropic model (thinking_mode == "none") must NOT exceed 8192 on truncation retry
+    monkeypatch.setenv("VPI_ANTHROPIC_MAX_TOKENS", "16384")
+    seen_overrides: list[int | None] = []
+    guard = BudgetGuard(agent_ids=["theorist"], max_calls_per_agent=5)
+    client = BudgetedLLMClient(
+        config=LLMConfig(provider="anthropic", model="claude-3-5-sonnet-20241022", api_key="sk-ant-test"),
+        budget_guard=guard,
+        agent_ids=["theorist"],
+    )
+
+    async def _fake_dispatch(_cfg: LLMConfig, _sys: str, _usr: str) -> str:
+        seen_overrides.append(_get_call_options().max_tokens_override)
+        if len(seen_overrides) == 1:
+            raise LLMResponseTruncatedError("truncated")
+        return json.dumps({"ok": True})
+
+    monkeypatch.setattr(client, "_dispatch_with_retry", _fake_dispatch)
+    res = await client.call_agent_json_ex(
+        agent_id="theorist",
+        agent_Role_prompt="role",
+        phase="phase1",
+        generation=1,
+        purpose="test",
+        user_prompt="prompt",
+        fallback_payload={},
+    )
+    assert res.fallback_reason is None
+    assert seen_overrides == [None, 8192]
+
+    # gpt-5 sends max_completion_tokens and omits temperature
+    captured_bodies: list[dict[str, Any]] = []
+
+    def _openai_handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    guard2 = BudgetGuard(agent_ids=["theorist"], max_calls_per_agent=5)
+    client2 = BudgetedLLMClient(
+        config=LLMConfig(provider="openai", model="gpt-5", api_key="sk-test"),
+        budget_guard=guard2,
+        agent_ids=["theorist"],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_openai_handler)) as mock_http:
+        monkeypatch.setattr(client2, "_client", lambda: mock_http)
+        res2 = await client2.call_agent_json_ex(
+            agent_id="theorist",
+            agent_Role_prompt="role",
+            phase="phase1",
+            generation=1,
+            purpose="test",
+            user_prompt="prompt",
+            fallback_payload={},
+        )
+    assert res2.fallback_reason is None
+    assert captured_bodies and "temperature" not in captured_bodies[0]
+    assert captured_bodies[0]["messages"][0]["role"] == "developer"
+
+
+@pytest.mark.unit
+def test_pr7_round3_grader_numpy2_scalars_and_sympy_matrix() -> None:
+    # NumPy 2.x np.float64 / np.complex128 and sympy.Matrix must pass AST validation and extract cleanly
+    for code, expected_kind in (
+        ("import numpy as np\nRESULT_EXPR = np.float64(3.25)\n", "float"),
+        ("import numpy as np\nRESULT_EXPR = np.complex128(1.5 - 2.5j)\n", "complex"),
+        ("import sympy as sp\nRESULT_EXPR = sp.Matrix([[1, 2], [3, 4]])\n", "srepr"),
+    ):
+        marker = "__VPI_TEST_M__"
+        script = grader.build_candidate_extract_script(code, marker)
+        sb.validate_verification_ast(script, require_assertion=False)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{expected_kind} failed: {proc.stderr}"
+        extracted = grader._parse_extracted_result(proc.stdout, marker)
+        assert extracted is not None
+        kind, payload = extracted
+        assert kind == expected_kind
+        if kind == "float":
+            assert float(payload) == pytest.approx(3.25)
+        elif kind == "complex":
+            assert complex(payload) == complex(1.5, -2.5)
+        elif kind == "srepr":
+            grader._validate_srepr_expr(payload)
+
+
+@pytest.mark.unit
+def test_pr7_round3_security_multi_header_forwarded_takes_rightmost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.requests import Request
+
+    monkeypatch.setenv("VPI_TRUSTED_PROXIES", "172.28.0.10/32")
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "query_string": b"",
+        "client": ("172.28.0.10", 12345),
+        "headers": [
+            (b"x-forwarded-for", b"198.51.100.1"),
+            (b"x-forwarded-for", b"203.0.113.99"),
+            (b"x-forwarded-proto", b"http"),
+            (b"x-forwarded-proto", b"https"),
+        ],
+    }
+    req = Request(scope)
+    assert security.extract_client_ip(req) == "203.0.113.99"
+    assert security.effective_request_scheme(req) == "https"
+
+
+@pytest.mark.unit
+async def test_pr7_round3_pubsub_subscribe_cleans_up_on_cancelled_error() -> None:
+    class _StallingPubSub:
+        async def subscribe(self, _channel: str) -> None:
+            await asyncio.sleep(30)
+
+        async def listen(self) -> Any:
+            yield {}  # pragma: no cover
+
+        async def unsubscribe(self, _channel: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeRedis:
+        def pubsub(self) -> _StallingPubSub:
+            return _StallingPubSub()
+
+        async def aclose(self) -> None:
+            return None
+
+    fake_redis = _FakeRedis()
+    ps = RedisPubSub("redis://unused", client=fake_redis)
+    ps._listen_client = fake_redis
+    sub_task = asyncio.create_task(ps.subscribe("sess_cancel"))
+    await asyncio.sleep(0.05)
+    sub_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sub_task
+    assert ps._fanout.has("sess_cancel") is False
+    assert "sess_cancel" not in ps._listeners
+    await ps.close()
+
+
+@pytest.mark.unit
+def test_pr7_round3_sandbox_service_max_requests_one_never_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sandbox_service import server as sb_srv
+
+    monkeypatch.setenv("VPI_ENV", "development")
+    monkeypatch.setenv("VPI_SANDBOX_MAX_REQUESTS", "1")
+    monkeypatch.delenv("VPI_SANDBOX_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("VPI_SANDBOX_AUTH_TOKEN_FILE", raising=False)
+    monkeypatch.setattr(sb_srv.random, "uniform", lambda _a, _b: 0.9)
+    try:
+        sb_srv._init_security_and_auth()
+        assert sb_srv._MAX_REQUESTS_THRESHOLD == 1
+    finally:
+        sb.mark_sandbox_server_process(False)
+
+
+@pytest.mark.unit
+async def test_pr7_round3_phase4_revote_gen1_children_and_phase5_preserves_failed() -> None:
+    from backend.schemas import Proposal, RubricVote, VerificationArtifact
+
+    # 1. Phase 4 re-voting when max_generations == 1 must still vote on new Gen-1 children
+    session = DeliberationSession(
+        problem="Gen-1 revote test",
+        scenario_key="custom",
+        budget_per_agent=8,
+        max_generations=1,
+        pace_seconds=0.0,
+    )
+    p1 = Proposal(
+        proposal_id="P1",
+        title="Orig",
+        author_id="theorist",
+        author_name="Dr. Noether",
+        physical_regime="r",
+        assumptions=["a"],
+        core_ansatz_latex="x=1",
+        steps=[],
+        limiting_cases=["c"],
+        falsifiable_prediction="p",
+        generation=1,
+        verification=VerificationArtifact(code="assert 1 == 1", status="VERIFIED"),
+    )
+    p2 = Proposal(
+        proposal_id="P-MCTS-1",
+        title="MCTS Child",
+        author_id="theorist",
+        author_name="Dr. Noether",
+        physical_regime="r",
+        assumptions=["a"],
+        core_ansatz_latex="x=2",
+        steps=[],
+        limiting_cases=["c"],
+        falsifiable_prediction="p",
+        generation=1,
+        verification=VerificationArtifact(code="assert 2 == 2", status="VERIFIED"),
+    )
+    session.proposals = [p1, p2]
+    # Simulate all agents already having voted on P1 in Gen 1
+    for aid, ag in session.agents.items():
+        if aid != p1.author_id:
+            session.votes.append(
+                RubricVote(
+                    voter_id=aid,
+                    voter_name=ag.profile.name,
+                    target_proposal_id="P1",
+                    generation=1,
+                    mathematical_consistency=8.0,
+                    limiting_case_recovery=8.0,
+                    empirical_compatibility=8.0,
+                    falsifiability=8.0,
+                    weighted_total=8.0,
+                    rationale="good",
+                )
+            )
+    await orch_phases.run_phase4_referee_gate_and_vote(session)
+    p2_votes = [v for v in session.votes if v.target_proposal_id == "P-MCTS-1"]
+    assert len(p2_votes) >= 1
+
+    # 2. Phase 5 must preserve FAILED status when winner passed standalone SymPy but failed spec/adversarial
+    s2 = DeliberationSession(
+        problem="Failed winner preservation",
+        scenario_key="custom",
+        budget_per_agent=8,
+        max_generations=1,
+        pace_seconds=0.0,
+    )
+    failed_winner = Proposal(
+        proposal_id="P1",
+        title="Failed Spec Winner",
+        author_id="theorist",
+        author_name="Dr. Noether",
+        physical_regime="r",
+        assumptions=["a"],
+        core_ansatz_latex="E = 1",
+        steps=[],
+        limiting_cases=["c"],
+        falsifiable_prediction="p",
+        generation=1,
+        average_score=9.0,
+        verification=VerificationArtifact(
+            code="x = 1\nassert x + 1 == 2\n",
+            status="FAILED",
+            trust_level="UNVERIFIED",
+            spec_checks_passed=0,
+            spec_checks_total=1,
+        ),
+    )
+    s2.proposals = [failed_winner]
+    s2.winning_proposal_id = "P1"
+    await orch_phases.run_phase5_synthesize_and_publish(s2)
+    assert s2.report is not None
+    assert s2.report.final_verification.status == "FAILED"
+    assert s2.report.final_verification.trust_level == "UNVERIFIED"

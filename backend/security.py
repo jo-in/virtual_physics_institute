@@ -838,13 +838,22 @@ def is_trusted_proxy_peer(peer_host: str) -> bool:
     return trust_proxy_headers()
 
 
+def _header_values(headers: Any, name: str) -> list[str]:
+    """Return all header values for `name` (supports Starlette `Headers.getlist` and plain `dict` mocks)."""
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return [str(v) for v in getlist(name)]
+    raw = headers.get(name) if hasattr(headers, "get") else None
+    return [str(raw)] if raw else []
+
+
 def effective_request_scheme(request: Request) -> str:
     """Return effective HTTP scheme, honoring `X-Forwarded-Proto` only from trusted proxies."""
     peer = request.client.host if request.client else ""
     if is_trusted_proxy_peer(peer):
-        xfp = (request.headers.get("x-forwarded-proto") or "").strip()
-        if xfp:
-            proto = xfp.rsplit(",", 1)[-1].strip().lower()
+        xfp_values = _header_values(request.headers, "x-forwarded-proto")
+        for raw_xfp in reversed(xfp_values):
+            proto = raw_xfp.rsplit(",", 1)[-1].strip().lower()
             if proto in {"http", "https"}:
                 return proto
     return (request.url.scheme or "http").lower()
@@ -874,14 +883,15 @@ def extract_client_ip(request: Request) -> str:
     """
     peer = request.client.host if request.client else "unknown"
     if is_trusted_proxy_peer(peer):
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            last = xff.rsplit(",", 1)[-1].strip()
-            if last:
-                return last
-        xri = request.headers.get("x-real-ip", "").strip()
-        if xri:
-            return xri
+        for raw_xff in reversed(_header_values(request.headers, "x-forwarded-for")):
+            for part in reversed(raw_xff.split(",")):
+                candidate = part.strip()
+                if candidate:
+                    return candidate
+        for raw_xri in reversed(_header_values(request.headers, "x-real-ip")):
+            candidate = raw_xri.strip()
+            if candidate:
+                return candidate
     return peer
 
 
