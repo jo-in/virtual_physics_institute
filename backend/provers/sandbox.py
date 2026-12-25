@@ -302,14 +302,17 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
         if ident is None:
             return
         _check_ascii_identifier(ident)
+        if ident.startswith("__vpi_"):
+            raise UnsafeVerificationCodeError(
+                f"Forbidden identifier '{ident}' in verification script."
+            )
         if ident in _PROTECTED_EXCEPTION_NAMES:
             raise UnsafeVerificationCodeError(
                 f"Rebinding built-in exception name '{ident}' is disallowed in verification scripts."
             )
         is_safe_dunder = (
             allow_safe_dunder
-            and ident.startswith("__")
-            and ident.endswith("__")
+            and ident in _SAFE_CLASS_DUNDER_DEFS
             and ident not in _FORBIDDEN_DUNDER_DEFS
         )
         if ident in FORBIDDEN_BUILTINS or ident in FORBIDDEN_NAMES or (
@@ -331,6 +334,13 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 )
             stack.extend(ast.iter_child_nodes(cur))
 
+    class_method_nodes: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for stmt in node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    class_method_nodes.add(stmt)
+
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_ascii_identifier(node.name)
@@ -338,7 +348,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Dunder method definition '{node.name}' is disallowed in verification scripts."
                 )
-            _check_binding_name(node.name, allow_safe_dunder=True)
+            _check_binding_name(node.name, allow_safe_dunder=(node in class_method_nodes))
         elif isinstance(node, ast.ClassDef):
             _check_binding_name(node.name)
         elif isinstance(node, ast.arg):
@@ -473,6 +483,54 @@ _FORBIDDEN_DUNDER_DEFS = frozenset(
         "__reduce__",
         "__reduce_ex__",
         "__class_getitem__",
+    }
+)
+_SAFE_CLASS_DUNDER_DEFS = frozenset(
+    {
+        "__init__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__ne__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__hash__",
+        "__bool__",
+        "__len__",
+        "__iter__",
+        "__next__",
+        "__getitem__",
+        "__setitem__",
+        "__delitem__",
+        "__contains__",
+        "__call__",
+        "__add__",
+        "__radd__",
+        "__sub__",
+        "__rsub__",
+        "__mul__",
+        "__rmul__",
+        "__truediv__",
+        "__rtruediv__",
+        "__floordiv__",
+        "__rfloordiv__",
+        "__mod__",
+        "__rmod__",
+        "__pow__",
+        "__rpow__",
+        "__matmul__",
+        "__rmatmul__",
+        "__neg__",
+        "__pos__",
+        "__abs__",
+        "__invert__",
+        "__complex__",
+        "__int__",
+        "__float__",
+        "__index__",
+        "__round__",
     }
 )
 
@@ -1031,8 +1089,9 @@ def _setup_sandbox():
         "isinstance", "issubclass", "int", "float", "complex", "str", "bool", "list",
         "tuple", "dict", "set", "frozenset", "slice", "repr", "iter", "next", "object",
         "AssertionError", "ValueError", "TypeError", "ZeroDivisionError", "ArithmeticError",
-        "OverflowError", "StopIteration", "NotImplementedError", "RuntimeError", "KeyError",
-        "IndexError", "PermissionError", "OSError", "Exception", "BaseException", "__build_class__",
+        "OverflowError", "FloatingPointError", "StopIteration", "NotImplementedError",
+        "RuntimeError", "RecursionError", "KeyError", "IndexError", "AttributeError",
+        "PermissionError", "OSError", "Exception", "BaseException", "__build_class__",
     )
 
     _restricted = {k: _raw_builtins[k] for k in _allowed_names if k in _raw_builtins}

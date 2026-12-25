@@ -1335,6 +1335,27 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
             await session._pause()
 
 
+def has_eligible_phase4_voters(session: DeliberationSession) -> bool:
+    """Return True iff at least one agent has non-reserve budget and an unvoted non-self target."""
+    active = [p for p in session.proposals if not p.pruned]
+    if not active:
+        return False
+    already_voted_pairs = {
+        (v.voter_id, v.target_proposal_id)
+        for v in session.votes
+        if v.generation == session.generation
+    }
+    for voter_id in session.agents:
+        if not session.budget.can_spend(voter_id, allow_reserve=False):
+            continue
+        if any(
+            p.author_id != voter_id and (voter_id, p.proposal_id) not in already_voted_pairs
+            for p in active
+        ):
+            return True
+    return False
+
+
 async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None:
     """Phase 4: Apply verification penalties, tally non-self rubric ballots, and update MCTS."""
     session._set_phase(PhaseId.REFEREE_GATE_VOTE)
@@ -1365,6 +1386,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
     ]
     already_voted_pairs = {(v.voter_id, v.target_proposal_id) for v in gen_votes}
     live_vote_failures = 0
+    live_voters_attempted = 0
     for voter_id, voter in session.agents.items():
         eligible_targets = [
             p
@@ -1386,6 +1408,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         voter_live = session.llm.is_live_for_agent(voter_id)
         default_ballot = {"ballots": [session._default_rubric_scores(p) for p in eligible_targets]}
         if voter_live:
+            live_voters_attempted += 1
             vote_call = await session.llm.call_agent_json_ex(
                 agent_id=voter_id,
                 agent_Role_prompt=f"You are {voter.profile.name}, {voter.profile.role_title}.",
@@ -1446,7 +1469,10 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         session.llm.is_live_provider
         and active
         and not gen_votes
-        and (live_vote_failures > 0 or any(p.verification.status != "FAILED" for p in active))
+        and (
+            live_vote_failures > 0
+            or (live_voters_attempted > 0 and any(p.verification.status != "FAILED" for p in active))
+        )
     ):
         from .session import PhaseExecutionError
 
@@ -1790,6 +1816,18 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             final_verif.trust_level = "UNVERIFIED"
             note = (
                 "Preserved FAILED status from prior constraint-spec / adversarial verification."
+            )
+            if note not in final_verif.stderr:
+                final_verif.stderr = f"{final_verif.stderr}\n{note}".strip()
+        elif (
+            winner.verification.status == "UNAVAILABLE"
+            or any(r.status == "UNAVAILABLE" for r in winner.verification.spec_check_results)
+        ):
+            final_verif.status = "UNAVAILABLE"
+            final_verif.trust_level = "UNVERIFIED"
+            note = (
+                "Preserved UNAVAILABLE status because prior constraint-spec / verifier checks "
+                "could not be completed."
             )
             if note not in final_verif.stderr:
                 final_verif.stderr = f"{final_verif.stderr}\n{note}".strip()

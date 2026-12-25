@@ -7,6 +7,7 @@ import html
 import json
 import re
 import socket
+import zlib
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
@@ -93,6 +94,75 @@ async def _assert_public_host(host: str) -> list[str]:
     return validated_ips
 
 
+async def _read_response_bounded(
+    resp: httpx.Response,
+    max_bytes: int,
+    *,
+    truncate: bool,
+) -> bytes:
+    """Stream an HTTP response body with a strict memory cap even under gzip/deflate Content-Encoding."""
+    if resp.is_stream_consumed:
+        data = resp.content
+        if len(data) > max_bytes:
+            if truncate:
+                return data[:max_bytes]
+            raise PaperResolutionError("Response body exceeds maximum allowed size.")
+        return data
+
+    enc = resp.headers.get("content-encoding", "").strip().lower()
+    buf = bytearray()
+    if enc in {"", "identity"}:
+        async for chunk in resp.aiter_raw():
+            if not chunk:
+                continue
+            remaining = max_bytes - len(buf)
+            if len(chunk) > remaining:
+                if truncate:
+                    buf.extend(chunk[:remaining])
+                    return bytes(buf)
+                raise PaperResolutionError("Response body exceeds maximum allowed size.")
+            buf.extend(chunk)
+            if truncate and len(buf) >= max_bytes:
+                return bytes(buf)
+        return bytes(buf)
+
+    if enc in {"gzip", "x-gzip", "deflate"}:
+        wbits = (zlib.MAX_WBITS | 32) if "gzip" in enc else zlib.MAX_WBITS
+        decompressor = zlib.decompressobj(wbits)
+        try:
+            async for chunk in resp.aiter_raw():
+                if not chunk:
+                    continue
+                remaining = max_bytes - len(buf)
+                limit = remaining if truncate else remaining + 1
+                if limit <= 0:
+                    if truncate:
+                        return bytes(buf)
+                    raise PaperResolutionError("Response body exceeds maximum allowed size.")
+                out = decompressor.decompress(chunk, limit)
+                buf.extend(out)
+                if len(buf) > max_bytes:
+                    raise PaperResolutionError("Response body exceeds maximum allowed size.")
+                if decompressor.unconsumed_tail:
+                    if truncate:
+                        return bytes(buf[:max_bytes])
+                    raise PaperResolutionError("Response body exceeds maximum allowed size.")
+                if truncate and len(buf) >= max_bytes:
+                    return bytes(buf[:max_bytes])
+            remaining = max_bytes - len(buf)
+            tail = decompressor.flush(remaining if truncate else remaining + 1)
+            buf.extend(tail)
+            if len(buf) > max_bytes:
+                if truncate:
+                    return bytes(buf[:max_bytes])
+                raise PaperResolutionError("Response body exceeds maximum allowed size.")
+        except zlib.error as exc:
+            raise PaperResolutionError("Failed to decompress HTTP response body.") from exc
+        return bytes(buf)
+
+    raise PaperResolutionError(f"Unsupported Content-Encoding: {enc!r}.")
+
+
 async def _safe_fetch(
     url: str,
     *,
@@ -109,7 +179,11 @@ async def _safe_fetch(
         host = (urlsplit(current).hostname or "").lower().rstrip(".")
         pinned_ips = await _assert_public_host(host)
         req_kwargs: dict[str, Any] = {
-            "headers": {"User-Agent": _USER_AGENT, "Accept": accept},
+            "headers": {
+                "User-Agent": _USER_AGENT,
+                "Accept": accept,
+                "Accept-Encoding": "identity",
+            },
             "timeout": timeout,
             "follow_redirects": False,
         }
@@ -127,16 +201,12 @@ async def _safe_fetch(
                 if resp.status_code >= 400:
                     raise PaperResolutionError(f"Remote server returned HTTP {resp.status_code}.")
 
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) >= max_bytes:
-                        break
+                raw_bytes = await _read_response_bounded(resp, max_bytes, truncate=True)
                 encoding = resp.encoding or "utf-8"
                 try:
-                    decoded = bytes(buf[:max_bytes]).decode(encoding, errors="replace")
+                    decoded = raw_bytes.decode(encoding, errors="replace")
                 except LookupError:
-                    decoded = bytes(buf[:max_bytes]).decode("utf-8", errors="replace")
+                    decoded = raw_bytes.decode("utf-8", errors="replace")
                 return decoded, current
         except PaperResolutionError:
             raise

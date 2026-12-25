@@ -9,6 +9,7 @@ from ..mcts import compute_proposal_reward
 from ..provers.coupling import apply_verification_strength
 from ..schemas import ZoneId
 from .mcts_runner import _score_verified_branch, checkpoint_fallback_template
+from .phases import has_eligible_phase4_voters
 from .prompts import build_beam_expansion_prompt, build_halving_refinement_prompt
 
 if TYPE_CHECKING:
@@ -205,6 +206,17 @@ async def _expand_and_verify_candidate(
     return child_prop
 
 
+def _allocate_unique_proposal_id(session: DeliberationSession, base_pid: str) -> str:
+    """Return a proposal ID not already used by `session.proposals` or `session.mcts.nodes`."""
+    existing_pids = {p.proposal_id for p in session.proposals}
+    candidate = base_pid
+    suffix = 2
+    while candidate in existing_pids or f"N-{candidate}" in session.mcts.nodes:
+        candidate = f"{base_pid}-r{suffix}"
+        suffix += 1
+    return candidate
+
+
 async def run_beam_search_batch(session: DeliberationSession) -> None:
     """Verifier-guided Beam Search: maintain top-k verified branches across depths."""
     beam_width = max(1, min(6, session.beam_width))
@@ -244,7 +256,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
             if not available:
                 break
             author_id = available[(slot_idx - 1) % len(available)]
-            pid = f"P-BEAM-D{depth_idx}-{slot_idx}"
+            pid = _allocate_unique_proposal_id(session, f"P-BEAM-D{depth_idx}-{slot_idx}")
             parent_nid = f"N-{parent_prop.proposal_id}"
             parent_node = session.mcts.nodes.get(parent_nid)
             bb_json = json.dumps(
@@ -326,7 +338,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
     if (
         session.llm.is_live_provider
         and created_total > 0
-        and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
+        and has_eligible_phase4_voters(session)
     ):
         await session._run_phase4_referee_gate_and_vote()
 
@@ -379,7 +391,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 continue
 
             author_id = available[(idx - 1) % len(available)]
-            pid = f"P-SH-R{round_num}-{idx}"
+            pid = _allocate_unique_proposal_id(session, f"P-SH-R{round_num}-{idx}")
             parent_nid = f"N-{contender.proposal_id}"
             parent_node = session.mcts.nodes.get(parent_nid)
             bb_json = json.dumps(
@@ -475,7 +487,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
     if (
         session.llm.is_live_provider
         and created_total > 0
-        and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
+        and has_eligible_phase4_voters(session)
     ):
         await session._run_phase4_referee_gate_and_vote()
 

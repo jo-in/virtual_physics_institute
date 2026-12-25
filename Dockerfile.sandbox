@@ -94,7 +94,8 @@ RUN if [ "${INSTALL_CADABRA2}" = "1" ]; then \
       "${PKG_MGR}" install -y cadabra2 && "${PKG_MGR}" clean all; \
     fi
 
-ENV PHYSLEAN_PROJECT_DIR=/opt/physlean \
+ENV ELAN_HOME=/opt/elan \
+    PHYSLEAN_PROJECT_DIR=/opt/physlean \
     PATH="/opt/elan/bin:${PATH}"
 
 USER 65532:65532

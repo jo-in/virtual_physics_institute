@@ -83,6 +83,7 @@ from .schemas import (
     PhaseId,
     TestLLMConnectionRequest,
     UpdateProjectRequest,
+    WorldEvent,
 )
 from .security import (
     SESSION_COOKIE_NAME,
@@ -354,9 +355,92 @@ async def _check_queue_capacity() -> None:
         raise _too_many_runs()
 
 
-def _start_run_task(session_id: str, session: DeliberationSession) -> asyncio.Task[None]:
-    """Run `session.run_all()` in the background with failure reporting and cleanup."""
-    task = asyncio.create_task(session.run_all())
+def _start_run_task(
+    session_id: str,
+    session: DeliberationSession,
+    *,
+    lock_owner: str | None = None,
+    lock_ttl: float = 120.0,
+) -> asyncio.Task[None]:
+    """Run `session.run_all()` in the background with optional distributed lock renewal and cleanup."""
+
+    async def _run_with_lock() -> None:
+        if lock_owner is None:
+            await session.run_all()
+            return
+        lock_lost = False
+        inner_task = asyncio.create_task(session.run_all())
+
+        async def _renew_loop() -> None:
+            nonlocal lock_lost
+            consecutive_errors = 0
+            while True:
+                await asyncio.sleep(lock_ttl / 3.0)
+                try:
+                    ok = await SESSION_LOCK.renew(session_id, lock_owner, ttl_seconds=lock_ttl)
+                    if not ok:
+                        logger.warning(
+                            "Inline auto-run session lock renewal returned False; aborting run",
+                            extra={"session_id": session_id},
+                        )
+                        lock_lost = True
+                        session._suppress_persistence = True
+                        if SESSIONS.get(session_id) is session:
+                            SESSIONS.pop(session_id, None)
+                        if not inner_task.done():
+                            inner_task.cancel()
+                        return
+                    consecutive_errors = 0
+                except Exception:  # noqa: BLE001
+                    consecutive_errors += 1
+                    logger.warning(
+                        "Inline auto-run session lock renewal failed (%d/2)",
+                        consecutive_errors,
+                        extra={"session_id": session_id},
+                        exc_info=True,
+                    )
+                    if consecutive_errors >= 2:
+                        lock_lost = True
+                        session._suppress_persistence = True
+                        if SESSIONS.get(session_id) is session:
+                            SESSIONS.pop(session_id, None)
+                        if not inner_task.done():
+                            inner_task.cancel()
+                        return
+
+        renew_task = asyncio.create_task(_renew_loop())
+        try:
+            await inner_task
+        except asyncio.CancelledError:
+            if not inner_task.done():
+                inner_task.cancel()
+                try:
+                    await inner_task
+                except asyncio.CancelledError:
+                    pass
+            if lock_lost:
+                return
+            raise
+        finally:
+            renew_task.cancel()
+            try:
+                await renew_task
+            except asyncio.CancelledError:
+                pass
+            if lock_lost:
+                if SESSIONS.get(session_id) is session:
+                    SESSIONS.pop(session_id, None)
+            else:
+                try:
+                    await SESSION_LOCK.release(session_id, lock_owner)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Inline auto-run session lock release failed",
+                        extra={"session_id": session_id},
+                        exc_info=True,
+                    )
+
+    task = asyncio.create_task(_run_with_lock())
     SESSION_TASKS[session_id] = task
     SESSION_TASK_OWNERS[session_id] = session.owner_id
     task.add_done_callback(lambda t: _on_run_task_done(session_id, session, t))
@@ -565,6 +649,7 @@ async def _session_mutation_lock(session_id: str) -> AsyncIterator[None]:
         sess = SESSIONS.get(session_id)
         if sess is not None:
             sess._suppress_persistence = True
+            SESSIONS.pop(session_id, None)
         if caller_task is not None and not caller_task.done():
             caller_task.cancel()
 
@@ -610,7 +695,11 @@ async def _session_mutation_lock(session_id: str) -> AsyncIterator[None]:
             await renew_task
         except asyncio.CancelledError:
             pass
-        if not lock_lost:
+        if lock_lost:
+            cached = SESSIONS.get(session_id)
+            if cached is not None and cached._suppress_persistence:
+                SESSIONS.pop(session_id, None)
+        else:
             try:
                 await SESSION_LOCK.release(session_id, owner)
             except Exception:  # noqa: BLE001
@@ -1477,7 +1566,25 @@ async def create_session(
             )
         else:
             _check_run_capacity(principal.user_id)
-            _start_run_task(session.session_id, session)
+            run_owner = f"run-{uuid.uuid4().hex}"
+            acquired = await SESSION_LOCK.acquire(session.session_id, run_owner, ttl_seconds=120.0)
+            if not acquired:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Session is locked by another operation or worker; retry shortly.",
+                )
+            try:
+                _start_run_task(session.session_id, session, lock_owner=run_owner, lock_ttl=120.0)
+            except Exception:
+                try:
+                    await SESSION_LOCK.release(session.session_id, run_owner)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to release inline auto-run lock after startup error",
+                        extra={"session_id": session.session_id},
+                        exc_info=True,
+                    )
+                raise
 
     return _snapshot_for_principal(session, principal)
 
@@ -1623,8 +1730,12 @@ async def resume_persisted_session(
                     )
         else:
             start_owner = f"resume-{uuid.uuid4().hex}"
-            if await SESSION_LOCK.acquire(session_id, start_owner, ttl_seconds=30.0):
+            if await SESSION_LOCK.acquire(session_id, start_owner, ttl_seconds=120.0):
+                lock_transferred = False
                 try:
+                    session = await _get_or_restore_session_async(
+                        session_id, principal, fresh=_is_distributed_mode()
+                    )
                     existing = SESSION_TASKS.get(session_id)
                     if (
                         (existing is None or existing.done())
@@ -1633,16 +1744,20 @@ async def resume_persisted_session(
                     ):
                         _check_run_capacity(session.owner_id)
                         session.failure_reason = None
-                        _start_run_task(session_id, session)
-                finally:
-                    try:
-                        await SESSION_LOCK.release(session_id, start_owner)
-                    except Exception:  # noqa: BLE001
-                        logger.warning(
-                            "Inline resume lock release failed",
-                            extra={"session_id": session_id},
-                            exc_info=True,
+                        _start_run_task(
+                            session_id, session, lock_owner=start_owner, lock_ttl=120.0
                         )
+                        lock_transferred = True
+                finally:
+                    if not lock_transferred:
+                        try:
+                            await SESSION_LOCK.release(session_id, start_owner)
+                        except Exception:  # noqa: BLE001
+                            logger.warning(
+                                "Inline resume lock release failed",
+                                extra={"session_id": session_id},
+                                exc_info=True,
+                            )
     return _snapshot_for_principal(session, principal)
 
 
@@ -1833,7 +1948,33 @@ async def stream_session_events(
         async def _pubsub_event_generator() -> AsyncIterator[str]:
             sent_seq = last_event_id
             pending_gap_seq: int | None = None
-            streamed_beyond_gap: set[int] = set()
+            buffered_events: dict[int, WorldEvent] = {}
+            terminal_types = ("session_completed", "session_failed", "session_cancelled")
+
+            async def _load_db_gap(
+                *, wait_for_target: int | None = None, max_wait_s: float = 0.05
+            ) -> list[WorldEvent]:
+                deadline = asyncio.get_running_loop().time() + max_wait_s
+                while True:
+                    missed = await asyncio.to_thread(
+                        STORE.load_events, session_id, after_seq=sent_seq
+                    )
+                    if wait_for_target is None or any(m.seq >= wait_for_target for m in missed):
+                        return missed
+                    now = asyncio.get_running_loop().time()
+                    if now >= deadline:
+                        return missed
+                    await asyncio.sleep(min(0.05, deadline - now))
+
+            def _drain_contiguous_buffered() -> list[WorldEvent]:
+                drained: list[WorldEvent] = []
+                nonlocal sent_seq
+                while (sent_seq + 1) in buffered_events:
+                    nxt = buffered_events.pop(sent_seq + 1)
+                    sent_seq = nxt.seq
+                    drained.append(nxt)
+                return drained
+
             inc_sse_streams()
             try:
                 history = await asyncio.to_thread(
@@ -1865,71 +2006,92 @@ async def stream_session_events(
                         ev = await asyncio.wait_for(queue.get(), timeout=15.0)
                         if ev is None:
                             break
-                        if ev.seq <= sent_seq or ev.seq in streamed_beyond_gap:
+                        if ev.seq <= sent_seq:
                             continue
-                        if (
-                            pending_gap_seq is not None
-                            or ev.payload.get("truncated")
-                            or ev.seq > sent_seq + 1
-                        ):
-                            missed = await asyncio.to_thread(
-                                STORE.load_events, session_id, after_seq=sent_seq
+                        if ev.payload.get("truncated"):
+                            pending_gap_seq = (
+                                ev.seq
+                                if pending_gap_seq is None
+                                else min(pending_gap_seq, ev.seq)
                             )
-                            if ev.payload.get("truncated") and not any(m.seq >= ev.seq for m in missed):
-                                await asyncio.sleep(0.05)
-                                missed = await asyncio.to_thread(
-                                    STORE.load_events, session_id, after_seq=sent_seq
-                                )
+                            missed = await _load_db_gap(
+                                wait_for_target=pending_gap_seq, max_wait_s=0.05
+                            )
                             for m_ev in missed:
                                 if m_ev.seq <= sent_seq:
                                     continue
                                 sent_seq = m_ev.seq
-                                if m_ev.seq in streamed_beyond_gap:
-                                    streamed_beyond_gap.discard(m_ev.seq)
-                                    continue
+                                buffered_events.pop(m_ev.seq, None)
                                 yield _format_sse(m_ev)
-                                if m_ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                                if m_ev.event_type in terminal_types:
+                                    return
+                            if sent_seq >= pending_gap_seq:
+                                pending_gap_seq = None
+                                for b_ev in _drain_contiguous_buffered():
+                                    yield _format_sse(b_ev)
+                                    if b_ev.event_type in terminal_types:
+                                        return
+                            continue
+                        if pending_gap_seq is not None or ev.seq > sent_seq + 1:
+                            if len(buffered_events) < 512:
+                                buffered_events[ev.seq] = ev
+                            if pending_gap_seq is None:
+                                pending_gap_seq = sent_seq + 1
+                            is_terminal = ev.event_type in terminal_types
+                            missed = await _load_db_gap(
+                                wait_for_target=ev.seq if is_terminal else pending_gap_seq,
+                                max_wait_s=2.0 if is_terminal else 0.05,
+                            )
+                            for m_ev in missed:
+                                if m_ev.seq <= sent_seq:
+                                    continue
+                                sent_seq = m_ev.seq
+                                buffered_events.pop(m_ev.seq, None)
+                                yield _format_sse(m_ev)
+                                if m_ev.event_type in terminal_types:
                                     return
                             if pending_gap_seq is not None and sent_seq >= pending_gap_seq:
                                 pending_gap_seq = None
-                                streamed_beyond_gap.clear()
-                            if ev.payload.get("truncated"):
-                                if ev.seq > sent_seq:
-                                    pending_gap_seq = (
-                                        ev.seq
-                                        if pending_gap_seq is None
-                                        else min(pending_gap_seq, ev.seq)
-                                    )
-                                continue
-                            if ev.seq <= sent_seq:
-                                continue
-                        if pending_gap_seq is not None:
-                            streamed_beyond_gap.add(ev.seq)
-                        else:
-                            sent_seq = ev.seq
+                                for b_ev in _drain_contiguous_buffered():
+                                    yield _format_sse(b_ev)
+                                    if b_ev.event_type in terminal_types:
+                                        return
+                            if is_terminal:
+                                for b_seq in sorted(buffered_events):
+                                    b_ev = buffered_events[b_seq]
+                                    if b_ev.seq <= sent_seq:
+                                        continue
+                                    sent_seq = b_ev.seq
+                                    yield _format_sse(b_ev)
+                                return
+                            continue
+                        sent_seq = ev.seq
                         yield _format_sse(ev)
-                        if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                        if ev.event_type in terminal_types:
                             break
+                        for b_ev in _drain_contiguous_buffered():
+                            yield _format_sse(b_ev)
+                            if b_ev.event_type in terminal_types:
+                                return
                     except TimeoutError:
                         if await request.is_disconnected():
                             break
                         if pending_gap_seq is not None:
-                            missed = await asyncio.to_thread(
-                                STORE.load_events, session_id, after_seq=sent_seq
-                            )
+                            missed = await _load_db_gap(max_wait_s=0.0)
                             for m_ev in missed:
                                 if m_ev.seq <= sent_seq:
                                     continue
                                 sent_seq = m_ev.seq
-                                if m_ev.seq in streamed_beyond_gap:
-                                    streamed_beyond_gap.discard(m_ev.seq)
-                                    continue
+                                buffered_events.pop(m_ev.seq, None)
                                 yield _format_sse(m_ev)
-                                if m_ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                                if m_ev.event_type in terminal_types:
                                     return
                             if sent_seq >= pending_gap_seq:
                                 pending_gap_seq = None
-                                streamed_beyond_gap.clear()
+                                for b_ev in _drain_contiguous_buffered():
+                                    yield _format_sse(b_ev)
+                                    if b_ev.event_type in terminal_types:
+                                        return
                         yield ": keep-alive\n\n"
                         rec = await asyncio.to_thread(STORE.load_session_record, session_id)
                         if rec and (
@@ -1940,9 +2102,10 @@ async def stream_session_events(
                                 STORE.load_events, session_id, after_seq=sent_seq
                             )
                             for m_ev in final_missed:
-                                if m_ev.seq <= sent_seq or m_ev.seq in streamed_beyond_gap:
+                                if m_ev.seq <= sent_seq:
                                     continue
                                 sent_seq = m_ev.seq
+                                buffered_events.pop(m_ev.seq, None)
                                 yield _format_sse(m_ev)
                             break
             finally:

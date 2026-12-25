@@ -242,8 +242,8 @@ class DeliberationSession:
         self._committed_node_epochs: dict[str, int] = {}
         self._committed_ledger_epochs: dict[int, int] = {}
         self._pending_event_rows: list[Row] = []
-        self._pending_ledger_rows: list[Row] = []
-        self._pending_node_rows: list[Row] = []
+        self._pending_ledger_rows: list[Any] = []
+        self._pending_node_rows: list[Any] = []
 
         self.budget = BudgetGuard(
             agent_ids=list(self.agents.keys()),
@@ -777,6 +777,7 @@ class DeliberationSession:
                                 },
                             )
                     self._last_failed_phase = None
+                    self.failure_reason = None
                     return self.phase
                 except BaseException:
                     failed_phase = self.phase
@@ -1487,24 +1488,34 @@ class DeliberationSession:
                 missing.add(env_var)
         return sorted(missing)
 
-    def _take_persistence_batch(self) -> tuple[Row, list[Row], list[Row], list[Row]]:
+    @staticmethod
+    def _unpack_epoched_row(item: Any, default_epoch: int) -> tuple[int, Row]:
+        if len(item) == 2 and isinstance(item[0], int) and isinstance(item[1], tuple):
+            r_epoch, row = item
+            return (r_epoch if r_epoch > 0 else default_epoch, row)
+        return (default_epoch, item)
+
+    def _take_persistence_batch(
+        self,
+    ) -> tuple[Row, list[Row], list[tuple[int, Row]], list[tuple[int, Row]]]:
         """Snapshot pending DB rows and current session row in memory (safe on event-loop thread)."""
+        epoch = self._persist_epoch
         session_row = self._build_session_row()
         event_rows = self._pending_event_rows
         self._pending_event_rows = []
-        ledger_rows = self._pending_ledger_rows
+        ledger_rows = [self._unpack_epoched_row(item, epoch) for item in self._pending_ledger_rows]
         self._pending_ledger_rows = []
-        node_rows = self._pending_node_rows + [
-            PersistenceStore.node_row(node) for node in self.mcts.drain_dirty()
-        ]
+        node_rows = [
+            self._unpack_epoched_row(item, epoch) for item in self._pending_node_rows
+        ] + [(epoch, PersistenceStore.node_row(node)) for node in self.mcts.drain_dirty()]
         self._pending_node_rows = []
         return session_row, event_rows, ledger_rows, node_rows
 
     def _requeue_persistence_batch(
         self,
         event_rows: list[Row],
-        ledger_rows: list[Row],
-        node_rows: list[Row],
+        ledger_rows: list[tuple[int, Row]],
+        node_rows: list[tuple[int, Row]],
     ) -> None:
         if event_rows:
             self._pending_event_rows = event_rows + self._pending_event_rows
@@ -1529,21 +1540,25 @@ class DeliberationSession:
             with self._db_write_lock:
                 is_newest = epoch > self._committed_persist_epoch
                 filtered_ledger = [
-                    r for r in ledger_rows if epoch > self._committed_ledger_epochs.get(int(r[1]), 0)
+                    (r_epoch, r)
+                    for r_epoch, r in ledger_rows
+                    if r_epoch > self._committed_ledger_epochs.get(int(r[1]), 0)
                 ]
                 filtered_nodes = [
-                    r for r in node_rows if epoch > self._committed_node_epochs.get(str(r[0]), 0)
+                    (r_epoch, r)
+                    for r_epoch, r in node_rows
+                    if r_epoch > self._committed_node_epochs.get(str(r[0]), 0)
                 ]
                 self.store.write_rows(
                     session_row=session_row if is_newest else None,
                     event_rows=event_rows,
-                    ledger_rows=filtered_ledger,
-                    node_rows=filtered_nodes,
+                    ledger_rows=[r for _, r in filtered_ledger],
+                    node_rows=[r for _, r in filtered_nodes],
                 )
-                for r in filtered_ledger:
-                    self._committed_ledger_epochs[int(r[1])] = epoch
-                for r in filtered_nodes:
-                    self._committed_node_epochs[str(r[0])] = epoch
+                for r_epoch, r in filtered_ledger:
+                    self._committed_ledger_epochs[int(r[1])] = r_epoch
+                for r_epoch, r in filtered_nodes:
+                    self._committed_node_epochs[str(r[0])] = r_epoch
                 if is_newest:
                     if lemma_graph_snapshot is not None:
                         self.store.save_lemma_graph(lemma_graph_snapshot)
@@ -1575,25 +1590,25 @@ class DeliberationSession:
                 with self._db_write_lock:
                     is_newest = epoch > self._committed_persist_epoch
                     filtered_ledger = [
-                        r
-                        for r in ledger_rows
-                        if epoch > self._committed_ledger_epochs.get(int(r[1]), 0)
+                        (r_epoch, r)
+                        for r_epoch, r in ledger_rows
+                        if r_epoch > self._committed_ledger_epochs.get(int(r[1]), 0)
                     ]
                     filtered_nodes = [
-                        r
-                        for r in node_rows
-                        if epoch > self._committed_node_epochs.get(str(r[0]), 0)
+                        (r_epoch, r)
+                        for r_epoch, r in node_rows
+                        if r_epoch > self._committed_node_epochs.get(str(r[0]), 0)
                     ]
                     store.write_rows(
                         session_row=session_row if is_newest else None,
                         event_rows=event_rows,
-                        ledger_rows=filtered_ledger,
-                        node_rows=filtered_nodes,
+                        ledger_rows=[r for _, r in filtered_ledger],
+                        node_rows=[r for _, r in filtered_nodes],
                     )
-                    for r in filtered_ledger:
-                        self._committed_ledger_epochs[int(r[1])] = epoch
-                    for r in filtered_nodes:
-                        self._committed_node_epochs[str(r[0])] = epoch
+                    for r_epoch, r in filtered_ledger:
+                        self._committed_ledger_epochs[int(r[1])] = r_epoch
+                    for r_epoch, r in filtered_nodes:
+                        self._committed_node_epochs[str(r[0])] = r_epoch
                     if is_newest:
                         if lemma_graph_snapshot is not None:
                             store.save_lemma_graph(lemma_graph_snapshot)
@@ -1675,18 +1690,19 @@ class DeliberationSession:
         if ledger_seq is None:
             return
         new_row = PersistenceStore.ledger_row(self.session_id, ledger_seq, record)
-        for i, existing in enumerate(self._pending_ledger_rows):
+        for i, item in enumerate(self._pending_ledger_rows):
+            _, existing = self._unpack_epoched_row(item, 0)
             if existing[0] == self.session_id and existing[1] == ledger_seq:
-                self._pending_ledger_rows[i] = new_row
+                self._pending_ledger_rows[i] = (0, new_row)
                 return
-        self._pending_ledger_rows.append(new_row)
+        self._pending_ledger_rows.append((0, new_row))
 
     def _on_budget_consumed(self, record: BudgetRecord) -> None:
         agent = self.agents[record.agent_id]
         agent.calls_used = record.call_number
         if self.store is not None and not self._suppress_persistence:
             self._pending_ledger_rows.append(
-                PersistenceStore.ledger_row(self.session_id, len(self.budget.ledger), record)
+                (0, PersistenceStore.ledger_row(self.session_id, len(self.budget.ledger), record))
             )
         self._emit(
             "budget_updated",

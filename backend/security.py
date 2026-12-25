@@ -1091,6 +1091,17 @@ class TrustedHostGuardMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if (
+            scope_type == "http"
+            and scope.get("path") in {"/healthz", "/readyz"}
+            and scope.get("method", "GET") in {"GET", "HEAD"}
+            and hostname is not None
+        ):
+            ip = _literal_ip(hostname)
+            if hostname == "localhost" or (ip is not None and (ip.is_loopback or ip.is_private)):
+                await self.app(scope, receive, send)
+                return
+
         if scope_type == "websocket":
             await send({"type": "websocket.close", "code": 1008})
             return

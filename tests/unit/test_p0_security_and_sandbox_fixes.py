@@ -308,16 +308,20 @@ async def test_p0_6_empty_dns_rejected_and_unsafe_endpoint_reraised(
 async def test_p0_6_pinned_ip_transport_rewrites_host_and_sets_sni(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from backend.llm_provider import _PINNED_DIAL_TARGET, _PinnedIPNetworkBackend
+
     captured: dict[str, Any] = {}
 
     async def _fake_super(self: Any, request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
         captured["host_header"] = request.headers.get("host")
         captured["sni"] = request.extensions.get("sni_hostname")
+        captured["pinned_target"] = _PINNED_DIAL_TARGET.get()
         return httpx.Response(200, json={"ok": True})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _fake_super)
     transport = _PinnedIPAsyncTransport()
+    assert isinstance(getattr(transport._pool, "_network_backend", None), _PinnedIPNetworkBackend)
     req = httpx.Request(
         "POST",
         "https://api.example.com/v1/chat/completions",
@@ -325,9 +329,11 @@ async def test_p0_6_pinned_ip_transport_rewrites_host_and_sets_sni(
     )
     resp = await transport.handle_async_request(req)
     assert resp.status_code == 200
-    assert captured["url"] == "https://93.184.216.34/v1/chat/completions"
+    assert captured["url"] == "https://api.example.com/v1/chat/completions"
     assert captured["host_header"] == "api.example.com"
     assert captured["sni"] == "api.example.com"
+    assert captured["pinned_target"] == ("api.example.com", "93.184.216.34")
+    assert _PINNED_DIAL_TARGET.get() is None
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ import os
 import signal
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -345,6 +346,12 @@ class RedisJobQueue:
         "redis.call('RPUSH', KEYS[2], ARGV[2]) "
         "return 1 end return 0"
     )
+    _REQUEUE_ITEM_LUA = (
+        "if redis.call('LREM', KEYS[1], 1, ARGV[1]) > 0 then "
+        "if redis.call('SADD', KEYS[2], ARGV[2]) == 1 then "
+        "redis.call('LPUSH', KEYS[3], ARGV[1]) "
+        "return 1 end end return 0"
+    )
 
     def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
         self._url = (redis_url or "").strip() or get_redis_url()
@@ -428,12 +435,29 @@ class RedisJobQueue:
                     continue
                 if await lock.is_locked(job.session_id):
                     continue
+                if hasattr(client, "eval"):
+                    requeued = await client.eval(
+                        self._REQUEUE_ITEM_LUA,
+                        3,
+                        self.PROCESSING_KEY,
+                        self.QUEUED_SET_KEY,
+                        self.QUEUE_KEY,
+                        raw,
+                        job.session_id,
+                    )
+                    if requeued:
+                        count += 1
+                    continue
                 removed = await client.lrem(self.PROCESSING_KEY, 1, raw)
                 if not removed:
                     continue
                 added = await client.sadd(self.QUEUED_SET_KEY, job.session_id)
                 if added:
-                    await client.lpush(self.QUEUE_KEY, raw)
+                    try:
+                        await client.lpush(self.QUEUE_KEY, raw)
+                    except Exception:
+                        await client.srem(self.QUEUED_SET_KEY, job.session_id)
+                        raise
                     count += 1
             return count
         while True:
@@ -491,8 +515,12 @@ class DeliberationWorker:
             session.mark_failed(reason)
 
     async def execute_session_job(
-        self, session_id: str
-    ) -> Literal["completed", "cancelled", "failed", "not_found", "locked"]:
+        self,
+        session_id: str,
+        *,
+        stop_event: asyncio.Event | None = None,
+        ack_before_unlock: Callable[[], Awaitable[None]] | None = None,
+    ) -> Literal["completed", "cancelled", "failed", "not_found", "locked", "interrupted"]:
         """Execute all remaining phases for `session_id` while holding its distributed lock."""
         owner = uuid.uuid4().hex
         acquired = await self.lock.acquire(
@@ -508,6 +536,7 @@ class DeliberationWorker:
         cancelled_mid_phase = asyncio.Event()
         active_phase_task: asyncio.Task[Any] | None = None
         active_session: DeliberationSession | None = None
+        outcome: Literal["completed", "cancelled", "failed", "not_found", "locked", "interrupted"] | None = None
 
         async def _heartbeat() -> None:
             consecutive_errors = 0
@@ -573,7 +602,8 @@ class DeliberationWorker:
                 event_publisher=publisher,
             )
             if session is None:
-                return "not_found"
+                outcome = "not_found"
+                return outcome
             active_session = session
 
             session.failure_reason = None
@@ -581,30 +611,39 @@ class DeliberationWorker:
                 while session.phase != PhaseId.COMPLETED:
                     if lock_lost.is_set():
                         session._suppress_persistence = True
-                        return "locked"
+                        outcome = "locked"
+                        return outcome
                     if cancelled_mid_phase.is_set() or await self.queue.is_cancelled(session_id):
                         session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
                         await session._flush_persistence()
                         await self.queue.clear_cancelled(session_id)
-                        return "cancelled"
+                        outcome = "cancelled"
+                        return outcome
+                    if stop_event is not None and stop_event.is_set():
+                        await session._flush_persistence()
+                        outcome = "interrupted"
+                        return outcome
                     active_phase_task = asyncio.create_task(session.advance_one_phase())
                     try:
                         await active_phase_task
                     except asyncio.CancelledError:
                         if lock_lost.is_set():
                             session._suppress_persistence = True
-                            return "locked"
+                            outcome = "locked"
+                            return outcome
                         if cancelled_mid_phase.is_set():
                             session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
                             await session._flush_persistence()
                             await self.queue.clear_cancelled(session_id)
-                            return "cancelled"
+                            outcome = "cancelled"
+                            return outcome
                         raise
                     finally:
                         active_phase_task = None
                     if self.pace_seconds > 0:
                         await asyncio.sleep(self.pace_seconds)
-                return "completed"
+                outcome = "completed"
+                return outcome
             except SandboxUnavailableError as exc:
                 logger.error(
                     "Worker session job failed due to sandbox outage",
@@ -615,7 +654,8 @@ class DeliberationWorker:
                     session,
                     "Verification sandbox unavailable; resume this session when it is restored.",
                 )
-                return "failed"
+                outcome = "failed"
+                return outcome
             except PhaseExecutionError as exc:
                 logger.error(
                     "Worker session job failed in phase execution",
@@ -623,18 +663,33 @@ class DeliberationWorker:
                     exc_info=exc,
                 )
                 await self._mark_failed_async(session, str(exc))
-                return "failed"
+                outcome = "failed"
+                return outcome
             except Exception as exc:  # noqa: BLE001
                 logger.error("Worker session job failed", extra={"session_id": session_id}, exc_info=exc)
                 await self._mark_failed_async(
                     session,
                     "An internal error stopped this session. See server logs.",
                 )
-                return "failed"
+                outcome = "failed"
+                return outcome
         finally:
             heartbeat_task.cancel()
             cancel_watch_task.cancel()
             await asyncio.gather(heartbeat_task, cancel_watch_task, return_exceptions=True)
+            if (
+                outcome is not None
+                and outcome not in ("locked", "interrupted")
+                and ack_before_unlock is not None
+            ):
+                try:
+                    await ack_before_unlock()
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to ack job before releasing session lock",
+                        extra={"session_id": session_id},
+                        exc_info=True,
+                    )
             try:
                 await self.lock.release(session_id, owner)
             except Exception:  # noqa: BLE001
@@ -644,18 +699,41 @@ class DeliberationWorker:
                     exc_info=True,
                 )
 
-    async def process_one(self, timeout_seconds: float = 0.5) -> str | None:
+    async def process_one(
+        self,
+        timeout_seconds: float = 0.5,
+        *,
+        stop_event: asyncio.Event | None = None,
+    ) -> str | None:
         """Dequeue and execute at most one job; returns outcome or None if queue was empty."""
         job = await self.queue.dequeue(timeout_seconds=timeout_seconds)
         if job is None:
             return None
         outcome: str | None = None
+        acked = False
+
+        async def _ack_once() -> None:
+            nonlocal acked
+            if not acked:
+                acked = True
+                await self.queue.ack(job)
+
         try:
-            outcome = await self.execute_session_job(job.session_id)
+            if getattr(self.execute_session_job, "__func__", None) is DeliberationWorker.execute_session_job:
+                outcome = await self.execute_session_job(
+                    job.session_id,
+                    stop_event=stop_event,
+                    ack_before_unlock=_ack_once,
+                )
+            else:
+                outcome = await self.execute_session_job(job.session_id)
             return outcome
         finally:
             if outcome is not None:
-                if outcome == "locked":
+                if outcome == "interrupted":
+                    await self.queue.enqueue(job)
+                    await _ack_once()
+                elif outcome == "locked":
                     attempts = self._locked_requeues.get(job.session_id, 0)
                     max_attempts = 30 if self.pace_seconds > 0 else 10
                     if attempts < max_attempts and not await self.queue.is_cancelled(job.session_id):
@@ -665,23 +743,40 @@ class DeliberationWorker:
                         await self.queue.enqueue(job)
                     else:
                         self._locked_requeues.pop(job.session_id, None)
-                    await self.queue.ack(job)
+                    await _ack_once()
                 else:
                     self._locked_requeues.pop(job.session_id, None)
-                    await self.queue.ack(job)
+                    await _ack_once()
             elif isinstance(self.queue, RedisJobQueue):
                 self.queue._raw_inflight.pop(job.job_id, None)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         """Continuously process queued jobs until `stop_event` is set, with transient error backoff."""
         backoff = 0.5
+        sweep_interval = max(10.0, min(60.0, self.lock_ttl_seconds / 5.0))
+        last_sweep = time.monotonic()
+        needs_recovery_sweep = False
         while stop_event is None or not stop_event.is_set():
             try:
-                await self.process_one(timeout_seconds=0.5)
+                now = time.monotonic()
+                if (
+                    (needs_recovery_sweep or (now - last_sweep) >= sweep_interval)
+                    and hasattr(self.queue, "requeue_inflight")
+                ):
+                    try:
+                        requeued = await self.queue.requeue_inflight(lock=self.lock)
+                        if requeued:
+                            logger.info("Requeued %d orphaned inflight job(s)", requeued)
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Periodic inflight job sweep failed", exc_info=True)
+                    last_sweep = now
+                    needs_recovery_sweep = False
+                await self.process_one(timeout_seconds=0.5, stop_event=stop_event)
                 backoff = 0.5
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
+                needs_recovery_sweep = True
                 logger.error(
                     "Worker loop error; retrying in %.1fs",
                     backoff,

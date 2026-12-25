@@ -168,10 +168,12 @@ async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
             break
         created += 1
         await session._pause()
+    from .phases import has_eligible_phase4_voters
+
     if (
         session.llm.is_live_provider
         and created > 0
-        and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
+        and has_eligible_phase4_voters(session)
     ):
         await session._run_phase4_referee_gate_and_vote()
     session._search_batch_completed = True

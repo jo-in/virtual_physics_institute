@@ -17,6 +17,7 @@ from email.utils import parsedate_to_datetime
 from itertools import combinations
 from typing import Any, Literal
 
+import httpcore
 import httpx
 
 from .budget import BudgetGuard, BudgetRecord
@@ -186,27 +187,77 @@ def _record_call_usage(usage: tuple[int, int]) -> None:
         box[0] = usage
 
 
+_PINNED_DIAL_TARGET: ContextVar[tuple[str, str] | None] = ContextVar(
+    "_vpi_pinned_dial_target", default=None
+)
+
+
+class _PinnedIPNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Wrap an httpcore AsyncNetworkBackend to dial a pre-validated IP while keeping original Host/SNI."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pinned = _PINNED_DIAL_TARGET.get()
+        dial_host = host
+        if pinned is not None:
+            expected_host, pinned_ip = pinned
+            if host.lower().rstrip(".") == expected_host:
+                dial_host = pinned_ip
+        return await self._inner.connect_tcp(
+            host=dial_host,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self._inner.connect_unix_socket(
+            path=path, timeout=timeout, socket_options=socket_options
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
 class _PinnedIPAsyncTransport(httpx.AsyncHTTPTransport):
-    """AsyncHTTPTransport that pins TCP dialing to a pre-validated IP while preserving Host & TLS SNI."""
+    """AsyncHTTPTransport that pins TCP dialing to a pre-validated IP while preserving Host, SNI, and pool isolation."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        inner_backend = getattr(self._pool, "_network_backend", None)
+        if isinstance(inner_backend, httpcore.AsyncNetworkBackend) and not isinstance(
+            inner_backend, _PinnedIPNetworkBackend
+        ):
+            self._pool._network_backend = _PinnedIPNetworkBackend(inner_backend)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         pinned_ip = request.extensions.get("vpi_pinned_ip")
-        orig_url: httpx.URL | None = None
+        token: Any = None
         if isinstance(pinned_ip, str) and pinned_ip:
-            candidate_url = request.url
-            orig_host = candidate_url.host
+            orig_host = request.url.host
             if orig_host:
-                orig_url = candidate_url
-                orig_netloc = candidate_url.netloc.decode("ascii")
-                dial_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-                request.url = candidate_url.copy_with(host=dial_host)
-                request.headers["host"] = orig_netloc
-                request.extensions["sni_hostname"] = orig_host
+                request.extensions.setdefault("sni_hostname", orig_host)
+                token = _PINNED_DIAL_TARGET.set((orig_host.lower().rstrip("."), pinned_ip))
         try:
             return await super().handle_async_request(request)
         finally:
-            if orig_url is not None:
-                request.url = orig_url
+            if token is not None:
+                _PINNED_DIAL_TARGET.reset(token)
 
 
 def get_shared_http_client() -> httpx.AsyncClient:
@@ -1044,6 +1095,7 @@ class BudgetedLLMClient:
             try:
                 raw = await self._dispatch_with_retry(cfg, system_prompt, attempt_prompt)
                 pt, ct = usage_box[0]
+                usage_box[0] = (0, 0)
                 if pt or ct:
                     total_pt += pt
                     total_ct += ct

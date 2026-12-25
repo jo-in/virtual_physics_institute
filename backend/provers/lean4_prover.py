@@ -376,7 +376,16 @@ def run_lean4_verification(
     resolver = resolve_verifier_hook("_resolve_lean4_binary", _resolve_lean4_binary)
     lean_bin, lake_bin = resolver()
     physlean_dir = os.environ.get("PHYSLEAN_PROJECT_DIR", "")
-    has_physlean_project = bool(physlean_dir and Path(physlean_dir).is_dir() and lake_bin)
+    physlean_path = Path(physlean_dir) if physlean_dir else None
+    has_physlean_project = bool(
+        physlean_path is not None
+        and physlean_path.is_dir()
+        and (
+            (physlean_path / "lakefile.lean").is_file()
+            or (physlean_path / "lakefile.toml").is_file()
+        )
+        and lake_bin
+    )
 
     if lean_bin:
         code_to_run = stripped

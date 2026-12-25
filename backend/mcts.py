@@ -121,6 +121,18 @@ class MCTSDerivationTree:
         )
         pruned_flag = bool(proposal.pruned) if proposal is not None else False
 
+        if node_id == parent_node_id:
+            raise ValueError(f"MCTS self-loop rejected: node_id == parent_node_id ({node_id!r})")
+        anc_seen: set[str] = set()
+        anc_id: str | None = parent_node_id
+        while anc_id is not None and anc_id in self.nodes and anc_id not in anc_seen:
+            if anc_id == node_id:
+                raise ValueError(
+                    f"MCTS cycle rejected: {node_id!r} is an ancestor of {parent_node_id!r}"
+                )
+            anc_seen.add(anc_id)
+            anc_id = self.nodes[anc_id].parent_node_id
+
         node = MCTSNodeCheckpoint(
             node_id=node_id,
             session_id=self.session_id,
@@ -225,9 +237,11 @@ class MCTSDerivationTree:
     def backpropagate(self, node_id: str, reward: float) -> list[str]:
         """Propagate rollout reward from `node_id` up to `root` and persist updated checkpoints."""
         visited_path: list[str] = []
+        seen: set[str] = set()
         curr_id: str | None = node_id
 
-        while curr_id is not None and curr_id in self.nodes:
+        while curr_id is not None and curr_id in self.nodes and curr_id not in seen:
+            seen.add(curr_id)
             node = self.nodes[curr_id]
             node.visits += 1
             node.total_value = round(node.total_value + reward, 4)

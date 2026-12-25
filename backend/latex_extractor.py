@@ -23,6 +23,7 @@ from .paper_resolver import (
     _USER_AGENT,
     PaperResolutionError,
     _assert_public_host,
+    _read_response_bounded,
     validate_public_reference_url,
 )
 
@@ -512,6 +513,7 @@ async def _safe_fetch_bytes(
             "headers": {
                 "User-Agent": _USER_AGENT,
                 "Accept": "application/x-eprint-tar, application/gzip, application/x-tex, */*",
+                "Accept-Encoding": "identity",
             },
             "timeout": timeout,
             "follow_redirects": False,
@@ -538,12 +540,10 @@ async def _safe_fetch_bytes(
                 if content_length.isdigit() and int(content_length) > max_bytes:
                     raise LatexExtractionError("Archive exceeds maximum allowed size.")
 
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise LatexExtractionError("Archive exceeds maximum allowed size.")
-                return bytes(buf)
+                try:
+                    return await _read_response_bounded(resp, max_bytes, truncate=False)
+                except PaperResolutionError as exc:
+                    raise LatexExtractionError("Archive exceeds maximum allowed size.") from exc
         except LatexExtractionError:
             raise
         except httpx.HTTPError as exc:

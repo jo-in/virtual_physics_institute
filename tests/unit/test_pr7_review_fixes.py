@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import json
 import os
 import socket
 import socketserver
@@ -29,7 +30,7 @@ from backend.persistence import PersistenceStore
 from backend.provers import sandbox as sb
 from backend.provers.sympy_prover import run_sympy_check
 from backend.pubsub import RedisPubSub
-from backend.schemas import LLMConfig, PhaseId, WorldEvent
+from backend.schemas import LLMConfig, PhaseId, Proposal, VerificationArtifact, WorldEvent
 from backend.worker import (
     DeliberationJob,
     DeliberationWorker,
@@ -428,11 +429,28 @@ async def test_pr7_9_allowed_hosts_keeps_bare_ipv6_and_fails_closed_on_invalid(
 async def test_pr7_7_pinned_transport_restores_url_and_safe_fetch_keeps_hostname(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from backend.llm_provider import _PINNED_DIAL_TARGET, _PinnedIPNetworkBackend
+
     transport = _PinnedIPAsyncTransport()
+    dialed_hosts: list[str] = []
+
+    class _FakeInnerBackend:
+        async def connect_tcp(self, host: str, port: int, **_kw: Any) -> Any:
+            dialed_hosts.append(f"{host}:{port}")
+            return object()
+
+        async def connect_unix_socket(self, path: str, **_kw: Any) -> Any:
+            return object()
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    backend = _PinnedIPNetworkBackend(_FakeInnerBackend())  # type: ignore[arg-type]
     seen_urls: list[str] = []
 
     async def _fake_super_handle(self: Any, request: httpx.Request) -> httpx.Response:
         seen_urls.append(str(request.url))
+        await backend.connect_tcp(request.url.host, request.url.port or 443)
         return httpx.Response(200, text="ok", request=request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _fake_super_handle)
@@ -442,8 +460,10 @@ async def test_pr7_7_pinned_transport_restores_url_and_safe_fetch_keeps_hostname
         extensions={"vpi_pinned_ip": "93.184.216.34"},
     )
     await transport.handle_async_request(req)
-    assert seen_urls == ["https://93.184.216.34/abs/2401.00001"]
+    assert seen_urls == ["https://arxiv.org/abs/2401.00001"]
+    assert dialed_hosts == ["93.184.216.34:443"]
     assert str(req.url) == "https://arxiv.org/abs/2401.00001"
+    assert _PINNED_DIAL_TARGET.get() is None
 
     # Also verify _safe_fetch returns `current` (hostname), not mutated resp.url
     monkeypatch.setattr(paper_resolver, "_assert_public_host", AsyncMock(return_value=["93.184.216.34"]))
@@ -1258,3 +1278,582 @@ async def test_pr7_round3_phase4_revote_gen1_children_and_phase5_preserves_faile
     assert s2.report.final_verification.status == "FAILED"
     assert s2.report.final_verification.trust_level == "UNVERIFIED"
     assert "Preserved FAILED status" in s2.report.final_verification.stderr
+
+
+# ---------------------------------------------------------------------------
+# Round-4 PR #7 Review Fixes (#1–#14) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_pr7_round4_sandbox_blocks_vpi_check_assert_shadow_and_allows_attribute_error() -> None:
+    # Top-level, nested, and class-level shadowing of __vpi_check_assert__ must be rejected
+    for exploit in (
+        "assert 1 + 1 == 2\ndef __vpi_check_assert__(val, m):\n    return True\nassert 1 == 2\n",
+        "def f():\n    def __vpi_check_assert__(val, m):\n        return True\nassert 1 + 1 == 2\n",
+        "class C:\n    def __vpi_check_assert__(self, val, m):\n        return True\nassert 1 + 1 == 2\n",
+        "def __init__(x):\n    return x\nassert 1 + 1 == 2\n",
+    ):
+        with pytest.raises(sb.UnsafeVerificationCodeError):
+            sb.validate_verification_ast(exploit, require_assertion=True)
+
+    # Safe class dunder methods remain allowed
+    safe_cls = (
+        "class Vec:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x\n"
+        "    def __mul__(self, k):\n"
+        "        return Vec(self.x * k)\n"
+        "assert (Vec(3) * 2).x == 6\n"
+    )
+    sb.validate_verification_ast(safe_cls, require_assertion=True)
+
+    # Allowed exceptions (AttributeError, FloatingPointError, RecursionError) must exist at runtime
+    exc_code = (
+        "try:\n"
+        "    (1).missing_attr\n"
+        "except AttributeError:\n"
+        "    ok = True\n"
+        "assert ok is True\n"
+    )
+    sb.validate_verification_ast(exc_code, require_assertion=True)
+    res = run_sympy_check(exc_code, timeout_seconds=10.0, require_assertion=True)
+    assert res.status == "VERIFIED", res.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_pubsub_sse_buffers_post_gap_events_and_delivers_truncated_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = PersistenceStore(f"sqlite:///{(tmp_path / 'sse_order.db').as_posix()}")
+    try:
+        q: asyncio.Queue[WorldEvent | None] = asyncio.Queue()
+
+        class _FakePubSub:
+            async def subscribe(self, _sid: str) -> asyncio.Queue[WorldEvent | None]:
+                return q
+
+            async def unsubscribe(self, _sid: str, _q: Any) -> None:
+                return None
+
+            def publish_sync(self, _sid: str, _ev: WorldEvent) -> None:
+                return None
+
+        monkeypatch.setattr(app_mod, "STORE", store)
+        monkeypatch.setattr(app_mod, "EVENT_PUBSUB", _FakePubSub())
+        sess = DeliberationSession(
+            problem="SSE ordering test",
+            scenario_key="custom",
+            budget_per_agent=8,
+            pace_seconds=0.0,
+            store=store,
+        )
+        monkeypatch.setitem(app_mod.SESSIONS, sess.session_id, sess)
+
+        # Simulate Phase 5: seq=1 synthesis_ready (truncated in NOTIFY), seq=2 session_completed
+        # arriving on pub/sub BEFORE DB flush commits both rows.
+        await q.put(
+            WorldEvent(
+                seq=1,
+                event_type="synthesis_ready",
+                phase=PhaseId.SYNTHESIZE_PUBLISH,
+                generation=1,
+                payload={"truncated": True},
+            )
+        )
+        await q.put(
+            WorldEvent(
+                seq=2,
+                event_type="session_completed",
+                phase=PhaseId.COMPLETED,
+                generation=1,
+                payload={"winning_proposal_id": "P1"},
+            )
+        )
+
+        async def _delayed_db_flush() -> None:
+            await asyncio.sleep(0.08)
+            ev1 = WorldEvent(
+                seq=1,
+                event_type="synthesis_ready",
+                phase=PhaseId.SYNTHESIZE_PUBLISH,
+                generation=1,
+                payload={"report": {"title": "Full Final Report"}},
+            )
+            ev2 = WorldEvent(
+                seq=2,
+                event_type="session_completed",
+                phase=PhaseId.COMPLETED,
+                generation=1,
+                payload={"winning_proposal_id": "P1"},
+            )
+            store.write_rows(
+                event_rows=[
+                    PersistenceStore.event_row(sess.session_id, ev1),
+                    PersistenceStore.event_row(sess.session_id, ev2),
+                ]
+            )
+
+        flush_task = asyncio.create_task(_delayed_db_flush())
+        fake_req = type("_Req", (), {"headers": {}, "is_disconnected": AsyncMock(return_value=False)})()
+        principal = security.Principal(user_id=sess.owner_id, role="admin")
+        resp = await app_mod.stream_session_events(sess.session_id, fake_req, principal, after_seq=0)  # type: ignore[arg-type]
+        chunks = [str(c) async for c in resp.body_iterator]
+        await flush_task
+
+        seq_ids = [int(line.split(":", 1)[1].strip()) for c in chunks for line in c.splitlines() if line.startswith("id:")]
+        assert seq_ids == [1, 2]
+        assert "Full Final Report" in chunks[0]
+        assert "session_completed" in chunks[1]
+        app_mod.SESSIONS.pop(sess.session_id, None)
+    finally:
+        store.close()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_inline_run_holds_session_lock_and_lock_loss_evicts_cached_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = InMemorySessionLock()
+    monkeypatch.setattr(app_mod, "SESSION_LOCK", lock)
+    sess = DeliberationSession(
+        problem="Inline lock test",
+        scenario_key="custom",
+        budget_per_agent=4,
+        pace_seconds=0.0,
+        store=None,
+    )
+    started = asyncio.Event()
+    release_run = asyncio.Event()
+
+    async def _fake_run_all() -> None:
+        started.set()
+        await release_run.wait()
+
+    monkeypatch.setattr(sess, "run_all", _fake_run_all)
+    owner = "run-owner-test"
+    assert await lock.acquire(sess.session_id, owner, ttl_seconds=60.0)
+    task = app_mod._start_run_task(sess.session_id, sess, lock_owner=owner, lock_ttl=60.0)
+    await started.wait()
+    # Lock MUST stay held while run_all() is executing
+    assert await lock.is_locked(sess.session_id) is True
+    release_run.set()
+    await task
+    # Lock is released once run_all() finishes
+    assert await lock.is_locked(sess.session_id) is False
+
+    # Lock-loss fencing in _session_mutation_lock must evict the poisoned session from SESSIONS
+    class _FailingRenewLock(InMemorySessionLock):
+        async def renew(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
+            return False
+
+    fl = _FailingRenewLock()
+    monkeypatch.setattr(app_mod, "SESSION_LOCK", fl)
+    sess2 = DeliberationSession(
+        problem="Lock loss eviction",
+        scenario_key="custom",
+        budget_per_agent=4,
+        pace_seconds=0.0,
+        store=None,
+    )
+    app_mod.SESSIONS[sess2.session_id] = sess2
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+    with pytest.raises(app_mod.HTTPException) as exc_info:
+        async with app_mod._session_mutation_lock(sess2.session_id):
+            await asyncio.Event().wait()
+    assert exc_info.value.status_code == 409
+    assert sess2._suppress_persistence is True
+    assert sess2.session_id not in app_mod.SESSIONS
+
+
+@pytest.mark.unit
+def test_pr7_round4_mcts_cycle_guard_and_unique_search_proposal_ids() -> None:
+    from backend.mcts import MCTSDerivationTree
+    from backend.orchestrator.search_runners import _allocate_unique_proposal_id
+
+    tree = MCTSDerivationTree(session_id="s-cycle")
+    tree.ensure_root("problem", {})
+    tree.add_child_checkpoint(
+        node_id="N-P1",
+        parent_node_id="root",
+        branch_label="P1",
+        proposal=None,
+        author_id="a1",
+        author_name="A1",
+        blackboard_snapshot={},
+        prior_score=0.5,
+    )
+    with pytest.raises(ValueError, match="self-loop"):
+        tree.add_child_checkpoint(
+            node_id="N-P1",
+            parent_node_id="N-P1",
+            branch_label="self",
+            proposal=None,
+            author_id="a1",
+            author_name="A1",
+            blackboard_snapshot={},
+            prior_score=0.5,
+        )
+    with pytest.raises(ValueError, match="ancestor"):
+        tree.add_child_checkpoint(
+            node_id="root",
+            parent_node_id="N-P1",
+            branch_label="cycle",
+            proposal=None,
+            author_id="a1",
+            author_name="A1",
+            blackboard_snapshot={},
+            prior_score=0.5,
+        )
+    # Even if a malformed graph has a cycle in memory, backpropagate must terminate
+    tree.nodes["N-P1"].parent_node_id = "N-P1"
+    path = tree.backpropagate("N-P1", 0.9)
+    assert path == ["N-P1"]
+
+    sess = DeliberationSession(
+        problem="Unique ID test",
+        scenario_key="custom",
+        budget_per_agent=4,
+        pace_seconds=0.0,
+        store=None,
+    )
+    sess.proposals.append(
+        Proposal(
+            proposal_id="P-BEAM-D1-1",
+            title="Existing",
+            author_id="theorist",
+            author_name="Dr. Noether",
+            physical_regime="r",
+            assumptions=["a"],
+            core_ansatz_latex="x",
+            steps=[],
+            limiting_cases=["c"],
+            falsifiable_prediction="p",
+            generation=1,
+            verification=VerificationArtifact(code="", status="VERIFIED"),
+        )
+    )
+    assert _allocate_unique_proposal_id(sess, "P-BEAM-D1-1") == "P-BEAM-D1-1-r2"
+    assert _allocate_unique_proposal_id(sess, "P-BEAM-D1-2") == "P-BEAM-D1-2"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_trusted_host_middleware_exempts_health_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VPI_ALLOWED_HOSTS", "vpi.example.com")
+    seen_paths: list[str] = []
+
+    async def _inner(scope: Any, receive: Any, send: Any) -> None:
+        seen_paths.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    mw = security.TrustedHostGuardMiddleware(_inner)
+
+    async def _call(path: str, host: str) -> int:
+        status = 0
+
+        async def _send(msg: Any) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "headers": [(b"host", host.encode("ascii"))],
+        }
+        await mw(scope, AsyncMock(), _send)
+        return status
+
+    assert await _call("/healthz", "127.0.0.1:8090") == 200
+    assert await _call("/readyz", "10.244.0.5:8090") == 200
+    assert await _call("/api/sessions", "127.0.0.1:8090") == 400
+    assert await _call("/api/sessions", "vpi.example.com") == 200
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_worker_ack_before_unlock_and_stop_event_interrupt(tmp_path: Path) -> None:
+    from backend.worker import DeliberationJob, DeliberationWorker, RedisJobQueue
+
+    store = PersistenceStore(f"sqlite:///{(tmp_path / 'worker_r4.db').as_posix()}")
+    try:
+        sess = DeliberationSession(
+            problem="Worker stop_event test",
+            scenario_key="custom",
+            budget_per_agent=4,
+            pace_seconds=0.0,
+            store=store,
+        )
+        events: list[str] = []
+
+        class _OrderLock(InMemorySessionLock):
+            async def release(self, session_id: str, owner: str) -> None:
+                events.append("unlock")
+                await super().release(session_id, owner)
+
+        class _OrderQueue:
+            def __init__(self) -> None:
+                self.items: list[DeliberationJob] = [DeliberationJob.create(sess.session_id)]
+                self.enqueued: list[str] = []
+
+            async def enqueue(self, job: DeliberationJob) -> None:
+                self.enqueued.append(job.session_id)
+                self.items.append(job)
+
+            async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None:
+                return self.items.pop(0) if self.items else None
+
+            async def ack(self, job: DeliberationJob) -> None:
+                events.append("ack")
+
+            async def mark_cancelled(self, session_id: str) -> None:
+                return None
+
+            async def is_cancelled(self, session_id: str) -> bool:
+                return False
+
+            async def clear_cancelled(self, session_id: str) -> None:
+                return None
+
+            async def pending_count(self) -> int:
+                return len(self.items)
+
+        # 1) stop_event set -> returns "interrupted" and re-enqueues cleanly
+        stop_ev = asyncio.Event()
+        stop_ev.set()
+        q1 = _OrderQueue()
+        w1 = DeliberationWorker(store=store, queue=q1, lock=_OrderLock(), pace_seconds=0.0)
+        out = await w1.process_one(stop_event=stop_ev)
+        assert out == "interrupted"
+        assert sess.session_id in q1.enqueued
+
+        # 2) Normal completion -> ack runs BEFORE unlock
+        events.clear()
+        sess.phase = PhaseId.COMPLETED
+        sess._flush_persistence_sync()
+        q2 = _OrderQueue()
+        w2 = DeliberationWorker(store=store, queue=q2, lock=_OrderLock(), pace_seconds=0.0)
+        out2 = await w2.process_one()
+        assert out2 == "completed"
+        assert events == ["ack", "unlock"]
+
+        # 3) RedisJobQueue defines atomic Lua script for requeue_inflight
+        assert "LREM" in RedisJobQueue._REQUEUE_ITEM_LUA
+        assert "SADD" in RedisJobQueue._REQUEUE_ITEM_LUA
+        assert "LPUSH" in RedisJobQueue._REQUEUE_ITEM_LUA
+    finally:
+        store.close()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_phase4_eligible_voters_and_phase5_preserves_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.orchestrator import phases as orch_phases
+
+    s = DeliberationSession(
+        problem="Single author budget test",
+        scenario_key="custom",
+        budget_per_agent=4,
+        max_generations=2,
+        llm_config=LLMConfig(provider="openai", model="gpt-4o", api_key="sk-test"),
+        pace_seconds=0.0,
+    )
+    # Exhaust non-reserve budget for every agent EXCEPT "theorist"
+    for aid in s.agents:
+        if aid != "theorist":
+            while s.budget.can_spend(aid, allow_reserve=False):
+                s.budget.consume(aid, phase="p", generation=1, purpose="drain", allow_reserve=False)
+    s.proposals = [
+        Proposal(
+            proposal_id="P1",
+            title="Only Survivor",
+            author_id="theorist",
+            author_name="Dr. Noether",
+            physical_regime="r",
+            assumptions=["a"],
+            core_ansatz_latex="x",
+            steps=[],
+            limiting_cases=["c"],
+            falsifiable_prediction="p",
+            generation=2,
+            verification=VerificationArtifact(
+                code="x = 1\nassert x + 1 == 2\n",
+                status="UNAVAILABLE",
+                trust_level="UNVERIFIED",
+                spec_checks_passed=0,
+                spec_checks_total=1,
+            ),
+        )
+    ]
+    s.generation = 2
+    s.winning_proposal_id = "P1"
+    # Only the survivor's author has budget -> no eligible voters; Phase 4 must NOT raise
+    assert orch_phases.has_eligible_phase4_voters(s) is False
+    await orch_phases.run_phase4_referee_gate_and_vote(s)
+
+    # Phase 5 must preserve UNAVAILABLE status when winner's prior spec/verifier was UNAVAILABLE
+    async def _fake_p5_dispatch(_cfg: LLMConfig, _sys: str, user_prompt: str) -> str:
+        if "STE100" in user_prompt or "Plain English" in user_prompt or "ste100_markdown" in user_prompt:
+            return json.dumps({"title": "Unavail Spec Report", "ste100_markdown": "Plain summary."})
+        if "Technical" in user_prompt or "technical_paper_markdown" in user_prompt:
+            return json.dumps({"title": "Unavail Spec Paper", "technical_paper_markdown": "Technical paper."})
+        return json.dumps({"verified": False, "approved": True, "summary": "Spec unavailable."})
+
+    monkeypatch.setattr(s.llm, "_dispatch_provider", _fake_p5_dispatch)
+    await orch_phases.run_phase5_synthesize_and_publish(s)
+    assert s.report is not None
+    assert s.report.final_verification.status == "UNAVAILABLE"
+    assert s.report.final_verification.trust_level == "UNVERIFIED"
+    assert "Preserved UNAVAILABLE status" in s.report.final_verification.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_lean4_empty_physlean_dir_gzip_bomb_and_frontend_idle_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import gzip
+
+    from backend import latex_extractor
+    from backend.provers import lean4_prover
+
+    # 1) Dockerfile.sandbox full stage sets ELAN_HOME=/opt/elan
+    dockerfile_sandbox = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    assert "ELAN_HOME=/opt/elan" in dockerfile_sandbox
+
+    # 2) Empty PHYSLEAN_PROJECT_DIR (no lakefile.lean/lakefile.toml) must invoke lean directly, not lake
+    empty_physlean = tmp_path / "empty_physlean"
+    empty_physlean.mkdir()
+    monkeypatch.setenv("PHYSLEAN_PROJECT_DIR", str(empty_physlean))
+    monkeypatch.setattr(lean4_prover, "_resolve_lean4_binary", lambda: ("/usr/bin/lean", "/usr/bin/lake"))
+    if "backend.verifier" in sys.modules:
+        monkeypatch.setattr(
+            sys.modules["backend.verifier"],
+            "_resolve_lean4_binary",
+            lambda: ("/usr/bin/lean", "/usr/bin/lake"),
+            raising=False,
+        )
+    invoked_cmds: list[list[str]] = []
+
+    def _fake_run_native(cmd: list[str], **_kw: Any) -> Any:
+        invoked_cmds.append(cmd)
+        return type("_P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(lean4_prover, "_run_native_contained", _fake_run_native)
+    monkeypatch.setenv("VPI_VERIFIER_MODE", "subprocess")
+    monkeypatch.setenv("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", "1")
+    lean4_prover.run_lean4_verification("theorem t : 1 = 1 := rfl\n")
+    assert invoked_cmds and invoked_cmds[0][0] == "/usr/bin/lean"
+
+    # 3) _safe_fetch & _safe_fetch_bytes send Accept-Encoding: identity and cap gzip bombs
+    seen_accept_enc: list[str] = []
+    bomb = gzip.compress(b"A" * 200_000)
+
+    def _bomb_handler(request: httpx.Request) -> httpx.Response:
+        seen_accept_enc.append(request.headers.get("accept-encoding", ""))
+        return httpx.Response(200, stream=httpx.ByteStream(bomb), headers={"Content-Encoding": "gzip"})
+
+    monkeypatch.setattr(paper_resolver, "_assert_public_host", AsyncMock(return_value=["93.184.216.34"]))
+    monkeypatch.setattr(latex_extractor, "_assert_public_host", AsyncMock(return_value=["93.184.216.34"]))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bomb_handler)) as client:
+        text, _ = await paper_resolver._safe_fetch(
+            "https://arxiv.org/abs/2401.00001", http_client=client, max_bytes=1024
+        )
+        assert len(text) == 1024
+        with pytest.raises(latex_extractor.LatexExtractionError, match="exceeds maximum"):
+            await latex_extractor._safe_fetch_bytes(
+                "https://arxiv.org/src/2401.00001", http_client=client, max_bytes=1024
+            )
+    assert seen_accept_enc == ["identity", "identity"]
+
+    # 4) Frontend recovery controls allow phase === "idle" and advance_one_phase clears failure_reason
+    state_js = (ROOT / "static" / "js" / "state.js").read_text(encoding="utf-8")
+    assert 'state.phase !== "idle"' not in state_js.split("export function updateRecoveryControls", 1)[1].split("}", 1)[0]
+
+    s = DeliberationSession(
+        problem="Manual step clears failure",
+        scenario_key="custom",
+        budget_per_agent=4,
+        pace_seconds=0.0,
+        store=None,
+    )
+    s.failure_reason = "Previous transient failure"
+    await s.advance_one_phase()
+    assert s.failure_reason is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pr7_round4_llm_parse_error_no_token_double_count_and_requeue_preserves_epoch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from backend.budget import BudgetGuard
+    from backend.llm_provider import BudgetedLLMClient, _record_call_usage
+
+    # 1) Parse error must NOT double-count tokens in call_agent_json_ex
+    guard = BudgetGuard(agent_ids=["a1"], max_calls_per_agent=5)
+    client = BudgetedLLMClient(
+        config=LLMConfig(provider="openai", model="gpt-4o", api_key="sk-test"),
+        budget_guard=guard,
+    )
+    attempts = {"n": 0}
+
+    async def _fake_dispatch(_cfg: LLMConfig, _sys: str, _usr: str) -> str:
+        attempts["n"] += 1
+        _record_call_usage((100, 50))
+        if attempts["n"] == 1:
+            return "not-json-at-all"
+        return '{"ok": true}'
+
+    monkeypatch.setattr(client, "_dispatch_with_retry", _fake_dispatch)
+    res = await client.call_agent_json_ex(
+        agent_id="a1",
+        agent_Role_prompt="sys",
+        phase="p",
+        generation=1,
+        purpose="parse-retry",
+        user_prompt="usr",
+        fallback_payload={},
+    )
+    assert res.data == {"ok": True}
+    # 2 attempts * (100, 50) = (200, 100), NOT (300, 150)
+    assert res.record.prompt_tokens == 200
+    assert res.record.completion_tokens == 100
+
+    # 2) Failed flush requeue must preserve original row epoch so stale rows don't overwrite newer ones
+    store = PersistenceStore(f"sqlite:///{(tmp_path / 'requeue_epoch.db').as_posix()}")
+    try:
+        sess = DeliberationSession(
+            problem="Epoch requeue test",
+            scenario_key="custom",
+            budget_per_agent=4,
+            pace_seconds=0.0,
+            store=store,
+        )
+        sess.mcts.ensure_root("Epoch requeue test", {})
+        root_v1 = PersistenceStore.node_row(sess.mcts.nodes["root"])
+        # Simulate newer epoch=2 already committed for "root"
+        sess._committed_node_epochs["root"] = 2
+        # Simulate stale epoch=1 row requeued after an older failed flush
+        sess._requeue_persistence_batch([], [], [(1, root_v1)])
+        written_nodes: list[Any] = []
+        orig_write = store.write_rows
+
+        def _spy_write(*args: Any, **kwargs: Any) -> None:
+            written_nodes.extend(kwargs.get("node_rows") or [])
+            return orig_write(*args, **kwargs)
+
+        monkeypatch.setattr(store, "write_rows", _spy_write)
+        sess._flush_persistence_sync()
+        assert written_nodes == []
+    finally:
+        store.close()

@@ -447,7 +447,7 @@ export function setCancelButtonState(activeRunning) {
 
 export function updateRecoveryControls(activeRunning = false) {
   const hasSession = Boolean(state.sessionId);
-  const notCompleted = state.phase && state.phase !== "completed" && state.phase !== "idle";
+  const notCompleted = Boolean(state.phase && state.phase !== "completed");
   const canResume = hasSession && notCompleted && !activeRunning;
   const hasProposals = Object.keys(state.proposals || {}).length > 0;
   const canCompilePartial = hasSession && notCompleted && !activeRunning && hasProposals;
