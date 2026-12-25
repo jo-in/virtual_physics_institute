@@ -25,11 +25,12 @@ This document records the locked Phase 0 pre-flight decisions, unmodified CI bas
 ## 2. Pre-Flight Architectural Decisions (`T0-2`)
 
 ### 2.1 Packaging & Workspace Layout
-- **Decision:** Start as a `uv` workspace monorepo (`[tool.uv.workspace] members = ["packages/*"]`) containing independently publishable wheels:
-  - `packages/agentic-science-core/` (`agentic-science-core`, import path `agentic_science_core`) — domain-agnostic engine, sandbox shell, frontend shell, and core SQL migrations.
-  - `packages/vpi-physics/` (`vpi-physics`, import path `vpi_physics`) — physics domain plugin + physics sandbox verifiers (`sympy`, `cadabra2`, `lean4`), depending on `agentic-science-core>=0.1.0,<0.2.0`.
+- **Decision:** Start as a `uv` workspace monorepo (`[tool.uv.workspace] members = ["packages/*"]`) containing **five independently publishable wheels**:
+  - `packages/agentic-science-sandbox/` (`agentic-science-sandbox`, import path `agentic_science_sandbox`) — minimal zero-egress sandbox runtime (`pydantic`, `starlette`, `uvicorn` only; preserves `Dockerfile.sandbox`'s build-time invariant that `httpx`, `fastapi`, and `python-dotenv` are never installed inside sandbox containers).
+  - `packages/agentic-science-core/` (`agentic-science-core`, import path `agentic_science_core`) — domain-agnostic engine, frontend shell, and core SQL migrations, depending on `agentic-science-sandbox>=0.1.0,<0.2.0`.
+  - `packages/vpi-physics/` (`vpi-physics`, import path `vpi_physics`) — physics domain plugin + physics sandbox verifiers (`sympy`, `cadabra2`, `lean4`), depending on `agentic-science-core>=0.1.0,<0.2.0` and `agentic-science-sandbox>=0.1.0,<0.2.0`.
   - `packages/vibe-bio/` (`vibe-bio`) and `packages/vci-chemistry/` (`vci-chemistry`) — installable domain scaffolds with fail-closed safety gate stubs.
-- Local development uses `[tool.uv.sources] agentic-science-core = { workspace = true }` while built wheels carry clean SemVer dependency ranges with zero local path references.
+- Local development uses `[tool.uv.sources]` workspace overrides while built wheels carry clean SemVer dependency ranges with zero local path references.
 
 ### 2.2 Database `table_prefix` Policy
 - **Decision:** Parameterize `PersistenceStore(table_prefix="asc_")` in Core:
@@ -46,7 +47,7 @@ This document records the locked Phase 0 pre-flight decisions, unmodified CI bas
 | `003_budget_usage_columns.sql` | `ALTER TABLE vpi_budget_ledger` (token/cost columns) | Core schema |
 | `004_session_owner_id.sql` | `ALTER TABLE vpi_sessions` (`owner_id`) | Core schema |
 | `005_researcher_roster.sql` | `CREATE TABLE vpi_researchers`; `INSERT` default physics roster | Split seed rows -> `PhysicsDomainPlugin.seed_defaults()` (`T4-2`) |
-| `006_researcher_roles.sql` | `ALTER TABLE vpi_researchers` (`role`) | Core schema |
+| `006_researcher_roles.sql` | `ALTER TABLE vpi_researchers` (`role`); `UPDATE` default physics agent roles | Keep `ALTER TABLE` in Core; move default role updates -> `PhysicsDomainPlugin.seed_defaults()` (`T4-2`) |
 | `007_projects.sql` | `CREATE TABLE vpi_projects`; `ALTER TABLE vpi_sessions`; `INSERT` default physics projects | Split seed rows -> `PhysicsDomainPlugin.seed_defaults()` (`T4-2`) |
 | `008_auth_sessions.sql` | `CREATE TABLE vpi_auth_sessions, vpi_oidc_login_state` | Core schema |
 | `009_qcd_vacuum_dark_energy.sql` | `INSERT INTO vpi_projects` (QCD vacuum project) | Move seed -> `PhysicsDomainPlugin.seed_defaults()` (`T4-2`) |
@@ -58,7 +59,14 @@ This document records the locked Phase 0 pre-flight decisions, unmodified CI bas
 | `015_tier2_live_projects.sql` | `ALTER TABLE vpi_projects` (`requires_live_llm`); `INSERT` Tier-2 physics projects | Keep `ALTER TABLE` in Core; split seed rows -> `PhysicsDomainPlugin.seed_defaults()` (`T4-2`) |
 | `016_mcts_intrinsic_value.sql` | `ALTER TABLE vpi_mcts_checkpoints` (`intrinsic_value`) | Core schema |
 
-> **Migration Numbering Note:** Because `014`, `015`, and `016` already exist on `main`, Phase 4 (`T4-1`) must add **`migrations/017_domain_id_and_safety_audit.sql`** (with matching `_FALLBACK_*_DDL` in `backend/persistence.py`), not `014`.
+> **Migration Numbering Note:** Because `014`, `015`, and `016` already exist on `main`, Phase 4 (`T4-1`) must add **`migrations/017_domain_id_and_safety_audit.sql`** (with matching `_FALLBACK_*_DDL` in `backend/persistence.py`), not `014`. Both `PersistenceStore` and `AuthSessionStore` must honor `table_prefix` via a regex-validated (`^[a-z][a-z0-9_]*$`) `_table(name)` helper.
+
+### 2.4 Non-Env Runtime Identifier Policy
+- **Decision:** Parameterize non-env `vpi_*` runtime identifiers via `DomainManifest`:
+  - `metrics_prefix` (`"vpi_"` for `vpi-physics`, `"asc_"` default for Core/VIBE/Chemistry) in `backend/metrics.py`.
+  - `cookie_name` (`"vpi_session"` for `vpi-physics`, `"asc_session"` default for Core/VIBE/Chemistry) in `backend/security.py`.
+  - `pubsub_prefix` (`"vpi_events_"` for `vpi-physics`, `"asc_events_"` default for Core/VIBE/Chemistry) in `backend/pubsub.py`.
+  - This guarantees zero breaking changes for existing VPI Prometheus dashboards, logged-in browser sessions, and Redis pub/sub channels while keeping Core domain-neutral.
 
 ---
 
