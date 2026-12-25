@@ -31,7 +31,7 @@ _LEAN_CHEAT_TOKENS = re.compile(
     r"elab|elab_rules|by_elab|command_elab|term_elab|tactic_elab|"
     r"run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
     r"macro|macro_rules|notation|syntax|declare_syntax_cat)\b"
-    r"|@\[[^\]]*\b(?:builtin_)?init\b"
+    r"|@\[[^\]]*\b(?:builtin_)?init\b|\battribute\s+\[[^\]]*\b(?:builtin_)?init\b"
     r"|#eval|#exec|#print\s+axioms\b"
     r"|«|»"
     r"|\b(?:_root_\s*\.\s*)?(?:IO|System|Lean)\s*\.|\bopen\s+(?:_root_\s*\.\s*)?(?:IO|System|Lean)\b"

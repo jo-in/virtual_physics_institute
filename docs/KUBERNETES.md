@@ -57,7 +57,7 @@ What replaces the Compose services:
 
 ### Base image
 
-The repository `Dockerfile` builds on `python:3.13-slim` from Docker Hub. For clusters that follow the Red Hat registry
+The repository `Dockerfile` builds on `python:3.11-slim` from Docker Hub (pinned by digest). For clusters that follow the Red Hat registry
 policy, rebuild both stages on a supported UBI 9 Python minimal image from `registry.redhat.io` (the application needs
 Python ≥ 3.11) and pin the result by digest. This guide does not change the `Dockerfile`; the rebuilt image has not been
 tested here.
@@ -449,8 +449,7 @@ when the router uses host networking.
 ## 8. Optional: Scale-Out with Redis and External Workers
 
 Only adopt this if one API pod is not enough or you need runs to survive API restarts. It needs PostgreSQL, Redis, and an
-image built with the `scale` extra (the stock `Dockerfile` installs only `postgres` and `metrics`; add `--extra scale` to
-its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTURE.md) (ADR-15).
+image built with the `scale` extra (included by default in the stock `Dockerfile` via `--extra scale`). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTURE.md) (ADR-15).
 
 1. Provide Redis with authentication and TLS (a managed service, or an operator-managed instance from
    `registry.redhat.io`), and add `VPI_REDIS_URL=rediss://:<password>@<host>:6379/0` to `vpi-secrets`.
@@ -523,10 +522,10 @@ its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTU
 
 Operational notes for this mode:
 
-* A job is moved to a Redis "processing" list while it runs and removed when the worker finishes it. The worker does not
-  requeue leftover jobs when it starts, and it does not handle `SIGTERM` gracefully, so a killed worker leaves its job in
-  `vpi:jobs:deliberation:processing` and its session lock expires after its TTL (300 s). Recover an interrupted session
-  by waiting for the lock to expire and calling `POST /api/sessions/{id}/resume?auto_run=true`.
+* A job is moved to a Redis "processing" list while it runs and removed when the worker finishes it. On startup the worker
+  calls `requeue_inflight()` to re-enqueue orphaned jobs from `vpi:jobs:deliberation:processing`, and handles `SIGTERM`
+  gracefully to finish or release its active job cleanly. If a pod is hard-killed (`SIGKILL`), its session lock expires
+  after its TTL (300 s) and you can also recover via `POST /api/sessions/{id}/resume?auto_run=true`.
 * Cancelling a session sets a Redis flag that the worker checks between phases, so cancellation takes effect at the next
   phase boundary.
 * Keep the pod count of API and workers consistent with the database connection limit (section 7).

@@ -107,9 +107,15 @@ export async function apiFetch(input, init) {
   const resp = await _nativeFetch(input, init);
   const url = typeof input === "string" ? input : input.url;
   if (resp.status === 401 && url.startsWith("/api/") && !url.startsWith("/api/auth/")) {
-    _loginPromise = _loginPromise || promptForLogin().finally(() => (_loginPromise = null));
+    _loginPromise =
+      _loginPromise ||
+      promptForLogin()
+        .then(async (ok) => {
+          if (ok) await initAuthControls();
+          return ok;
+        })
+        .finally(() => (_loginPromise = null));
     if (await _loginPromise) {
-      await initAuthControls();
       return _nativeFetch(input, init);
     }
   }
@@ -156,7 +162,10 @@ export async function initAuthControls() {
   }
   const btn = document.getElementById("signout-btn");
   if (!btn) return;
-  if (!status || !status.auth_required || !status.authenticated || !status.user_id) return;
+  if (!status || !status.auth_required || !status.authenticated || !status.user_id) {
+    btn.classList.add("hidden");
+    return;
+  }
   btn.title = `Signed in as ${status.user_id} (${status.role}). Click to sign out.`;
   btn.classList.remove("hidden");
   if (!btn.dataset.bound) {

@@ -1202,6 +1202,7 @@ class DeliberationSession:
         outcome = await evaluate_proposal_against_spec_async(
             self.constraint_spec,
             prop.verification.code,
+            timeout_seconds=self.verification_timeout_seconds,
         )
         prop.verification.spec_pass_rate = outcome.spec_pass_rate
         prop.verification.spec_checks_passed = outcome.checks_passed
@@ -1328,11 +1329,22 @@ class DeliberationSession:
                 or self._search_batch_completed
                 or self.phase == PhaseId.COMPLETED
             )
-            self.converged, self.convergence_status = self.evaluate_convergence(
-                top_prop, allow_converge=allow_conv
-            )
             if self.report is not None and not self.report.is_incomplete:
+                if self.report.final_verification_subject == top_prop.proposal_id:
+                    eval_prop = top_prop.model_copy(
+                        update={"verification": self.report.final_verification}
+                    )
+                    self.converged, self.convergence_status = self.evaluate_convergence(
+                        eval_prop, allow_converge=allow_conv
+                    )
+                else:
+                    self.converged = False
+                    self.convergence_status = "NOT_CONVERGED"
                 self.report.convergence_status = self.convergence_status
+            else:
+                self.converged, self.convergence_status = self.evaluate_convergence(
+                    top_prop, allow_converge=allow_conv
+                )
 
         self._emit(
             "constraint_spec_approved",

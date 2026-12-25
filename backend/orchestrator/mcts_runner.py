@@ -639,7 +639,9 @@ async def _execute_lemma_repair_rollout(
     if res.data.get("sympy_code"):
         target_node.sympy_code = str(res.data["sympy_code"])
 
-    await verify_lemma_node_async(graph, lid)
+    await verify_lemma_node_async(
+        graph, lid, timeout_seconds=session.verification_timeout_seconds
+    )
     session._emit(
         "lemma_verified",
         {"lemma": target_node.model_dump(), "lemma_graph": graph.model_dump()},

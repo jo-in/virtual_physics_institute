@@ -644,13 +644,13 @@ async def test_p1_33_mcts_beam_halving_warning_coupling_no_bleed_and_max_gen_1(
     await run_beam_search_batch(beam_sess)
     assert beam_sess.generation == 1
 
-    # Sequential Halving must prune replaced contenders and run live Phase 4 voting
+    # Sequential Halving must prune replaced contenders when refined child outranks them and run live Phase 4 voting
     sh_sess = _live_session(search_mode="sequential_halving", max_generations=2)
     c1 = _make_prop(
         "P1",
         "Contender 1",
         generation=1,
-        average_score=8.5,
+        average_score=7.2,
         verification=_verified_artifact(),
     )
     c2 = _make_prop(
@@ -659,7 +659,7 @@ async def test_p1_33_mcts_beam_halving_warning_coupling_no_bleed_and_max_gen_1(
         author_id="phenomenologist",
         author_name="Wu",
         generation=1,
-        average_score=8.0,
+        average_score=7.0,
         verification=_verified_artifact(),
     )
     sh_sess.proposals.extend([c1, c2])

@@ -953,6 +953,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             active,
             expected_symbols=expected_syms,
             symbol_assumptions=sym_assumptions,
+            timeout_seconds=session.verification_timeout_seconds,
         )
         session.triangulation_summary = tri_summary
         active_lookup = {p.proposal_id: p for p in active}
@@ -2125,7 +2126,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             effective_winner,
             allow_converge=(session.generation >= 2 or session._search_batch_completed),
         )
-    elif final_verif.status != "VERIFIED":
+    else:
         session.converged = False
         session.convergence_status = "NOT_CONVERGED"
 
@@ -2269,7 +2270,9 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
         node.author_id = aid
         node.latex = str(prove_res.data.get("latex") or node.latex)
         node.sympy_code = str(prove_res.data.get("sympy_code") or "")
-        await verify_lemma_node_async(graph, lid)
+        await verify_lemma_node_async(
+            graph, lid, timeout_seconds=session.verification_timeout_seconds
+        )
 
         # Targeted lemma-level repair retries if initial lemma verification failed
         for retry in range(1, session.max_repair_retries + 1):
@@ -2303,7 +2306,9 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
                 node.latex = str(rep_res.data["latex"])
             if rep_res.data.get("sympy_code"):
                 node.sympy_code = str(rep_res.data["sympy_code"])
-            await verify_lemma_node_async(graph, lid)
+            await verify_lemma_node_async(
+                graph, lid, timeout_seconds=session.verification_timeout_seconds
+            )
 
         session._emit(
             "lemma_verified",

@@ -321,7 +321,10 @@ async def verify_endpoint(request: Request) -> Response:
 
     def _run_in_worker() -> ProverCheckResult | None:
         nonlocal worker_entered
-        worker_entered = True
+        with _CONCURRENCY_LOCK:
+            if slot_released:
+                return None
+            worker_entered = True
         try:
             if req.prover == "sympy":
                 return run_sympy_check(
@@ -341,7 +344,9 @@ async def verify_endpoint(request: Request) -> Response:
         try:
             result = await asyncio.to_thread(_run_in_worker)
         except BaseException:
-            if not worker_entered:
+            with _CONCURRENCY_LOCK:
+                should_release = not worker_entered and not slot_released
+            if should_release:
                 _release_slot()
             raise
         if result is None:

@@ -876,6 +876,7 @@ async function cancelActiveSession() {
 
 async function stepNextPhase() {
   if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
   const btn = document.getElementById("step-btn");
   if (btn) btn.disabled = true;
   setLaunchError(null);
@@ -883,13 +884,15 @@ async function stepNextPhase() {
     updatePhaseStepper(state.phase, { running: true, failedPhase: null });
   }
   try {
-    const resp = await fetch(`/api/sessions/${state.sessionId}/advance`, { method: "POST" });
+    const resp = await fetch(`/api/sessions/${targetSessionId}/advance`, { method: "POST" });
+    if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       try {
         const err = await resp.json();
         if (typeof err.detail === "string") detail = err.detail;
       } catch (_) {}
+      if (state.sessionId !== targetSessionId) return;
       appendFeedItem("Cannot advance phase manually", detail, false);
       setLaunchError(`Phase advance failed: ${detail}`);
       updateLiveTicker(`Phase advance failed: ${detail}`);
@@ -899,15 +902,17 @@ async function stepNextPhase() {
       return;
     }
     const snap = await resp.json();
+    if (state.sessionId !== targetSessionId) return;
     hydrateUIFromSnapshot(snap, false);
     if (
       snap.phase !== "completed" &&
       !snap.failure_reason &&
       (!state.eventSource || state.eventSource.readyState === EventSource.CLOSED)
     ) {
-      connectSSE(state.sessionId, snap.last_event_seq || state.lastEventSeq || 0);
+      connectSSE(state.sessionId, Math.max(snap.last_event_seq || 0, state.lastEventSeq || 0));
     }
   } catch (err) {
+    if (state.sessionId !== targetSessionId) return;
     const detail = err?.message || "Network error";
     appendFeedItem("Cannot advance phase manually", detail, false);
     setLaunchError(`Phase advance failed: ${detail}`);
@@ -979,7 +984,9 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.arxivFetchError = snap.arxiv_fetch_error || null;
   state.critiques = snap.critiques || [];
   state.auditFlags = snap.audit_flags || [];
-  state.lastEventSeq = Number(snap.last_event_seq || 0);
+  state.lastEventSeq = isSameSession
+    ? Math.max(state.lastEventSeq || 0, Number(snap.last_event_seq || 0))
+    : Number(snap.last_event_seq || 0);
   state.proposals = {};
   (snap.proposals || []).forEach((p) => {
     state.proposals[p.proposal_id] = p;

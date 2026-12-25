@@ -587,6 +587,8 @@ def parse_delimited_response(
     def _collect(match: re.Match[str]) -> str:
         raw_name = match.group(1).strip()
         body = match.group(2)
+        if _UNCLOSED_BLOCK_MARKER_RE.search(body):
+            raise LLMOutputParseError("nested or unclosed delimited block marker inside block body")
         step_m = _STEP_LATEX_BLOCK_RE.match(raw_name)
         if step_m:
             step_latex[int(step_m.group(1))] = body
@@ -1095,16 +1097,28 @@ class BudgetedLLMClient:
                     )
                     if isinstance(exc, LLMResponseTruncatedError):
                         ceiling = _max_output_tokens_ceiling(cfg.provider, eff_model)
-                        base_max = (
-                            _anthropic_model_profile(eff_model).default_max_tokens
-                            if cfg.provider == "anthropic"
-                            else min(DEFAULT_ANTHROPIC_MAX_TOKENS, ceiling)
-                        )
-                        max_tokens_override = min(ceiling, max(base_max, base_max * 2))
-                        retry_hint = (
-                            "Your previous response was truncated at the token limit before completing "
-                            "the JSON object. Return a complete, concise, valid JSON object."
-                        )
+                        if cfg.provider == "anthropic":
+                            env_base = get_anthropic_max_tokens()
+                            prof_base = _anthropic_model_profile(eff_model).default_max_tokens
+                            base_max = max(env_base, prof_base)
+                            max_tokens_override = min(
+                                _MAX_ANTHROPIC_MAX_TOKENS, max(ceiling, base_max * 2)
+                            )
+                        else:
+                            base_max = min(DEFAULT_ANTHROPIC_MAX_TOKENS, ceiling)
+                            max_tokens_override = min(ceiling, max(base_max, base_max * 2))
+                        if use_delimited and block_fields is not None:
+                            retry_hint = (
+                                "Your previous response was truncated at the token limit before finishing "
+                                "all delimited blocks. Return a concise JSON metadata object followed by "
+                                "complete, closed <<<BLOCK:name>>>...<<<END_BLOCK:name>>> blocks for: "
+                                f"{', '.join(block_fields)}."
+                            )
+                        else:
+                            retry_hint = (
+                                "Your previous response was truncated at the token limit before completing "
+                                "the JSON object. Return a complete, concise, valid JSON object."
+                            )
                     elif use_delimited and block_fields is not None:
                         retry_hint = (
                             f"Your previous response could not be parsed ({reason}). "
@@ -1363,7 +1377,7 @@ class BudgetedLLMClient:
         opts = _get_call_options()
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-        is_o = _is_openai_o_series(model)
+        is_o = _is_openai_o_series(model) or bool(re.match(r"^gpt-5(?:$|[.-])", model.lower()))
         sys_role = "developer" if is_o else "system"
         body: dict[str, Any] = {
             "model": model,
@@ -1533,7 +1547,10 @@ class BudgetedLLMClient:
 
         model = cfg.model or os.environ.get("OPENAI_COMPATIBLE_MODEL", "").strip() or cfg.effective_model()
         downstream = model.split("/")[-1]
-        skip_temperature = _is_openai_o_series(downstream) or not _anthropic_model_profile(
+        is_o_or_gpt5 = _is_openai_o_series(downstream) or bool(
+            re.match(r"^gpt-5(?:$|[.-])", downstream.lower())
+        )
+        skip_temperature = is_o_or_gpt5 or not _anthropic_model_profile(
             downstream
         ).supports_sampling
         body: dict[str, Any] = {
@@ -1558,7 +1575,7 @@ class BudgetedLLMClient:
         if not skip_temperature:
             body["temperature"] = 0.4
         if opts.max_tokens_override is not None:
-            body["max_tokens"] = opts.max_tokens_override
+            body["max_completion_tokens" if is_o_or_gpt5 else "max_tokens"] = opts.max_tokens_override
         if cfg.reasoning_effort:
             body["reasoning_effort"] = cfg.reasoning_effort
 

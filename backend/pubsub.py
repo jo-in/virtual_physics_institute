@@ -120,6 +120,7 @@ class RedisPubSub:
         self._fanout = _LocalFanout()
         self._listeners: dict[str, asyncio.Task[None]] = {}
         self._listener_ready: dict[str, asyncio.Event] = {}
+        self._listener_subscribed: dict[str, bool] = {}
         self._pub_queue: asyncio.Queue[tuple[str, WorldEvent]] | None = None
         self._pub_task: asyncio.Task[None] | None = None
 
@@ -190,6 +191,7 @@ class RedisPubSub:
                 pubsub = self._redis_listener().pubsub()
                 try:
                     await pubsub.subscribe(channel)
+                    self._listener_subscribed[session_id] = True
                     ready.set()
                     backoff = 0.25
                     async for message in pubsub.listen():
@@ -228,6 +230,7 @@ class RedisPubSub:
                 self._listeners.pop(session_id, None)
             if self._listener_ready.get(session_id) is ready:
                 self._listener_ready.pop(session_id, None)
+                self._listener_subscribed.pop(session_id, None)
 
     async def subscribe(self, session_id: str, *, maxsize: int = 256) -> asyncio.Queue[WorldEvent | None]:
         q = self._fanout.add(session_id, maxsize)
@@ -235,11 +238,17 @@ class RedisPubSub:
         if existing is None or existing.done():
             ready = asyncio.Event()
             self._listener_ready[session_id] = ready
+            self._listener_subscribed[session_id] = False
             self._listeners[session_id] = asyncio.create_task(self._listen(session_id, ready))
         else:
             ready = self._listener_ready.setdefault(session_id, asyncio.Event())
         try:
             await asyncio.wait_for(ready.wait(), timeout=5.0)
+            listener_task = self._listeners.get(session_id)
+            if not self._listener_subscribed.get(session_id) and (
+                listener_task is None or listener_task.done()
+            ):
+                raise RuntimeError("Pub/sub listener exited before subscribing")
         except Exception:
             await self.unsubscribe(session_id, q)
             raise
@@ -249,10 +258,20 @@ class RedisPubSub:
         if self._fanout.remove(session_id, queue):
             task = self._listeners.pop(session_id, None)
             self._listener_ready.pop(session_id, None)
+            self._listener_subscribed.pop(session_id, None)
             if task is not None:
                 task.cancel()
 
     async def close(self) -> None:
+        if (
+            self._pub_queue is not None
+            and self._pub_task is not None
+            and not self._pub_task.done()
+        ):
+            try:
+                await asyncio.wait_for(self._pub_queue.join(), timeout=2.0)
+            except TimeoutError:
+                pass
         tasks: list[asyncio.Task[None]] = list(self._listeners.values())
         if self._pub_task is not None and not self._pub_task.done():
             tasks.append(self._pub_task)
@@ -262,6 +281,7 @@ class RedisPubSub:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._listeners.clear()
         self._listener_ready.clear()
+        self._listener_subscribed.clear()
         self._pub_task = None
         self._pub_queue = None
         if self._listen_client is not None and self._listen_client is not self._client:
@@ -280,6 +300,7 @@ class PostgresNotifyPubSub:
         self._fanout = _LocalFanout()
         self._listeners: dict[str, asyncio.Task[None]] = {}
         self._listener_ready: dict[str, asyncio.Event] = {}
+        self._listener_subscribed: dict[str, bool] = {}
         self._pub_queue: asyncio.Queue[tuple[str, WorldEvent]] | None = None
         self._pub_task: asyncio.Task[None] | None = None
         self._pub_conn: Any | None = None
@@ -351,6 +372,7 @@ class PostgresNotifyPubSub:
                 try:
                     async with await psycopg.AsyncConnection.connect(self._dsn, autocommit=True) as conn:
                         await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+                        self._listener_subscribed[session_id] = True
                         ready.set()
                         backoff = 0.25
                         async for notify in conn.notifies():
@@ -378,6 +400,7 @@ class PostgresNotifyPubSub:
                 self._listeners.pop(session_id, None)
             if self._listener_ready.get(session_id) is ready:
                 self._listener_ready.pop(session_id, None)
+                self._listener_subscribed.pop(session_id, None)
 
     async def subscribe(self, session_id: str, *, maxsize: int = 256) -> asyncio.Queue[WorldEvent | None]:
         q = self._fanout.add(session_id, maxsize)
@@ -385,11 +408,17 @@ class PostgresNotifyPubSub:
         if existing is None or existing.done():
             ready = asyncio.Event()
             self._listener_ready[session_id] = ready
+            self._listener_subscribed[session_id] = False
             self._listeners[session_id] = asyncio.create_task(self._listen(session_id, ready))
         else:
             ready = self._listener_ready.setdefault(session_id, asyncio.Event())
         try:
             await asyncio.wait_for(ready.wait(), timeout=5.0)
+            listener_task = self._listeners.get(session_id)
+            if not self._listener_subscribed.get(session_id) and (
+                listener_task is None or listener_task.done()
+            ):
+                raise RuntimeError("Pub/sub listener exited before subscribing")
         except Exception:
             await self.unsubscribe(session_id, q)
             raise
@@ -399,10 +428,20 @@ class PostgresNotifyPubSub:
         if self._fanout.remove(session_id, queue):
             task = self._listeners.pop(session_id, None)
             self._listener_ready.pop(session_id, None)
+            self._listener_subscribed.pop(session_id, None)
             if task is not None:
                 task.cancel()
 
     async def close(self) -> None:
+        if (
+            self._pub_queue is not None
+            and self._pub_task is not None
+            and not self._pub_task.done()
+        ):
+            try:
+                await asyncio.wait_for(self._pub_queue.join(), timeout=2.0)
+            except TimeoutError:
+                pass
         tasks: list[asyncio.Task[None]] = list(self._listeners.values())
         if self._pub_task is not None and not self._pub_task.done():
             tasks.append(self._pub_task)
@@ -412,6 +451,7 @@ class PostgresNotifyPubSub:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._listeners.clear()
         self._listener_ready.clear()
+        self._listener_subscribed.clear()
         self._pub_task = None
         self._pub_queue = None
         async with self._pub_lock:

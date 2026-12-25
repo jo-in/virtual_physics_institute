@@ -95,17 +95,23 @@ class _RedactingFilter(logging.Filter):
     """Filter scrubbing secrets from record messages, args, and extras before propagation/formatting."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = redact_text(record.msg)
-        if isinstance(record.args, tuple):
-            record.args = tuple(
-                redact_text(arg) if isinstance(arg, str) else arg for arg in record.args
-            )
-        elif isinstance(record.args, dict):
-            record.args = {
-                k: (redact_text(v) if isinstance(v, str) else v)
-                for k, v in record.args.items()
-            }
+        try:
+            formatted = record.getMessage()
+        except Exception:  # noqa: BLE001
+            if isinstance(record.msg, str):
+                record.msg = redact_text(record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_text(arg) if isinstance(arg, str) else arg for arg in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (redact_text(v) if isinstance(v, str) else v)
+                    for k, v in record.args.items()
+                }
+        else:
+            record.msg = redact_text(formatted)
+            record.args = None
         for key in list(record.__dict__.keys()):
             if key in _STANDARD_RECORD_ATTRS:
                 continue

@@ -80,7 +80,7 @@ def _strip_cadabra_comments(cdb_code: str) -> str:
 
 
 def _strip_cadabra_comments_and_strings(cdb_code: str) -> str:
-    """Strip `# ...` comments and string literal contents so directives cannot be smuggled."""
+    """Strip `# ...` comments and string literal contents while preserving Cadabra2 primed indices."""
     out: list[str] = []
     i = 0
     n = len(cdb_code)
@@ -101,13 +101,29 @@ def _strip_cadabra_comments_and_strings(cdb_code: str) -> str:
                 out.append('""')
                 i += 1
                 continue
+            if len(in_quote) == 1 and ch == "\n":
+                # Reset single-line quotes at unescaped newline so an unmatched prime never eats EOF.
+                in_quote = None
+                out.append("\n")
+                i += 1
+                continue
             i += 1
             continue
         if cdb_code[i : i + 3] in ('"""', "'''"):
             in_quote = cdb_code[i : i + 3]
             i += 3
             continue
-        if ch in ('"', "'"):
+        if ch == '"':
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "'":
+            prev = cdb_code[i - 1] if i > 0 else ""
+            if prev and (prev.isalnum() or prev in ("_", "'", "}", ")", "]")):
+                # Primed index/symbol in Cadabra2 (e.g., a', R_{a' b'}), not a string literal.
+                out.append(ch)
+                i += 1
+                continue
             in_quote = ch
             i += 1
             continue

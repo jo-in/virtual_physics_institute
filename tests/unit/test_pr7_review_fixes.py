@@ -595,3 +595,183 @@ async def test_pr7_14_pubsub_sse_never_yields_raw_truncated_placeholder(
         app_mod.SESSIONS.pop(sess.session_id, None)
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# Follow-up Review (#3–#20) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_pr7_followup_3_openai_compatible_creds_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
+    cfgs = {
+        "theorist": LLMConfig(
+            provider="openai_compatible",
+            model="local-llm",
+            base_url="https://api.example.com/v1",
+            api_key="",
+        )
+    }
+    assert app_mod._missing_server_credentials(cfgs, include_openai_compatible=False) == []
+    assert app_mod._missing_server_credentials(cfgs, include_openai_compatible=True) == [
+        "OPENAI_COMPATIBLE_API_KEY"
+    ]
+
+
+@pytest.mark.unit
+def test_pr7_followup_5_approve_spec_respects_failed_report_final_verification() -> None:
+    from backend.orchestrator.constraint_spec import PhysicsConstraintSpec
+    from backend.schemas import (
+        DualFormatReport,
+        Proposal,
+        VerificationArtifact,
+    )
+
+    session = DeliberationSession(
+        problem="Spec approval test",
+        scenario_key="custom",
+        budget_per_agent=8,
+        pace_seconds=0.0,
+    )
+    session.phase = PhaseId.COMPLETED
+    session.generation = 2
+    session.constraint_spec = PhysicsConstraintSpec(
+        target_quantity="E",
+        approved_by_user=False,
+    )
+    prop = Proposal(
+        proposal_id="P1",
+        title="Winner",
+        author_id="theorist",
+        author_name="Dr. Noether",
+        generation=2,
+        average_score=9.5,
+        verification=VerificationArtifact(
+            code="assert True",
+            status="VERIFIED",
+            spec_checks_passed=1,
+            spec_checks_total=1,
+        ),
+    )
+    session.proposals = [prop]
+    session.winning_proposal_id = "P1"
+    session.report = DualFormatReport(
+        title="Final",
+        winning_proposal_id="P1",
+        final_verification_subject="P1",
+        ste100_markdown="ok",
+        technical_paper_markdown="ok",
+        final_verification=VerificationArtifact(
+            code="assert False",
+            status="FAILED",
+            spec_checks_passed=0,
+            spec_checks_total=1,
+        ),
+        is_incomplete=False,
+    )
+    session.approve_constraint_spec()
+    assert session.converged is False
+    assert session.convergence_status == "NOT_CONVERGED"
+
+
+@pytest.mark.unit
+def test_pr7_followup_6_triangulation_runs_a_before_hoisting_b() -> None:
+    from backend.orchestrator.triangulation import _build_pair_agreement_script
+
+    script = _build_pair_agreement_script(
+        "from sympy import *\nRESULT_EXPR = sin(Symbol('x'))",
+        "from math import *\nRESULT_EXPR = sin(1.0)",
+    )
+    assert script.index("_ra = _run_a()") < script.index("from math import *")
+    assert script.index("from math import *") < script.index("_rb = _run_b()")
+
+
+@pytest.mark.unit
+def test_pr7_followup_7_and_17_llm_nested_block_and_gpt5_and_delimited_retry() -> None:
+    from backend import llm_provider as lp
+
+    # #17: Nested unclosed opening marker inside block body raises LLMOutputParseError
+    bad_nested = (
+        '{"title": "T"}\n'
+        "<<<BLOCK:sympy_code>>>\nx = 1\n<<<BLOCK:sympy_code>>>\ny = 2\n<<<END_BLOCK:sympy_code>>>"
+    )
+    with pytest.raises(lp.LLMOutputParseError, match="nested or unclosed"):
+        lp.parse_delimited_response(bad_nested, ("sympy_code",))
+
+    # #7: Check gpt-5 handling and delimited truncation hint in source
+    src = (ROOT / "backend" / "llm_provider.py").read_text(encoding="utf-8")
+    assert 'r"^gpt-5(?:$|[.-])"' in src
+    assert "truncated at the token limit before finishing" in src
+    assert "max(env_base, prof_base)" in src
+
+
+@pytest.mark.unit
+def test_pr7_followup_8_10_15_16_provers_and_logging() -> None:
+    import logging
+
+    from backend import logging_config
+    from backend.provers import cadabra_prover, lean4_prover
+
+    # #8: _native_env sets TMPDIR
+    env = sb._native_env("/usr/bin/lean", home_dir="/tmp/vpi-home")
+    assert env["TMPDIR"] == "/tmp/vpi-home"
+
+    # #10: Cadabra primed indices preserved and unmatched single quote resets at newline
+    cdb = "{a, a', b}::Indices.\nR_{a' b}::Symmetric.\n# comment\nbianchi_ym_cyclic_check()\n"
+    stripped = cadabra_prover._strip_cadabra_comments_and_strings(cdb)
+    assert "a'" in stripped
+    assert "bianchi_ym_cyclic_check()" in stripped
+
+    # #15: _RedactingFilter handles parameterized logs containing secret key names without crashing
+    filt = logging_config._RedactingFilter()
+    rec = logging.LogRecord("vpi.test", logging.WARNING, __file__, 1, "x-sandbox-token=%s", ("supersecret123",), None)
+    assert filt.filter(rec) is True
+    assert "supersecret123" not in rec.getMessage()
+    assert rec.args is None
+
+    # #16: user variable `testing = 42` allowed, `np.testing` blocked, Lean `attribute [init]` blocked
+    sb.validate_verification_ast("testing = 42\nassert testing == 42\n", require_assertion=True)
+    with pytest.raises(sb.UnsafeVerificationCodeError):
+        sb.validate_verification_ast("import numpy as np\nnp.testing\nassert True\n", require_assertion=True)
+    with pytest.raises(sb.UnsafeVerificationCodeError):
+        lean4_prover.validate_lean4_code("attribute [init] foo\ntheorem t : True := trivial\n")
+    assert '("sympy.interactive.printing", ("init_printing", "preview"))' in sb._SANDBOX_RUNNER
+
+
+@pytest.mark.static
+def test_pr7_followup_11_12_13_19_20_frontend_nginx_and_docs() -> None:
+    state_js = (ROOT / "static" / "js" / "state.js").read_text(encoding="utf-8")
+    main_js = (ROOT / "static" / "js" / "main.js").read_text(encoding="utf-8")
+    map_js = (ROOT / "static" / "js" / "map.js").read_text(encoding="utf-8")
+    api_js = (ROOT / "static" / "js" / "api.js").read_text(encoding="utf-8")
+    nginx_conf = (ROOT / "nginx.conf").read_text(encoding="utf-8")
+    env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
+    k8s_doc = (ROOT / "docs" / "KUBERNETES.md").read_text(encoding="utf-8")
+    dep_doc = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+
+    # #11: backtick extraction before math & trailing sentinel delimiter
+    assert "const codeSpans = [];" in state_js
+    assert "${sentinel}M${idx}_" in state_js
+
+    # #12: stepNextPhase targetSessionId guard, Math.max lastEventSeq, map.js escapeHtml
+    assert "const targetSessionId = state.sessionId;" in main_js
+    assert "Math.max(state.lastEventSeq || 0, Number(snap.last_event_seq || 0))" in main_js
+    assert "${escapeHtml(formatZoneName(ag.current_zone))}" in map_js
+
+    # #19: api.js deduplicated initAuthControls & re-hides signout-btn
+    assert "if (ok) await initAuthControls();" in api_js
+    assert 'btn.classList.add("hidden");' in api_js
+
+    # #13: nginx case-insensitive map, 900s advance timeout, no limit_req on SSE, .env.example note
+    assert "~*^(localhost|127\\.0\\.0\\.1|\\[::1\\])" in nginx_conf
+    assert "location ~ ^/api/sessions/[^/]+/(advance|mcts-rollout|fork)$" in nginx_conf
+    assert "proxy_read_timeout 900s;" in nginx_conf
+    sse_section = nginx_conf.split("location ~ ^/api/sessions/[^/]+/events$", 1)[1].split("}", 1)[0]
+    assert "limit_req" not in sse_section
+    assert "docker-compose.yml" in env_ex
+
+    # #20: docs synced
+    assert "python:3.11-slim" in k8s_doc
+    assert "requeue_inflight()" in k8s_doc
+    assert "$vpi_host_allowed" in dep_doc

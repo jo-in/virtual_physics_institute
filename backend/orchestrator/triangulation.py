@@ -219,7 +219,6 @@ def _build_pair_agreement_script(
 
     hoisted_a, body_a = _hoist_star_imports(stripped_a)
     hoisted_b, body_b = _hoist_star_imports(stripped_b)
-    hoisted_imports = list(dict.fromkeys([*hoisted_a, *hoisted_b]))
 
     indented_a = textwrap.indent(body_a.strip() or "pass", "    ")
     indented_b = textwrap.indent(body_b.strip() or "pass", "    ")
@@ -247,15 +246,21 @@ def _build_pair_agreement_script(
         [
             "import sympy as _osp",
             "import cmath as _ocmath",
-            *hoisted_imports,
+            *hoisted_a,
             "",
             "def _run_a():",
             indented_a,
             "    return RESULT_EXPR",
             "",
+            "_ra = _run_a()",
+            "",
+            *hoisted_b,
+            "",
             "def _run_b():",
             indented_b,
             "    return RESULT_EXPR",
+            "",
+            "_rb = _run_b()",
             "",
             "def _normalize_scalar(_val):",
             "    if isinstance(_val, _osp.Basic):",
@@ -278,8 +283,6 @@ def _build_pair_agreement_script(
             "    except (TypeError, ValueError):",
             "        return _val",
             "",
-            "_ra = _run_a()",
-            "_rb = _run_b()",
             "_a = _normalize_scalar(_ra)",
             "_b = _normalize_scalar(_rb)",
             "",

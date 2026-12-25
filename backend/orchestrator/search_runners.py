@@ -419,10 +419,17 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
             )
             if child is not None:
                 created_total += 1
-            if child is not None and not child.pruned and child.verification.status != "FAILED":
+            if (
+                child is not None
+                and not child.pruned
+                and child.verification.status != "FAILED"
+                and _proposal_search_rank(child) >= _proposal_search_rank(contender)
+            ):
                 representatives.append(child)
                 replaced_contenders.append(contender)
             else:
+                if child is not None and not child.pruned:
+                    _prune_proposal_and_node(session, child)
                 representatives.append(contender)
             await session._pause()
 

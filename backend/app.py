@@ -527,7 +527,14 @@ async def _session_mutation_lock(session_id: str) -> AsyncIterator[None]:
             await renew_task
         except asyncio.CancelledError:
             pass
-        await SESSION_LOCK.release(session_id, owner)
+        try:
+            await SESSION_LOCK.release(session_id, owner)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "API session mutation lock release failed",
+                extra={"session_id": session_id},
+                exc_info=True,
+            )
 
 
 def _snapshot_for_principal(session: DeliberationSession, principal: Principal) -> dict[str, Any]:
@@ -541,6 +548,7 @@ def _missing_server_credentials(
     agent_configs: dict[str, Any],
     *,
     ignore_client_keys: bool = True,
+    include_openai_compatible: bool = False,
 ) -> list[str]:
     """Return sorted server API key env vars missing for live providers in `agent_configs`."""
     env_map = {
@@ -549,6 +557,8 @@ def _missing_server_credentials(
         "openai": "OPENAI_API_KEY",
         "deepseek": "DEEPSEEK_API_KEY",
     }
+    if include_openai_compatible:
+        env_map["openai_compatible"] = "OPENAI_COMPATIBLE_API_KEY"
     return sorted(
         {
             env_var
@@ -1490,7 +1500,8 @@ async def resume_persisted_session(
     ):
         missing = _missing_server_credentials(
             session.llm.agent_configs,
-            ignore_client_keys=(get_worker_mode() == "external" or session._requires_client_api_key),
+            ignore_client_keys=(get_worker_mode() == "external"),
+            include_openai_compatible=session._requires_client_api_key,
         )
         if missing and (session._requires_client_api_key or (auto_run and get_worker_mode() == "external")):
             raise HTTPException(

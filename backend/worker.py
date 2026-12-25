@@ -237,7 +237,7 @@ class PostgresAdvisoryLock:
             if row and bool(row[0]):
                 self._conns[(session_id, owner)] = conn
                 return True
-        except Exception:
+        except BaseException:
             await conn.close()
             raise
         await conn.close()
@@ -267,6 +267,15 @@ class PostgresAdvisoryLock:
                 await conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
             finally:
                 await conn.close()
+
+    async def close(self) -> None:
+        conns = list(self._conns.values())
+        self._conns.clear()
+        for conn in conns:
+            try:
+                await conn.close()
+            except Exception:  # noqa: BLE001
+                logger.debug("Error closing PostgreSQL advisory lock connection", exc_info=True)
 
     async def is_locked(self, session_id: str) -> bool:
         import psycopg

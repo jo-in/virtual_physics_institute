@@ -129,7 +129,6 @@ FORBIDDEN_NAMES = {
     "ctypeslib",
     "ctypes",
     "f2py",
-    "testing",
     "load",
     "loadtxt",
     "genfromtxt",
@@ -282,15 +281,22 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
         raise UnsafeVerificationCodeError(f"SyntaxError in verification script: {exc}") from exc
 
     scipy_aliases: set[str] = {"scipy"}
+    numpy_aliases: set[str] = {"numpy"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "scipy" or alias.name.startswith("scipy."):
                     scipy_aliases.add(alias.asname or alias.name.split(".")[0])
+                if alias.name == "numpy" or alias.name.startswith("numpy."):
+                    numpy_aliases.add(alias.asname or alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and (node.module or "") == "scipy":
             for alias in node.names:
                 if alias.name == "io":
                     scipy_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and (node.module or "") == "numpy":
+            for alias in node.names:
+                if alias.name == "testing":
+                    numpy_aliases.add(alias.asname or alias.name)
 
     def _check_binding_name(ident: str | None) -> None:
         if ident is None:
@@ -380,10 +386,18 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Dunder attribute access '{node.attr}' is disallowed."
                 )
-            if node.attr in FORBIDDEN_NAMES or (
-                node.attr == "io"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in scipy_aliases
+            if (
+                node.attr in FORBIDDEN_NAMES
+                or (
+                    node.attr == "io"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in scipy_aliases
+                )
+                or (
+                    node.attr == "testing"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in numpy_aliases
+                )
             ):
                 raise UnsafeVerificationCodeError(
                     f"Forbidden attribute '{node.attr}' (string evaluation / file / OS access)."
@@ -921,7 +935,7 @@ def _setup_sandbox():
             ("sympy.printing.preview", ("preview",)),
             ("sympy.interactive", ("init_session", "init_printing")),
             ("sympy.interactive.session", ("init_session",)),
-            ("sympy.interactive.printing", ("init_printing",)),
+            ("sympy.interactive.printing", ("init_printing", "preview")),
         ):
             _mobj = _sys.modules.get(_mod_name)
             if _mobj is not None:
@@ -1377,6 +1391,7 @@ def _native_env(binary: str, *, home_dir: str | None = None) -> dict[str, str]:
     }
     if home_dir is not None:
         env["HOME"] = home_dir
+        env["TMPDIR"] = home_dir
     for key in _NATIVE_ENV_PASSTHROUGH:
         if key in os.environ:
             env[key] = os.environ[key]
@@ -1498,6 +1513,39 @@ def _run_bounded_subprocess(
     )
 
 
+@functools.lru_cache(maxsize=4)
+def _bwrap_is_usable(bwrap_bin: str) -> bool:
+    """Probe whether bubblewrap user namespaces are permitted under the current seccomp/cap policy."""
+    try:
+        # Static probe command with no user-controlled input.
+        res = subprocess.run(  # nosec B603
+            [bwrap_bin, "--ro-bind", "/", "/", "--", "/bin/true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _secret_mount_dirs() -> list[str]:
+    """Return existing container/K8s secret directories to mask when bubblewrap is usable."""
+    candidates: list[str] = ["/run/secrets", "/var/run/vpi/sandbox", "/var/run/vpi/sandbox-tls"]
+    for env_key in ("VPI_SANDBOX_AUTH_TOKEN_FILE", "VPI_SANDBOX_TLS_KEY_FILE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            parent = str(Path(raw).parent)
+            if parent and parent != "/":
+                candidates.append(parent)
+    existing: list[str] = []
+    for path in dict.fromkeys(candidates):
+        if os.path.isdir(path):
+            existing.append(os.path.realpath(path))
+    return list(dict.fromkeys(existing))
+
+
 def _run_native_contained(
     cmd: list[str],
     *,
@@ -1563,15 +1611,14 @@ def _run_native_contained(
         *cmd,
     ]
     effective_home = home_dir or cwd
-    if os.name == "posix" and os.path.exists("/run/secrets"):
+    secret_dirs = _secret_mount_dirs() if os.name == "posix" else []
+    if os.name == "posix" and secret_dirs:
         bwrap_bin = shutil.which("bwrap")
-        if bwrap_bin:
+        if bwrap_bin and _bwrap_is_usable(bwrap_bin):
             cwd_real = os.path.realpath(cwd)
             home_real = os.path.realpath(effective_home)
-            if (
-                cwd_real == "/"
-                or cwd_real == "/run/secrets"
-                or cwd_real.startswith("/run/secrets/")
+            if cwd_real == "/" or any(
+                cwd_real == sd or cwd_real.startswith(sd + "/") for sd in secret_dirs
             ):
                 raise RuntimeError(
                     "Refusing to bind-mount unsafe working directory in native sandbox."
@@ -1586,17 +1633,16 @@ def _run_native_contained(
                 "/dev",
                 "--proc",
                 "/proc",
-                "--tmpfs",
-                "/run/secrets",
-                cwd_bind_flag,
-                cwd_real,
-                cwd_real,
             ]
+            for sd in secret_dirs:
+                bwrap_argv.extend(["--tmpfs", sd])
+            bwrap_argv.extend([cwd_bind_flag, cwd_real, cwd_real])
             if (
                 home_real != cwd_real
                 and home_real != "/"
-                and home_real != "/run/secrets"
-                and not home_real.startswith("/run/secrets/")
+                and not any(
+                    home_real == sd or home_real.startswith(sd + "/") for sd in secret_dirs
+                )
             ):
                 bwrap_argv.extend(["--bind", home_real, home_real])
             bwrap_argv.extend(["--chdir", cwd_real, "--die-with-parent", "--", *argv])

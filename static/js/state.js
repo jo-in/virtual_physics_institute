@@ -263,18 +263,32 @@ export function typesetMath(element) {
 }
 
 export function formatInlineMd(str) {
+  const codeSpans = [];
   const inlineMath = [];
   const sentinel = `VPIINLINE${Math.random().toString(36).slice(2, 10)}X`;
-  const protectedStr = String(str ?? "").replace(/(?<!\$)\$(?!\$)([^$\n]+?)\$/g, (m) => {
-    const token = `${sentinel}${inlineMath.length}`;
-    inlineMath.push(escapeHtml(m));
+  // 1. Extract backtick code spans first so `$VAR` inside code is never treated as math.
+  let text = String(str ?? "").replace(/`([^`\n]+)`/g, (_, code) => {
+    const token = `${sentinel}C${codeSpans.length}_`;
+    codeSpans.push(`<code>${escapeHtml(code)}</code>`);
     return token;
   });
-  let s = escapeHtml(protectedStr);
+  // 2. Protect inline $...$ math using Pandoc/KaTeX boundary rules (unescaped $,
+  //    no leading/trailing space inside $...$, closing $ not followed by a digit).
+  text = text.replace(
+    /(?<![\\$])\$(?!\$)(?!\s)((?:\\.|[^$\\\n])*?(?<!\s))\$(?!\d)(?!\$)/g,
+    (m) => {
+      const token = `${sentinel}M${inlineMath.length}_`;
+      inlineMath.push(escapeHtml(m));
+      return token;
+    }
+  );
+  let s = escapeHtml(text);
   s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
   inlineMath.forEach((mathHtml, idx) => {
-    s = s.replace(`${sentinel}${idx}`, () => mathHtml);
+    s = s.replace(`${sentinel}M${idx}_`, () => mathHtml);
+  });
+  codeSpans.forEach((codeHtml, idx) => {
+    s = s.replace(`${sentinel}C${idx}_`, () => codeHtml);
   });
   return s;
 }
