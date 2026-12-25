@@ -193,11 +193,11 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
     if not available:
         return None
 
-    # Focused WS-4 lemma-level repair rollout when running in lemma_dag mode with a failing lemma.
+    # Focused WS-4 lemma-level repair/proof rollout when running in lemma_dag mode with failing or ready lemmas.
     if (
         session.derivation_mode == "lemma_dag"
         and session.lemma_graph is not None
-        and session.lemma_graph.failing_lemmas()
+        and (session.lemma_graph.failing_lemmas() or session.lemma_graph.ready_lemmas())
         and session.llm.is_live_provider
     ):
         return await _execute_lemma_repair_rollout(session, available)
@@ -578,15 +578,16 @@ async def _execute_lemma_repair_rollout(
     session: DeliberationSession,
     available: list[str],
 ) -> MCTSNodeCheckpoint | None:
-    """WS-4: Focused lemma-level MCTS repair targeting the first failing ready lemma."""
+    """WS-4: Focused lemma-level MCTS rollout targeting the first failing or ready pending lemma."""
     graph = session.lemma_graph
     if graph is None:
         return None
-    failing = graph.failing_lemmas()
-    if not failing:
+    candidates = graph.failing_lemmas() or graph.ready_lemmas()
+    if not candidates:
         return None
 
-    target_node = failing[0]
+    target_node = candidates[0]
+    is_repair = target_node.verification_status == "FAILED"
     lid = target_node.lemma_id
     r_idx = session.mcts_rollouts_completed + 1
     pid = f"P-MCTS-{r_idx}"
@@ -597,15 +598,24 @@ async def _execute_lemma_repair_rollout(
     session._move_agent(
         author_id,
         ZoneId.CHALKBOARD,
-        f"MCTS Lemma Repair #{r_idx} targeting {lid}",
-        f"Repairing failing lemma {lid} using its bounded dependency context.",
+        f"MCTS Lemma {'Repair' if is_repair else 'Proof'} #{r_idx} targeting {lid}",
+        f"{'Repairing failing' if is_repair else 'Proving ready'} lemma {lid} using its bounded dependency context.",
     )
     dep_ctx = graph.build_dependency_context(lid)
-    prompt = (
-        f"{build_lemma_prove_prompt(session.problem, target_node, dep_ctx, max_scratchpad_turns=session.max_scratchpad_turns)}\n\n"
-        f"Prior failed lemma attempt:\nCode:\n{target_node.sympy_code}\nError:\n{target_node.stderr}\n"
-        "Return JSON: {latex, sympy_code, explanation}."
+    base_prompt = build_lemma_prove_prompt(
+        session.problem,
+        target_node,
+        dep_ctx,
+        max_scratchpad_turns=session.max_scratchpad_turns,
     )
+    if is_repair:
+        prompt = (
+            f"{base_prompt}\n\n"
+            f"Prior failed lemma attempt:\nCode:\n{target_node.sympy_code}\nError:\n{target_node.stderr}\n"
+            "Return JSON: {latex, sympy_code, explanation}."
+        )
+    else:
+        prompt = f"{base_prompt}\n\nReturn JSON: {{latex, sympy_code, explanation}}."
     res = await session._call_agent_with_scratchpad(
         agent_id=author_id,
         agent_role_prompt=f"You are {author.profile.name}, {author.profile.role_title}.",

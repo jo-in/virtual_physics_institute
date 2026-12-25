@@ -192,4 +192,7 @@ def test_p1_25_postgres_advisory_lock_casts_oid_parameters() -> None:
     from pathlib import Path
 
     src = (Path(__file__).resolve().parents[2] / "backend" / "worker.py").read_text(encoding="utf-8")
-    assert "classid = %s::bigint::oid AND objid = %s::bigint::oid" in src
+    assert "classid::bigint = %s AND objid::bigint = %s" in src
+    assert "granted = true" in src
+    assert "current_database()" in src
+    assert "bigint::oid" not in src

@@ -236,6 +236,9 @@ class DeliberationSession:
         self._lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
         self._sync_persist_lock = threading.Lock()
+        self._db_write_lock = threading.Lock()
+        self._persist_epoch: int = 0
+        self._committed_persist_epoch: int = 0
         self._pending_event_rows: list[Row] = []
         self._pending_ledger_rows: list[Row] = []
         self._pending_node_rows: list[Row] = []
@@ -1500,19 +1503,31 @@ class DeliberationSession:
         if self.store is None or self._suppress_persistence:
             return
         with self._sync_persist_lock:
+            self._persist_epoch += 1
+            epoch = self._persist_epoch
             session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
-            try:
+            lemma_graph_snapshot = (
+                self.lemma_graph.model_copy(deep=True)
+                if self.lemma_graph is not None
+                else None
+            )
+        try:
+            with self._db_write_lock:
+                is_newest = epoch > self._committed_persist_epoch
                 self.store.write_rows(
-                    session_row=session_row,
+                    session_row=session_row if is_newest else None,
                     event_rows=event_rows,
                     ledger_rows=ledger_rows,
                     node_rows=node_rows,
                 )
-                if self.lemma_graph is not None:
-                    self.store.save_lemma_graph(self.lemma_graph)
-            except Exception:
+                if is_newest:
+                    if lemma_graph_snapshot is not None:
+                        self.store.save_lemma_graph(lemma_graph_snapshot)
+                    self._committed_persist_epoch = epoch
+        except Exception:
+            with self._sync_persist_lock:
                 self._requeue_persistence_batch(event_rows, ledger_rows, node_rows)
-                raise
+            raise
 
     async def _flush_persistence(self) -> None:
         if self.store is None or self._suppress_persistence:
@@ -1523,6 +1538,8 @@ class DeliberationSession:
             store = self.store
             # Snapshot mutable state on the event-loop thread before offloading DB I/O.
             with self._sync_persist_lock:
+                self._persist_epoch += 1
+                epoch = self._persist_epoch
                 session_row, event_rows, ledger_rows, node_rows = self._take_persistence_batch()
                 lemma_graph_snapshot = (
                     self.lemma_graph.model_copy(deep=True)
@@ -1531,14 +1548,18 @@ class DeliberationSession:
                 )
 
             def _write_batch() -> None:
-                store.write_rows(
-                    session_row=session_row,
-                    event_rows=event_rows,
-                    ledger_rows=ledger_rows,
-                    node_rows=node_rows,
-                )
-                if lemma_graph_snapshot is not None:
-                    store.save_lemma_graph(lemma_graph_snapshot)
+                with self._db_write_lock:
+                    is_newest = epoch > self._committed_persist_epoch
+                    store.write_rows(
+                        session_row=session_row if is_newest else None,
+                        event_rows=event_rows,
+                        ledger_rows=ledger_rows,
+                        node_rows=node_rows,
+                    )
+                    if is_newest:
+                        if lemma_graph_snapshot is not None:
+                            store.save_lemma_graph(lemma_graph_snapshot)
+                        self._committed_persist_epoch = epoch
 
             try:
                 await asyncio.to_thread(_write_batch)

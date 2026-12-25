@@ -710,11 +710,6 @@ async function testLLMConnection() {
 }
 
 async function startNewSession() {
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
-  }
-
   const projectId = state.activeProjectId;
   if (!projectId) {
     window.alert("Select or create a project first.");
@@ -786,6 +781,10 @@ async function startNewSession() {
     }
 
     const snap = await resp.json();
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
     resetSessionUI(budgetPerAgent);
     state.enablePhase0Spec = enablePhase0Spec;
     hydrateUIFromSnapshot(snap, autoRun);

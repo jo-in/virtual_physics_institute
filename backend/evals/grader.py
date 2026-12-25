@@ -78,15 +78,24 @@ _ALLOWED_SREPR_NAMES: frozenset[str] = frozenset(
         "Sum",
         "Product",
         "Piecewise",
+        "ExprCondPair",
         "Eq",
         "Ne",
         "Lt",
         "Le",
         "Gt",
         "Ge",
+        "Equality",
+        "Unequality",
+        "StrictLessThan",
+        "LessThan",
+        "StrictGreaterThan",
+        "GreaterThan",
         "And",
         "Or",
         "Not",
+        "true",
+        "false",
         "Tuple",
         "Matrix",
         "ImmutableDenseMatrix",
@@ -127,17 +136,6 @@ _ALLOWED_SREPR_NAMES: frozenset[str] = frozenset(
         "elliptic_e",
         "elliptic_f",
         "elliptic_pi",
-        "Half",
-        "One",
-        "Zero",
-        "NegativeOne",
-        "ImaginaryUnit",
-        "Exp1",
-        "Pi",
-        "Infinity",
-        "NegativeInfinity",
-        "ComplexInfinity",
-        "NaN",
     }
 )
 
@@ -223,23 +221,22 @@ def build_candidate_extract_script(candidate_sympy_code: str, marker: str) -> st
         "\n\n# --- VPI ISOLATED RESULT EXTRACTOR ---\n"
         "import sympy as _vpi_ext_sp\n"
         "_vpi_ext_res = RESULT_EXPR\n"
-        "if isinstance(_vpi_ext_res, bool):\n"
+        "if isinstance(_vpi_ext_res, bool) or type(_vpi_ext_res).__name__ == 'bool_':\n"
         '    raise ValueError("RESULT_EXPR cannot be bool")\n'
         "elif isinstance(_vpi_ext_res, int):\n"
-        f"    print({marker_lit} + 'int:' + repr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'int:' + repr(_vpi_ext_res))\n"
         "elif isinstance(_vpi_ext_res, float):\n"
-        f"    print({marker_lit} + 'float:' + repr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'float:' + repr(_vpi_ext_res))\n"
         "elif isinstance(_vpi_ext_res, complex):\n"
-        f"    print({marker_lit} + 'complex:' + repr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_res))\n"
         "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
-        f"    print({marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
+        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
         "else:\n"
-        "    try:\n"
-        "        _vpi_ext_f = float(_vpi_ext_res)\n"
-        f"        print({marker_lit} + 'float:' + repr(_vpi_ext_f))\n"
-        "    except (TypeError, ValueError):\n"
-        "        _vpi_ext_c = complex(_vpi_ext_res)\n"
-        f"        print({marker_lit} + 'complex:' + repr(_vpi_ext_c))\n"
+        "    _vpi_ext_c = complex(_vpi_ext_res)\n"
+        "    if _vpi_ext_c.imag == 0.0:\n"
+        f"        print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_c.real)))\n"
+        "    else:\n"
+        f"        print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_c))\n"
     )
     return stripped + epilogue
 
@@ -354,10 +351,13 @@ def build_isolated_oracle_script(
         binding = f"RESULT_EXPR = {val_complex!r}\n"
     elif extracted_kind == "srepr":
         sympy_names = _validate_srepr_expr(extracted_payload)
-        import_line = (
-            f"from sympy import {', '.join(sorted(sympy_names))}\n" if sympy_names else ""
-        )
-        binding = f"{import_line}RESULT_EXPR = {extracted_payload}\n"
+        top_level_names = sorted(sympy_names - {"ExprCondPair"})
+        import_lines: list[str] = []
+        if top_level_names:
+            import_lines.append(f"from sympy import {', '.join(top_level_names)}\n")
+        if "ExprCondPair" in sympy_names:
+            import_lines.append("from sympy.functions.elementary.piecewise import ExprCondPair\n")
+        binding = f"{''.join(import_lines)}RESULT_EXPR = {extracted_payload}\n"
     else:
         raise UnsafeVerificationCodeError(f"Unsupported serialized RESULT_EXPR kind: {extracted_kind}")
 

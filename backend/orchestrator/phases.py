@@ -1134,22 +1134,27 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
     b_max = session.budget.max_calls_per_agent
     rounds = 1 if b_max < 12 else (2 if b_max < 60 else 3)
 
-    # Idempotent retry: track critiques already posted per reviewer/round and (reviewer, target).
+    # Idempotent retry: track critiques already posted per (reviewer, target, round) and per (reviewer, round) count.
     existing_pair_rounds: dict[tuple[str, str], set[int]] = {}
-    completed_reviewers_by_round: dict[int, set[str]] = {}
+    existing_reviewer_round_counts: dict[tuple[str, int], int] = {}
     for c in session.critiques:
         if c.generation == session.generation:
             existing_pair_rounds.setdefault((c.reviewer_id, c.target_proposal_id), set()).add(
                 c.round_number
             )
             if c.round_number > 0:
-                completed_reviewers_by_round.setdefault(c.round_number, set()).add(c.reviewer_id)
+                key = (c.reviewer_id, c.round_number)
+                existing_reviewer_round_counts[key] = existing_reviewer_round_counts.get(key, 0) + 1
 
     for r in range(1, rounds + 1):
-        for _idx, (rev_id, target_prop, ct) in enumerate(plan_debate_pairs(session, r)):
-            if rev_id in completed_reviewers_by_round.get(r, set()):
-                continue
+        planned = plan_debate_pairs(session, r)
+        planned_counts: dict[str, int] = {}
+        for rev_id, _target_prop, _ct in planned:
+            planned_counts[rev_id] = planned_counts.get(rev_id, 0) + 1
+        for _idx, (rev_id, target_prop, ct) in enumerate(planned):
             if r in existing_pair_rounds.get((rev_id, target_prop.proposal_id), set()):
+                continue
+            if existing_reviewer_round_counts.get((rev_id, r), 0) >= planned_counts[rev_id]:
                 continue
             if not session.budget.can_spend(rev_id, allow_reserve=False):
                 continue
@@ -1324,7 +1329,6 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                 resolved=resolved_flag,
             )
             session.critiques.append(critique)
-            completed_reviewers_by_round.setdefault(r, set()).add(rev_id)
             existing_pair_rounds.setdefault((rev_id, target_prop.proposal_id), set()).add(r)
             session._emit("critique_posted", {"critique": critique.model_dump()})
             await session._pause()

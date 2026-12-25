@@ -110,8 +110,10 @@ def test_postgres_advisory_lock_is_locked_sql_params(monkeypatch: pytest.MonkeyP
     assert len(executed) == 1
     sql, params = executed[0]
     assert "objsubid = 1" in sql
-    assert "classid = %s" in sql
-    assert "objid = %s" in sql
+    assert "classid::bigint = %s" in sql
+    assert "objid::bigint = %s" in sql
+    assert "granted = true" in sql
+    assert "current_database()" in sql
     key = session_advisory_lock_key("sess-xyz")
     assert params == ((key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF)
 

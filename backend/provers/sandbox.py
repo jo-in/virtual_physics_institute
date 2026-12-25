@@ -296,10 +296,26 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
         if ident is None:
             return
         _check_ascii_identifier(ident)
+        if ident in _PROTECTED_EXCEPTION_NAMES:
+            raise UnsafeVerificationCodeError(
+                f"Rebinding built-in exception name '{ident}' is disallowed in verification scripts."
+            )
         if ident in FORBIDDEN_BUILTINS or ident in FORBIDDEN_NAMES or ident.startswith("__"):
             raise UnsafeVerificationCodeError(
                 f"Forbidden identifier '{ident}' in verification script."
             )
+
+    def _reject_finally_jumps(stmts: list[ast.stmt]) -> None:
+        stack: list[ast.AST] = list(stmts)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(cur, (ast.Return, ast.Break, ast.Continue)):
+                raise UnsafeVerificationCodeError(
+                    "Control-flow jump (return/break/continue) inside a finally block is disallowed."
+                )
+            stack.extend(ast.iter_child_nodes(cur))
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -308,12 +324,18 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Dunder method definition '{node.name}' is disallowed in verification scripts."
                 )
+            _check_binding_name(node.name)
         elif isinstance(node, ast.ClassDef):
-            _check_ascii_identifier(node.name)
+            _check_binding_name(node.name)
         elif isinstance(node, ast.arg):
-            _check_ascii_identifier(node.arg)
+            _check_binding_name(node.arg)
         elif isinstance(node, ast.keyword):
             _check_ascii_identifier(node.arg)
+        elif isinstance(node, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+        ):
+            if node.finalbody:
+                _reject_finally_jumps(node.finalbody)
         elif isinstance(node, ast.MatchClass):
             raise UnsafeVerificationCodeError(
                 "Structural class pattern matching (MatchClass) is disallowed in verification scripts."
@@ -327,7 +349,7 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 _check_ascii_identifier(alias.name)
-                _check_ascii_identifier(alias.asname)
+                _check_binding_name(alias.asname)
                 root = alias.name.split(".")[0]
                 if root not in ALLOWED_MODULES:
                     raise UnsafeVerificationCodeError(
@@ -347,7 +369,9 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
             _check_dotted_module_path(mod_name)
             for alias in node.names:
                 _check_ascii_identifier(alias.name)
-                _check_ascii_identifier(alias.asname)
+                _check_binding_name(alias.asname)
+                if alias.asname is None and alias.name != "*":
+                    _check_binding_name(alias.name)
                 qualified = f"{mod_name}.{alias.name}" if mod_name else alias.name
                 _check_dotted_module_path(qualified)
         elif isinstance(node, ast.Attribute):
@@ -364,11 +388,13 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Forbidden attribute '{node.attr}' (string evaluation / file / OS access)."
                 )
-        elif isinstance(node, ast.ExceptHandler) and _handler_swallows_assertions(node):
-            raise UnsafeVerificationCodeError(
-                "Exception handlers that can catch AssertionError (bare `except`, `Exception`, "
-                "`BaseException`, `AssertionError`) are disallowed: they can hide a failed assertion."
-            )
+        elif isinstance(node, ast.ExceptHandler):
+            _check_binding_name(node.name)
+            if _handler_swallows_assertions(node):
+                raise UnsafeVerificationCodeError(
+                    "Exception handlers that can catch AssertionError (bare `except`, `Exception`, "
+                    "`BaseException`, `AssertionError`) are disallowed: they can hide a failed assertion."
+                )
         elif isinstance(node, ast.Name):
             _check_ascii_identifier(node.id)
             if isinstance(node.ctx, ast.Store) and node.id in _PROTECTED_EXCEPTION_NAMES:
@@ -951,7 +977,7 @@ def _setup_sandbox():
                 args=[],
                 keywords=[],
             )
-            node.test = _ast.BoolOp(op=_ast.And(), values=[hit, node.test])
+            node.test = _ast.BoolOp(op=_ast.And(), values=[node.test, hit])
             return node
 
     def _run_user_code(code_str, ns):

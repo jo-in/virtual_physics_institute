@@ -224,8 +224,10 @@ class RedisPubSub:
                 backoff = min(5.0, backoff * 2.0)
         finally:
             ready.set()
-            self._listeners.pop(session_id, None)
-            self._listener_ready.pop(session_id, None)
+            if self._listeners.get(session_id) is asyncio.current_task():
+                self._listeners.pop(session_id, None)
+            if self._listener_ready.get(session_id) is ready:
+                self._listener_ready.pop(session_id, None)
 
     async def subscribe(self, session_id: str, *, maxsize: int = 256) -> asyncio.Queue[WorldEvent | None]:
         q = self._fanout.add(session_id, maxsize)
@@ -372,8 +374,10 @@ class PostgresNotifyPubSub:
                 backoff = min(5.0, backoff * 2.0)
         finally:
             ready.set()
-            self._listeners.pop(session_id, None)
-            self._listener_ready.pop(session_id, None)
+            if self._listeners.get(session_id) is asyncio.current_task():
+                self._listeners.pop(session_id, None)
+            if self._listener_ready.get(session_id) is ready:
+                self._listener_ready.pop(session_id, None)
 
     async def subscribe(self, session_id: str, *, maxsize: int = 256) -> asyncio.Queue[WorldEvent | None]:
         q = self._fanout.add(session_id, maxsize)

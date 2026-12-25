@@ -744,7 +744,8 @@ def test_p0_21_dockerfile_sandbox_and_ci_bandit_hardening() -> None:
     df_sb = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
     assert "elan-init.sh | " not in df_sb
     assert "sha256sum -c -" in df_sb
-    assert "microdnf install -y cadabra2 && microdnf clean all;" in df_sb
+    assert "command -v dnf || command -v microdnf" in df_sb
+    assert '"${PKG_MGR}" install -y cadabra2 && "${PKG_MGR}" clean all;' in df_sb
 
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "bandit -q -r backend sandbox_service -c pyproject.toml" in ci

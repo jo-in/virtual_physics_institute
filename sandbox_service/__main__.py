@@ -8,8 +8,8 @@ import sys
 import urllib.request
 
 
-def _run_probe(path: str) -> int:
-    """Probe the loopback health endpoint and main TCP port using stdlib only."""
+def _run_probe(path: str, *, check_main_port: bool = True) -> int:
+    """Probe the loopback health endpoint (and optionally main TCP port) using stdlib only."""
     try:
         health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
         main_port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
@@ -31,22 +31,23 @@ def _run_probe(path: str) -> int:
         print(f"Healthcheck HTTP probe failed: {exc}", file=sys.stderr)
         return 1
 
-    # 2. Check main listener accepts TCP connections
-    try:
-        with socket.create_connection(("127.0.0.1", main_port), timeout=3.0):
-            pass
-    except Exception as exc:
-        print(f"Healthcheck TCP probe to main port {main_port} failed: {exc}", file=sys.stderr)
-        return 1
+    # 2. Check main listener accepts TCP connections (skipped for /livez so draining pods stay alive)
+    if check_main_port:
+        try:
+            with socket.create_connection(("127.0.0.1", main_port), timeout=3.0):
+                pass
+        except Exception as exc:
+            print(f"Healthcheck TCP probe to main port {main_port} failed: {exc}", file=sys.stderr)
+            return 1
 
     return 0
 
 
 def main() -> None:
     if "--liveness" in sys.argv:
-        raise SystemExit(_run_probe("/livez"))
+        raise SystemExit(_run_probe("/livez", check_main_port=False))
     if "--readiness" in sys.argv or "--healthcheck" in sys.argv:
-        raise SystemExit(_run_probe("/readyz"))
+        raise SystemExit(_run_probe("/readyz", check_main_port=True))
 
     import asyncio
 

@@ -62,6 +62,7 @@ CMD ["python", "-m", "sandbox_service"]
 
 FROM sympy AS full
 
+ARG TARGETARCH=amd64
 ARG INSTALL_LEAN4=0
 ARG INSTALL_CADABRA2=0
 # Pin elan release version and require an explicit SHA-256 checksum when INSTALL_LEAN4=1.
@@ -74,7 +75,12 @@ RUN mkdir -p /opt/physlean && chmod -R a+rX /opt/physlean
 
 RUN if [ "${INSTALL_LEAN4}" = "1" ]; then \
       test -n "${ELAN_SHA256}" || { echo "ERROR: ELAN_SHA256 build-arg is required when INSTALL_LEAN4=1" >&2; exit 1; }; \
-      curl -fsSL -o /tmp/elan.tar.gz "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" && \
+      case "${TARGETARCH}" in \
+        arm64) ELAN_ARCH="aarch64-unknown-linux-gnu" ;; \
+        amd64|"") ELAN_ARCH="x86_64-unknown-linux-gnu" ;; \
+        *) echo "ERROR: Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1 ;; \
+      esac && \
+      curl -fsSL -o /tmp/elan.tar.gz "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-${ELAN_ARCH}.tar.gz" && \
       echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum -c - && \
       tar -xzf /tmp/elan.tar.gz -C /tmp && \
       ELAN_HOME=/opt/elan /tmp/elan-init -y --no-modify-path && \
@@ -83,7 +89,9 @@ RUN if [ "${INSTALL_LEAN4}" = "1" ]; then \
     fi
 
 RUN if [ "${INSTALL_CADABRA2}" = "1" ]; then \
-      microdnf install -y cadabra2 && microdnf clean all; \
+      PKG_MGR="$(command -v dnf || command -v microdnf)" && \
+      test -n "${PKG_MGR}" && \
+      "${PKG_MGR}" install -y cadabra2 && "${PKG_MGR}" clean all; \
     fi
 
 ENV PHYSLEAN_PROJECT_DIR=/opt/physlean \

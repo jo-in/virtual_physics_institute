@@ -31,6 +31,7 @@ from urllib.parse import SplitResult, urlsplit
 
 from fastapi import HTTPException, Request
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
@@ -1001,6 +1002,10 @@ def configured_allowed_hosts() -> list[str]:
         if item == "*" or item.startswith("*."):
             entries.append(item)
             continue
+        literal_ip = _literal_ip(item)
+        if literal_ip is not None:
+            entries.append(str(literal_ip).lower())
+            continue
         parsed = _parse_host_header(item)
         if parsed:
             entries.append(parsed)
@@ -1055,8 +1060,10 @@ class TrustedHostGuardMiddleware:
             await self.app(scope, receive, send)
             return
 
+        raw_allowed = os.environ.get("VPI_ALLOWED_HOSTS", "").strip()
         configured = configured_allowed_hosts()
-        if configured:
+        if raw_allowed:
+            # Fail closed if operator configured VPI_ALLOWED_HOSTS with no parseable entries.
             allowed: Iterable[str] = configured
         elif not auth_is_configured():
             allowed = _LOCAL_TRUSTED_HOSTS
@@ -1099,8 +1106,11 @@ def configured_max_request_body_bytes() -> int:
         return DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
-class _PayloadTooLargeError(Exception):
-    """Internal signal raised by `BodySizeLimitMiddleware` when streamed request body exceeds cap."""
+class _PayloadTooLargeError(StarletteHTTPException):
+    """HTTP 413 signal raised by `BodySizeLimitMiddleware` when streamed request body exceeds cap."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=413, detail="Request body too large")
 
 
 class BodySizeLimitMiddleware:
@@ -1124,7 +1134,6 @@ class BodySizeLimitMiddleware:
                         return
                 except ValueError:
                     pass
-                break
 
         received = 0
         response_started = False

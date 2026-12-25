@@ -133,8 +133,7 @@ async def _safe_fetch(
                     if len(buf) >= max_bytes:
                         break
                 encoding = resp.encoding or "utf-8"
-                final_url = str(resp.url or current)
-                return bytes(buf[:max_bytes]).decode(encoding, errors="replace"), final_url
+                return bytes(buf[:max_bytes]).decode(encoding, errors="replace"), current
         except PaperResolutionError:
             raise
         except httpx.HTTPError as exc:

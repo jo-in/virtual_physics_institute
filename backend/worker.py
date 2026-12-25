@@ -278,7 +278,9 @@ class PostgresAdvisoryLock:
             row = await (
                 await conn.execute(
                     "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
-                    "AND objsubid = 1 AND classid = %s::bigint::oid AND objid = %s::bigint::oid)",
+                    "AND objsubid = 1 AND granted = true "
+                    "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                    "AND classid::bigint = %s AND objid::bigint = %s)",
                     (classid, objid),
                 )
             ).fetchone()
@@ -308,7 +310,6 @@ class InMemoryJobQueue:
             return None
 
     async def ack(self, job: DeliberationJob) -> None:
-        self._queued_sessions.discard(job.session_id)
         return None
 
     async def mark_cancelled(self, session_id: str) -> None:
@@ -330,6 +331,11 @@ class RedisJobQueue:
     QUEUE_KEY = "vpi:jobs:deliberation"
     PROCESSING_KEY = "vpi:jobs:deliberation:processing"
     QUEUED_SET_KEY = "vpi:jobs:deliberation:queued"
+    _ENQUEUE_LUA = (
+        "if redis.call('SADD', KEYS[1], ARGV[1]) == 1 then "
+        "redis.call('RPUSH', KEYS[2], ARGV[2]) "
+        "return 1 end return 0"
+    )
 
     def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
         self._url = (redis_url or "").strip() or get_redis_url()
@@ -354,10 +360,25 @@ class RedisJobQueue:
 
     async def enqueue(self, job: DeliberationJob) -> None:
         client = self._redis()
+        payload = job.to_json()
+        if hasattr(client, "eval"):
+            await client.eval(
+                self._ENQUEUE_LUA,
+                2,
+                self.QUEUED_SET_KEY,
+                self.QUEUE_KEY,
+                job.session_id,
+                payload,
+            )
+            return
         added = await client.sadd(self.QUEUED_SET_KEY, job.session_id)
         if not added:
             return
-        await client.rpush(self.QUEUE_KEY, job.to_json())
+        try:
+            await client.rpush(self.QUEUE_KEY, payload)
+        except Exception:
+            await client.srem(self.QUEUED_SET_KEY, job.session_id)
+            raise
 
     async def dequeue(self, timeout_seconds: float = 0.5) -> DeliberationJob | None:
         client = self._redis()
@@ -384,15 +405,19 @@ class RedisJobQueue:
         raw = self._raw_inflight.pop(job.job_id, job.to_json())
         client = self._redis()
         await client.lrem(self.PROCESSING_KEY, 1, raw)
-        await client.srem(self.QUEUED_SET_KEY, job.session_id)
 
     async def requeue_inflight(self) -> int:
         client = self._redis()
         count = 0
-        while (
-            await client.lmove(self.PROCESSING_KEY, self.QUEUE_KEY, src="RIGHT", dest="LEFT")
-            is not None
-        ):
+        while True:
+            raw = await client.lmove(self.PROCESSING_KEY, self.QUEUE_KEY, src="RIGHT", dest="LEFT")
+            if raw is None:
+                break
+            try:
+                job = DeliberationJob.from_json(raw)
+                await client.sadd(self.QUEUED_SET_KEY, job.session_id)
+            except (ValueError, KeyError, TypeError):
+                pass
             count += 1
         return count
 
@@ -455,6 +480,7 @@ class DeliberationWorker:
         lock_lost = asyncio.Event()
         cancelled_mid_phase = asyncio.Event()
         active_phase_task: asyncio.Task[Any] | None = None
+        active_session: DeliberationSession | None = None
 
         async def _heartbeat() -> None:
             consecutive_errors = 0
@@ -471,6 +497,8 @@ class DeliberationWorker:
                             extra={"session_id": session_id},
                         )
                         lock_lost.set()
+                        if active_session is not None:
+                            active_session._suppress_persistence = True
                         if active_phase_task is not None and not active_phase_task.done():
                             active_phase_task.cancel()
                         return
@@ -484,6 +512,8 @@ class DeliberationWorker:
                     )
                     if consecutive_errors >= 2:
                         lock_lost.set()
+                        if active_session is not None:
+                            active_session._suppress_persistence = True
                         if active_phase_task is not None and not active_phase_task.done():
                             active_phase_task.cancel()
                         return
@@ -517,11 +547,13 @@ class DeliberationWorker:
             )
             if session is None:
                 return "not_found"
+            active_session = session
 
             session.failure_reason = None
             try:
                 while session.phase != PhaseId.COMPLETED:
                     if lock_lost.is_set():
+                        session._suppress_persistence = True
                         return "locked"
                     if cancelled_mid_phase.is_set() or await self.queue.is_cancelled(session_id):
                         session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
@@ -533,6 +565,7 @@ class DeliberationWorker:
                         await active_phase_task
                     except asyncio.CancelledError:
                         if lock_lost.is_set():
+                            session._suppress_persistence = True
                             return "locked"
                         if cancelled_mid_phase.is_set():
                             session.mark_cancelled("Cancelled by Seminar Chair", flush=False)
@@ -575,7 +608,14 @@ class DeliberationWorker:
             heartbeat_task.cancel()
             cancel_watch_task.cancel()
             await asyncio.gather(heartbeat_task, cancel_watch_task, return_exceptions=True)
-            await self.lock.release(session_id, owner)
+            try:
+                await self.lock.release(session_id, owner)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Failed to release session lock",
+                    extra={"session_id": session_id},
+                    exc_info=True,
+                )
 
     async def process_one(self, timeout_seconds: float = 0.5) -> str | None:
         """Dequeue and execute at most one job; returns outcome or None if queue was empty."""
@@ -587,17 +627,19 @@ class DeliberationWorker:
             outcome = await self.execute_session_job(job.session_id)
             return outcome
         finally:
-            await self.queue.ack(job)
-            if outcome == "locked":
-                attempts = self._locked_requeues.get(job.session_id, 0)
-                if attempts < 3 and not await self.queue.is_cancelled(job.session_id):
-                    self._locked_requeues[job.session_id] = attempts + 1
-                    await asyncio.sleep(min(1.0, 0.2 * (attempts + 1)))
-                    await self.queue.enqueue(job)
+            if outcome is not None:
+                await self.queue.ack(job)
+                if outcome == "locked":
+                    attempts = self._locked_requeues.get(job.session_id, 0)
+                    if attempts < 10 and not await self.queue.is_cancelled(job.session_id):
+                        self._locked_requeues[job.session_id] = attempts + 1
+                        base_delay = 0.05 if self.pace_seconds == 0 else 0.5
+                        await asyncio.sleep(min(5.0, base_delay * (attempts + 1)))
+                        await self.queue.enqueue(job)
+                    else:
+                        self._locked_requeues.pop(job.session_id, None)
                 else:
                     self._locked_requeues.pop(job.session_id, None)
-            else:
-                self._locked_requeues.pop(job.session_id, None)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         """Continuously process queued jobs until `stop_event` is set, with transient error backoff."""

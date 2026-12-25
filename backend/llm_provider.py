@@ -191,16 +191,22 @@ class _PinnedIPAsyncTransport(httpx.AsyncHTTPTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         pinned_ip = request.extensions.get("vpi_pinned_ip")
+        orig_url: httpx.URL | None = None
         if isinstance(pinned_ip, str) and pinned_ip:
-            orig_url = request.url
-            orig_host = orig_url.host
+            candidate_url = request.url
+            orig_host = candidate_url.host
             if orig_host:
-                orig_netloc = orig_url.netloc.decode("ascii")
+                orig_url = candidate_url
+                orig_netloc = candidate_url.netloc.decode("ascii")
                 dial_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-                request.url = orig_url.copy_with(host=dial_host)
+                request.url = candidate_url.copy_with(host=dial_host)
                 request.headers["host"] = orig_netloc
                 request.extensions["sni_hostname"] = orig_host
-        return await super().handle_async_request(request)
+        try:
+            return await super().handle_async_request(request)
+        finally:
+            if orig_url is not None:
+                request.url = orig_url
 
 
 def get_shared_http_client() -> httpx.AsyncClient:
