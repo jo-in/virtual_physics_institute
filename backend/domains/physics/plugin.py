@@ -13,6 +13,9 @@ from backend.core.contracts import (
     ZoneSpec,
 )
 from backend.core.safety import NoOpSafetyPolicyGate
+from backend.domains.physics.payloads import PHYSICS_BLOCK_FIELDS, PHYSICS_JSON_SCHEMAS
+from backend.domains.physics.roster import DEFAULT_PHYSICS_ROSTER
+from backend.domains.physics.scoring import compute_physics_proposal_reward
 from backend.orchestrator.roles import ROLE_FALLBACKS
 from backend.provers.remote_client import ALLOWED_ENGINES
 from backend.provers.sandbox import (
@@ -24,9 +27,9 @@ from backend.provers.sandbox import (
 from backend.scenarios import PRESET_SCENARIOS
 from backend.schemas import (
     DEFAULT_AI_DISCLAIMER,
-    DEFAULT_ROSTER,
     AgentProfile,
-    ArxivPaper,
+    LiteratureReference,
+    Proposal,
     VerificationArtifact,
 )
 from backend.verifier import run_verification_suite_async
@@ -171,7 +174,16 @@ class PhysicsDomainPlugin:
         return self._sandbox_profile
 
     def default_roster(self) -> list[AgentProfile]:
-        return [profile.model_copy(deep=True) for profile in DEFAULT_ROSTER]
+        return [profile.model_copy(deep=True) for profile in DEFAULT_PHYSICS_ROSTER]
+
+    def block_fields(self) -> Mapping[str, tuple[str, ...]]:
+        return PHYSICS_BLOCK_FIELDS
+
+    def json_schemas(self) -> Mapping[str, dict[str, Any]]:
+        return PHYSICS_JSON_SCHEMAS
+
+    def score_proposal_reward(self, proposal: Proposal) -> float:
+        return compute_physics_proposal_reward(proposal)
 
     def role_fallbacks(self) -> Mapping[str, tuple[str, ...]]:
         return {str(role): tuple(str(candidate) for candidate in fallbacks) for role, fallbacks in ROLE_FALLBACKS.items()}
@@ -204,6 +216,6 @@ class PhysicsDomainPlugin:
         query: str,
         *,
         max_results: int = 5,
-    ) -> list[ArxivPaper]:
+    ) -> list[LiteratureReference]:
         """Transitional wrapper delegating to the existing arXiv client."""
         return await fetch_arxiv_papers(query, max_results=max_results)

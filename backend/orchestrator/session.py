@@ -12,6 +12,7 @@ from typing import Any
 
 from ..budget import BudgetGuard, BudgetRecord, compute_budget_allocation
 from ..core.env import get_env
+from ..domains.physics.scoring import compute_physics_proposal_reward
 from ..latex_extractor import PaperExtraction
 from ..lemma_graph import LemmaGraph
 from ..llm_provider import (
@@ -274,6 +275,7 @@ class DeliberationSession:
         self.mcts = MCTSDerivationTree(
             session_id=self.session_id,
             exploration_c=exploration_c,
+            reward_scorer=compute_physics_proposal_reward,
         )
 
         self.directives: list[str] = []
@@ -1731,7 +1733,7 @@ class DeliberationSession:
     def _move_agent(
         self,
         agent_id: str,
-        zone: ZoneId,
+        zone: str,
         status_text: str,
         speech: str = "",
     ) -> None:
@@ -1746,7 +1748,7 @@ class DeliberationSession:
                 "agent_id": agent_id,
                 "agent_name": agent.profile.name,
                 "is_scholar": agent.profile.is_scholar,
-                "zone": zone.value,
+                "zone": zone.value if isinstance(zone, ZoneId) else str(zone),
                 "status_text": status_text,
                 "speech": speech,
             },

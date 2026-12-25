@@ -29,7 +29,6 @@ from ..llm_provider import (
     STE100_BLOCK_FIELDS,
     TECHNICAL_PAPER_BLOCK_FIELDS,
 )
-from ..mcts import compute_proposal_reward
 from ..payloads import (
     BALLOTS_JSON_SCHEMA,
     BRIDGE_JSON_SCHEMA,
@@ -1508,7 +1507,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         if nid in session.mcts.nodes:
             session.mcts.update_node_from_proposal(nid, prop, bb_now)
             if prop.proposal_id not in session._backpropagated_proposals:
-                session.mcts.backpropagate(nid, compute_proposal_reward(prop))
+                session.mcts.backpropagate(nid, session.mcts.score_proposal(prop))
                 session._backpropagated_proposals.add(prop.proposal_id)
 
         leaderboard.append(

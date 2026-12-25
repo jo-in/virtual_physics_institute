@@ -286,7 +286,7 @@ def parse_constraint_spec_payload(
         raw_name = str(item.get("name") or "").strip()
         name = raw_name or f"check_{idx + 1}"
         raw_cat = str(item.get("category") or "limit").strip()
-        category: SpecCheckCategory = raw_cat if raw_cat in _VALID_SPEC_CATEGORIES else "limit"  # type: ignore[assignment]
+        category: SpecCheckCategory = raw_cat if raw_cat in _VALID_SPEC_CATEGORIES else "limit"
         description = str(item.get("description") or "").strip()
         required = bool(item.get("required", True))
 

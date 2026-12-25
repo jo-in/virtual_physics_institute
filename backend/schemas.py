@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .core.contracts import RubricAxisSpec
 
 
 class ZoneId(str, Enum):
@@ -52,14 +56,8 @@ MethodologyTrack = Literal[
 ]
 DerivationMode = Literal["monolithic", "lemma_dag"]
 BudgetPolicy = Literal["equal", "compute_heavy"]
-SpecCheckCategory = Literal[
-    "dimensional",
-    "symmetry",
-    "limit",
-    "positivity_causality",
-    "empirical_bound",
-]
-ProverKind = Literal["sympy", "cadabra2", "lean4"]
+SpecCheckCategory = str
+ProverKind = str
 LLMProviderName = Literal[
     "benchmark",
     "gemini",
@@ -77,15 +75,7 @@ DecorrelationPresetName = Literal[
     "custom_per_agent",
 ]
 SearchMode = Literal["mcts", "beam_search", "sequential_halving", "standard"]
-ResearcherRole = Literal[
-    "proposer",
-    "formal_theorist",
-    "computational",
-    "phenomenologist",
-    "referee",
-    "scholar",
-    "repair_scholar",
-]
+ResearcherRole = str
 
 
 class AgentProfile(BaseModel):
@@ -93,7 +83,7 @@ class AgentProfile(BaseModel):
     name: str
     role_title: str
     specialty: str
-    home_zone: ZoneId
+    home_zone: str
     is_scholar: bool = False
     avatar_color: str
     initials: str
@@ -107,8 +97,8 @@ class CreateResearcherRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     role_title: str = Field(min_length=1, max_length=100)
     specialty: str = Field(min_length=1, max_length=500)
-    role: ResearcherRole = Field(default="proposer")
-    home_zone: ZoneId = Field(default=ZoneId.CHALKBOARD)
+    role: ResearcherRole = Field(default="proposer", min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    home_zone: str = Field(default=ZoneId.CHALKBOARD.value, min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
     is_scholar: bool = Field(default=False)
     avatar_color: str = Field(default="#60a5fa", max_length=32, pattern=r"^#[0-9a-fA-F]{6}$")
     initials: str = Field(min_length=1, max_length=4)
@@ -152,91 +142,9 @@ class UpdateProjectRequest(BaseModel):
     search_mode: SearchMode
 
 
-DEFAULT_ROSTER: list[AgentProfile] = [
-    AgentProfile(
-        agent_id="theorist",
-        name="Dr. Emmy Noether",
-        role_title="Formal Theorist",
-        specialty="Symmetries, gauge/Lorentz invariance, unitarity, anomaly cancellation, asymptotic limits",
-        home_zone=ZoneId.CHALKBOARD,
-        is_scholar=False,
-        avatar_color="#60a5fa",
-        initials="EN",
-        is_default=True,
-        is_active=True,
-        role="formal_theorist",
-    ),
-    AgentProfile(
-        agent_id="computational",
-        name="Dr. Lev Landau",
-        role_title="Computational & Lattice Specialist",
-        specialty="SymPy symbolic proofs, natural-unit dimensional checks, non-perturbative & lattice scaling",
-        home_zone=ZoneId.COMPUTE_LAB,
-        is_scholar=False,
-        avatar_color="#34d399",
-        initials="LL",
-        is_default=True,
-        is_active=True,
-        role="computational",
-    ),
-    AgentProfile(
-        agent_id="phenomenologist",
-        name="Dr. Vera Rubin",
-        role_title="Phenomenologist & Observationalist",
-        specialty="arXiv literature grounding, PDG/collider/cosmological bounds, falsifiable observables",
-        home_zone=ZoneId.LIBRARY,
-        is_scholar=False,
-        avatar_color="#f59e0b",
-        initials="VR",
-        is_default=True,
-        is_active=True,
-        role="phenomenologist",
-    ),
-    AgentProfile(
-        agent_id="referee",
-        name="Dr. Wolfgang Pauli",
-        role_title="Adversarial Referee",
-        specialty="Counterexamples, hidden assumptions, sign/prefactor errors, and no-go theorems",
-        home_zone=ZoneId.PODIUM,
-        is_scholar=False,
-        avatar_color="#f87171",
-        initials="WP",
-        is_default=True,
-        is_active=True,
-        role="referee",
-    ),
-    AgentProfile(
-        agent_id="scholar_1",
-        name="Maya Lin",
-        role_title="PhD Scholar (Quantum Info & Geometry)",
-        specialty="Cross-stage wildcard: holographic/entanglement dualities, geometric shortcuts, lateral ansätze",
-        home_zone=ZoneId.SCHOLARS_COMMONS,
-        is_scholar=True,
-        avatar_color="#c084fc",
-        initials="ML",
-        is_default=True,
-        is_active=True,
-        role="scholar",
-    ),
-    AgentProfile(
-        agent_id="scholar_2",
-        name="Leo Alvarez",
-        role_title="PhD Scholar (Emergent & Non-Perturbative)",
-        specialty="Cross-stage wildcard: effective toy models, SymPy rescue patches, bridging deadlocked derivations",
-        home_zone=ZoneId.SCHOLARS_COMMONS,
-        is_scholar=True,
-        avatar_color="#2dd4bf",
-        initials="LA",
-        is_default=True,
-        is_active=True,
-        role="repair_scholar",
-    ),
-]
-
-
 class AgentRuntimeState(BaseModel):
     profile: AgentProfile
-    current_zone: ZoneId
+    current_zone: str
     status_text: str = "Standing by"
     last_speech: str = ""
     calls_used: int = 0
@@ -246,14 +154,14 @@ class AgentRuntimeState(BaseModel):
     model_family: str = "benchmark-sim"
 
 
-class ArxivPaper(BaseModel):
+class LiteratureReference(BaseModel):
     arxiv_id: str
     title: str
     authors: list[str]
     published: str
     primary_category: str
     summary: str
-    # Curated entries carry a hand-written constraint; live arXiv results leave this empty.
+    # Curated entries carry a hand-written constraint; live literature results leave this empty.
     key_constraint: str = ""
     url: str
     reference_id: str = ""
@@ -263,6 +171,10 @@ class ArxivPaper(BaseModel):
     def constraint_text(self) -> str:
         """Text to pin on the blackboard: the curated constraint, else a truncated abstract."""
         return self.key_constraint or self.summary[:180]
+
+
+# Transitional compatibility alias until Phase 6 extraction.
+ArxivPaper = LiteratureReference
 
 
 class AddReferenceRequest(BaseModel):
@@ -305,6 +217,7 @@ class SpecCheckResult(BaseModel):
 
 class VerificationArtifact(BaseModel):
     code: str
+    code_artifacts: dict[str, str] = Field(default_factory=dict)
     cadabra_code: str = ""
     lean4_code: str = ""
     status: VerificationStatus = "PENDING"
@@ -324,6 +237,18 @@ class VerificationArtifact(BaseModel):
     patched_by: str | None = None
     checks: list[ProverCheckResult] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _sync_code_artifacts(self) -> VerificationArtifact:
+        if self.cadabra_code and not self.code_artifacts.get("cadabra2"):
+            self.code_artifacts["cadabra2"] = self.cadabra_code
+        elif not self.cadabra_code and self.code_artifacts.get("cadabra2"):
+            self.cadabra_code = self.code_artifacts["cadabra2"]
+        if self.lean4_code and not self.code_artifacts.get("lean4"):
+            self.code_artifacts["lean4"] = self.lean4_code
+        elif not self.lean4_code and self.code_artifacts.get("lean4"):
+            self.lean4_code = self.code_artifacts["lean4"]
+        return self
+
     @property
     def display_status(self) -> str:
         """Human-facing verification status: reserve VERIFIED for user-approved Phase 0 specs."""
@@ -340,16 +265,35 @@ class Proposal(BaseModel):
     is_wildcard_scholar: bool = False
     generation: int = 1
     methodology_track: str = ""
-    physical_regime: str
-    assumptions: list[str]
-    core_ansatz_latex: str
-    steps: list[DerivationStep]
-    limiting_cases: list[str]
-    falsifiable_prediction: str
+    physical_regime: str = ""
+    assumptions: list[str] = Field(default_factory=list)
+    core_ansatz_latex: str = ""
+    steps: list[DerivationStep] = Field(default_factory=list)
+    limiting_cases: list[str] = Field(default_factory=list)
+    falsifiable_prediction: str = ""
+    domain_payload: dict[str, Any] = Field(default_factory=dict)
     verification: VerificationArtifact
     pruned: bool = False
     referee_gate_penalty: float = 0.0
     average_score: float = 0.0
+
+    @model_validator(mode="after")
+    def _sync_domain_payload(self) -> Proposal:
+        if self.physical_regime and "physical_regime" not in self.domain_payload:
+            self.domain_payload["physical_regime"] = self.physical_regime
+        elif not self.physical_regime and isinstance(self.domain_payload.get("physical_regime"), str):
+            self.physical_regime = self.domain_payload["physical_regime"]
+
+        if self.core_ansatz_latex and "core_ansatz_latex" not in self.domain_payload:
+            self.domain_payload["core_ansatz_latex"] = self.core_ansatz_latex
+        elif not self.core_ansatz_latex and isinstance(self.domain_payload.get("core_ansatz_latex"), str):
+            self.core_ansatz_latex = self.domain_payload["core_ansatz_latex"]
+
+        if self.limiting_cases and "limiting_cases" not in self.domain_payload:
+            self.domain_payload["limiting_cases"] = list(self.limiting_cases)
+        elif not self.limiting_cases and isinstance(self.domain_payload.get("limiting_cases"), list):
+            self.limiting_cases = [str(item) for item in self.domain_payload["limiting_cases"]]
+        return self
 
 
 class TriangulationPairResult(BaseModel):
@@ -392,29 +336,72 @@ class StepCritique(BaseModel):
     resolved: bool = False
 
 
+_LEGACY_PHYSICS_AXES: tuple[str, ...] = (
+    "mathematical_consistency",
+    "limiting_case_recovery",
+    "empirical_compatibility",
+    "falsifiability",
+)
+
+
 class RubricVote(BaseModel):
     voter_id: str
     voter_name: str
     target_proposal_id: str
     generation: int
-    mathematical_consistency: float = Field(ge=1.0, le=10.0)
-    limiting_case_recovery: float = Field(ge=1.0, le=10.0)
-    empirical_compatibility: float = Field(ge=1.0, le=10.0)
-    falsifiability: float = Field(ge=1.0, le=10.0)
+    axes: dict[str, float] = Field(default_factory=dict)
+    axis_weights: dict[str, float] = Field(default_factory=dict)
+    mathematical_consistency: float | None = Field(default=None, ge=1.0, le=10.0)
+    limiting_case_recovery: float | None = Field(default=None, ge=1.0, le=10.0)
+    empirical_compatibility: float | None = Field(default=None, ge=1.0, le=10.0)
+    falsifiability: float | None = Field(default=None, ge=1.0, le=10.0)
     rationale: str
+
+    @model_validator(mode="after")
+    def _sync_and_validate_axes(self) -> RubricVote:
+        merged: dict[str, float] = dict(self.axes)
+        for axis in _LEGACY_PHYSICS_AXES:
+            legacy_val = getattr(self, axis)
+            if legacy_val is not None:
+                merged[axis] = float(legacy_val)
+            elif axis in merged:
+                setattr(self, axis, float(merged[axis]))
+        if not merged:
+            raise ValueError("RubricVote requires at least one scored rubric axis.")
+        for axis_id, score in merged.items():
+            if not math.isfinite(score) or score < 1.0 or score > 10.0:
+                raise ValueError(f"Rubric axis {axis_id!r} score must be finite and in [1.0, 10.0], got {score!r}")
+        for axis_id, weight in self.axis_weights.items():
+            if not math.isfinite(weight) or weight <= 0.0:
+                raise ValueError(f"Rubric axis weight for {axis_id!r} must be finite and > 0, got {weight!r}")
+        self.axes = merged
+        return self
+
+    def validate_against_axes(self, axis_specs: Sequence[RubricAxisSpec]) -> None:
+        """Validate that all manifest rubric axes are present within bounds and apply manifest weights."""
+        weights: dict[str, float] = {}
+        for spec in axis_specs:
+            if spec.axis_id not in self.axes:
+                raise ValueError(f"Missing required rubric axis {spec.axis_id!r}.")
+            score = self.axes[spec.axis_id]
+            if score < spec.min_score or score > spec.max_score:
+                raise ValueError(
+                    f"Rubric axis {spec.axis_id!r} score {score} outside [{spec.min_score}, {spec.max_score}]."
+                )
+            weights[spec.axis_id] = spec.weight
+        self.axis_weights = weights
 
     @property
     def raw_total(self) -> float:
-        return round(
-            (
-                self.mathematical_consistency
-                + self.limiting_case_recovery
-                + self.empirical_compatibility
-                + self.falsifiability
-            )
-            / 4.0,
-            2,
-        )
+        total_weight = 0.0
+        weighted_sum = 0.0
+        for axis_id, score in self.axes.items():
+            w = self.axis_weights.get(axis_id, 1.0)
+            weighted_sum += score * w
+            total_weight += w
+        if total_weight <= 0.0:
+            return 0.0
+        return round(weighted_sum / total_weight, 2)
 
 
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
@@ -510,6 +497,13 @@ class DecorrelationSummary(BaseModel):
     agent_assignments: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
+DEFAULT_CORE_AI_DISCLAIMER = (
+    "AI can make mistakes. Automated derivations, interpretations, citations, and "
+    "self-authored verification scripts (even those marked Script Passed) may contain subtle "
+    "errors, unstated assumptions, or hallucinations. Independently verify all claims, "
+    "constraints, and code before relying on or citing these results."
+)
+
 DEFAULT_AI_DISCLAIMER = (
     "AI can make mistakes. Automated physics derivations, interpretations, citations, and "
     "self-authored verification scripts (even those marked Script Passed) may contain subtle "
@@ -543,12 +537,21 @@ class DualFormatReport(BaseModel):
     is_simulated: bool = False
     simulated_notice: str = ""
     ai_disclaimer: str = DEFAULT_AI_DISCLAIMER
+    report_section_headers: dict[str, str] = Field(default_factory=dict)
+    prover_labels: dict[str, str] = Field(default_factory=dict)
     decorrelation: DecorrelationSummary | None = None
     generated_at: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
     def to_combined_markdown(self) -> str:
+        spec_label = self.report_section_headers.get("spec", "Phase 0 Physics Constraint Spec")
+        part1_heading = self.report_section_headers.get(
+            "part1", "Part I — Plain Simplified Technical English Report (ASD-STE100)"
+        )
+        part2_heading = self.report_section_headers.get(
+            "part2", "Part II — Technical Physics Paper (Mathematical Framework & Derivations)"
+        )
         if self.final_verification.status == "VERIFIED" and self.final_verification.trust_level == "SPEC_VERIFIED":
             appendix_heading = (
                 "### Appendix: Spec-Verified Multi-Prover Verification "
@@ -571,7 +574,7 @@ class DualFormatReport(BaseModel):
         ):
             appendix_blocks.append(
                 "> **Verification Scope:** Automated self-authored scripts passed, but no "
-                "user-written or user-approved Phase 0 Physics Constraint Spec verified this derivation.\n"
+                f"user-written or user-approved {spec_label} verified this derivation.\n"
             )
         if self.final_verification_caveat:
             appendix_blocks.append(f"> **Caveat:** {self.final_verification_caveat}\n")
@@ -600,22 +603,24 @@ class DualFormatReport(BaseModel):
                 )
             )
             appendix_blocks.append(
-                f"> **Frozen Physics Constraint Spec:** "
+                f"> **Frozen {spec_label.replace('Phase 0 ', '')}:** "
                 f"{self.final_verification.spec_checks_passed}/"
                 f"{self.final_verification.spec_checks_total} ({rate * 100:.1f}%)\n"
             )
         if self.final_verification.checks:
+            default_prover_labels = {
+                "sympy": "SymPy Symbolic & Dimensional Check",
+                "cadabra2": "Cadabra2 Tensor & Bianchi/Fierz Contraction Check",
+                "lean4": "Lean 4 / PhysLean Formal Theorem Proof",
+            }
             for chk in self.final_verification.checks:
                 lang = "lean" if chk.prover == "lean4" else "python"
-                label = {
-                    "sympy": "SymPy Symbolic & Dimensional Check",
-                    "cadabra2": "Cadabra2 Tensor & Bianchi/Fierz Contraction Check",
-                    "lean4": (
-                        "Lean 4 / PhysLean Equational Check (SymPy kernel, not a Lean proof)"
-                        if chk.engine_used == "lean4-equational-kernel"
-                        else "Lean 4 / PhysLean Formal Theorem Proof"
-                    ),
-                }.get(chk.prover, chk.prover)
+                if chk.prover in self.prover_labels:
+                    label = self.prover_labels[chk.prover]
+                elif chk.prover == "lean4" and chk.engine_used == "lean4-equational-kernel":
+                    label = "Lean 4 / PhysLean Equational Check (SymPy kernel, not a Lean proof)"
+                else:
+                    label = default_prover_labels.get(chk.prover, chk.prover)
                 appendix_blocks.append(
                     f"#### {label} (`{chk.status}` via `{chk.engine_used}`, {chk.duration_ms:.1f} ms)\n\n"
                     f"```{lang}\n{chk.code.strip()}\n```\n\n"
@@ -656,7 +661,7 @@ class DualFormatReport(BaseModel):
         if self.convergence_status == "UNCONFIRMED_CONSENSUS":
             notice_blocks.append(
                 "> **Convergence Status:** Unconfirmed — the winning derivation's scripts passed "
-                "self-checks, but no user-written or user-approved Phase 0 Physics Constraint Spec "
+                f"self-checks, but no user-written or user-approved {spec_label} "
                 "confirmed convergence.\n\n"
             )
         if self.is_simulated or self.simulated_notice:
@@ -679,10 +684,10 @@ class DualFormatReport(BaseModel):
             f"**Final Verification Suite:** `{self.final_verification.display_status}`\n\n"
             + "".join(notice_blocks)
             + f"---\n\n"
-            f"## Part I — Plain Simplified Technical English Report (ASD-STE100)\n\n"
+            f"## {part1_heading}\n\n"
             f"{self.ste100_plain_english_markdown.strip()}\n\n"
             f"---\n\n"
-            f"## Part II — Technical Physics Paper (Mathematical Framework & Derivations)\n\n"
+            f"## {part2_heading}\n\n"
             f"{self.technical_paper_markdown.strip()}\n\n"
             + "\n".join(appendix_blocks)
         )
@@ -897,3 +902,7 @@ def compress_blackboard(
     while _blackboard_size(board) > char_budget and board["pinned_arxiv_constraints"]:
         board["pinned_arxiv_constraints"].pop()
     return board
+
+
+# Transitional re-export until Phase 6 extraction.
+from .domains.physics.roster import DEFAULT_PHYSICS_ROSTER as DEFAULT_ROSTER  # noqa: E402, F401

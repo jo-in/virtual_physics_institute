@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 
 from ..lemma_graph import build_lemma_prove_prompt, verify_lemma_node_async
 from ..logging_config import bind_session_id
-from ..mcts import compute_proposal_reward
 from ..payloads import (
     LEMMA_PROOF_JSON_SCHEMA,
     LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
@@ -368,7 +367,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         blackboard_snapshot=bb_now,
         prior_score=0.88 if author.profile.is_scholar else 0.90,
     )
-    reward = compute_proposal_reward(child_prop)
+    reward = session.mcts.score_proposal(child_prop)
     path = session.mcts.backpropagate(nid, reward)
     session._backpropagated_proposals.add(pid)
     session.active_node_id = nid
@@ -553,7 +552,7 @@ async def fork_from_checkpoint(
                     is_manual_fork=True,
                     fork_directive=directive_note,
                 )
-                reward = compute_proposal_reward(fork_prop)
+                reward = session.mcts.score_proposal(fork_prop)
                 path = session.mcts.backpropagate(nid, reward)
                 session._backpropagated_proposals.add(pid)
                 session.active_node_id = nid
@@ -754,7 +753,7 @@ async def _execute_lemma_repair_rollout(
         blackboard_snapshot=session._blackboard_dict(),
         prior_score=0.92,
     )
-    reward = compute_proposal_reward(child_prop)
+    reward = session.mcts.score_proposal(child_prop)
     path = session.mcts.backpropagate(nid, reward)
     session._backpropagated_proposals.add(pid)
     session.active_node_id = nid

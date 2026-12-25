@@ -1844,7 +1844,7 @@ def _execute_python_sandbox(
     except UnsafeVerificationCodeError as exc:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ProverCheckResult(
-            prover=prover,  # type: ignore[arg-type]
+            prover=prover,
             engine_used=engine_used,
             code=display_code,
             status="FAILED",
@@ -1906,7 +1906,7 @@ def _execute_python_sandbox(
             status = "VERIFIED"
 
         return ProverCheckResult(
-            prover=prover,  # type: ignore[arg-type]
+            prover=prover,
             engine_used=engine_used,
             code=display_code,
             status=status,
@@ -1917,7 +1917,7 @@ def _execute_python_sandbox(
     except subprocess.TimeoutExpired:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ProverCheckResult(
-            prover=prover,  # type: ignore[arg-type]
+            prover=prover,
             engine_used=engine_used,
             code=display_code,
             status="FAILED",
@@ -1928,7 +1928,7 @@ def _execute_python_sandbox(
     except SandboxOutputLimitError:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ProverCheckResult(
-            prover=prover,  # type: ignore[arg-type]
+            prover=prover,
             engine_used=engine_used,
             code=display_code,
             status="FAILED",
@@ -1939,7 +1939,7 @@ def _execute_python_sandbox(
     except RuntimeError as exc:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ProverCheckResult(
-            prover=prover,  # type: ignore[arg-type]
+            prover=prover,
             engine_used=engine_used,
             code=display_code,
             status="FAILED",

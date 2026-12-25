@@ -574,23 +574,16 @@ _UNCLOSED_BLOCK_MARKER_RE = re.compile(r"<<<(?:END_)?BLOCK:")
 _JSON_OBJ_START_RE = re.compile(r'\{\s*"')
 _STEP_LATEX_BLOCK_RE = re.compile(r"^step_(\d+)_latex$", re.IGNORECASE)
 
-PROPOSAL_BLOCK_FIELDS: tuple[str, ...] = (
-    "core_ansatz_latex",
-    "sympy_code",
-    "cadabra_code",
-    "lean4_code",
+# Transitional compatibility re-exports (moved to PhysicsDomainPlugin.block_fields() in Phase 2).
+from .domains.physics.payloads import (  # noqa: E402, F401
+    BRIDGE_BLOCK_FIELDS,
+    CRITIQUE_BLOCK_FIELDS,
+    LEMMA_PROOF_BLOCK_FIELDS,
+    PROPOSAL_BLOCK_FIELDS,
+    REPAIR_BLOCK_FIELDS,
+    STE100_BLOCK_FIELDS,
+    TECHNICAL_PAPER_BLOCK_FIELDS,
 )
-REPAIR_BLOCK_FIELDS: tuple[str, ...] = (
-    "new_ansatz_latex",
-    "patched_sympy_code",
-    "patched_cadabra_code",
-    "patched_lean4_code",
-)
-TECHNICAL_PAPER_BLOCK_FIELDS: tuple[str, ...] = ("technical_paper_markdown",)
-STE100_BLOCK_FIELDS: tuple[str, ...] = ("ste100_markdown",)
-CRITIQUE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_fix_latex",)
-BRIDGE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_ansatz_latex",)
-LEMMA_PROOF_BLOCK_FIELDS: tuple[str, ...] = ("latex", "proof_latex", "sympy_code", "code")
 
 
 def format_delimited_block_instructions(

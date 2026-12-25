@@ -91,7 +91,7 @@ def _init_security_and_auth() -> None:
     global _AUTH_TOKEN, _MAX_REQUESTS_THRESHOLD
 
     mark_sandbox_server_process(True)
-    os.environ["ASC_VERIFIER_MODE"] = "subprocess"
+    os.environ.pop("ASC_VERIFIER_MODE", None)
     os.environ["VPI_VERIFIER_MODE"] = "subprocess"
     _apply_prctl_dumpable()
 

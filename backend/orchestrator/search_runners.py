@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from ..mcts import compute_proposal_reward
+from ..mcts import RewardScorer, compute_proposal_reward
 from ..provers.coupling import apply_verification_strength
 from ..schemas import ZoneId
 from .mcts_runner import _score_verified_branch, checkpoint_fallback_template
@@ -25,7 +25,10 @@ _STATUS_RANK: dict[str, int] = {
 }
 
 
-def _proposal_search_rank(prop: Proposal) -> tuple[int, float, float, float]:
+def _proposal_search_rank(
+    prop: Proposal,
+    reward_scorer: RewardScorer = compute_proposal_reward,
+) -> tuple[int, float, float, float]:
     """Best-first ordering: verification status, frozen spec pass rate, rubric score, then reward."""
     spec_score = (
         prop.verification.spec_pass_rate
@@ -39,7 +42,7 @@ def _proposal_search_rank(prop: Proposal) -> tuple[int, float, float, float]:
         _STATUS_RANK.get(prop.verification.status, 0),
         spec_score,
         prop.average_score,
-        compute_proposal_reward(prop),
+        reward_scorer(prop),
     )
 
 
@@ -191,7 +194,7 @@ async def _expand_and_verify_candidate(
         blackboard_snapshot=bb_now,
         prior_score=prior_score,
     )
-    reward = compute_proposal_reward(child_prop)
+    reward = session.mcts.score_proposal(child_prop)
     session.mcts.backpropagate(child_nid, reward)
     session._backpropagated_proposals.add(child_pid)
     session.active_node_id = child_nid
@@ -225,7 +228,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
     contenders = [
         p for p in session.proposals if not p.pruned and p.verification.status != "FAILED"
     ]
-    contenders.sort(key=_proposal_search_rank, reverse=True)
+    contenders.sort(key=lambda p: _proposal_search_rank(p, session.mcts.score_proposal), reverse=True)
     active_beam = contenders[:beam_width]
     if len(contenders) > beam_width:
         for dropped in contenders[beam_width:]:
@@ -310,7 +313,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
             for p in (*active_beam, *new_children)
             if not p.pruned and p.verification.status != "FAILED"
         ]
-        frontier.sort(key=_proposal_search_rank, reverse=True)
+        frontier.sort(key=lambda p: _proposal_search_rank(p, session.mcts.score_proposal), reverse=True)
         next_beam = frontier[:beam_width]
         dropped_beam = frontier[beam_width:]
         for dropped in dropped_beam:
@@ -359,7 +362,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
     slots = [
         p for p in session.proposals if not p.pruned and p.verification.status != "FAILED"
     ]
-    slots.sort(key=_proposal_search_rank, reverse=True)
+    slots.sort(key=lambda p: _proposal_search_rank(p, session.mcts.score_proposal), reverse=True)
 
     round_num = 0
     created_total = 0
@@ -435,7 +438,8 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 child is not None
                 and not child.pruned
                 and child.verification.status != "FAILED"
-                and _proposal_search_rank(child) >= _proposal_search_rank(contender)
+                and _proposal_search_rank(child, session.mcts.score_proposal)
+                >= _proposal_search_rank(contender, session.mcts.score_proposal)
             ):
                 representatives.append(child)
                 replaced_contenders.append(contender)
@@ -445,7 +449,11 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 representatives.append(contender)
             await session._pause()
 
-        ranked = sorted(representatives, key=_proposal_search_rank, reverse=True)
+        ranked = sorted(
+            representatives,
+            key=lambda p: _proposal_search_rank(p, session.mcts.score_proposal),
+            reverse=True,
+        )
         survivors = ranked[:keep]
         survivor_ids = {p.proposal_id for p in survivors}
         eliminated = ranked[keep:]

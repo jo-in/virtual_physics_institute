@@ -1198,13 +1198,13 @@ class PersistenceStore:
                         name=str(r[1]),
                         role_title=str(r[2]),
                         specialty=str(r[3]),
-                        home_zone=ZoneId(str(r[4])),
+                        home_zone=str(r[4]),
                         is_scholar=bool(r[5]),
                         avatar_color=str(r[6]),
                         initials=str(r[7]),
                         is_default=bool(r[8]),
                         is_active=bool(r[9]),
-                        role=str(r[10]),  # type: ignore[arg-type]
+                        role=str(r[10]),
                     )
                     for r in rows
                 ]
@@ -1237,13 +1237,13 @@ class PersistenceStore:
                     name=str(r[1]),
                     role_title=str(r[2]),
                     specialty=str(r[3]),
-                    home_zone=ZoneId(str(r[4])),
+                    home_zone=str(r[4]),
                     is_scholar=bool(r[5]),
                     avatar_color=str(r[6]),
                     initials=str(r[7]),
                     is_default=bool(r[8]),
                     is_active=bool(r[9]),
-                    role=str(r[10]),  # type: ignore[arg-type]
+                    role=str(r[10]),
                 )
         except Exception:
             logger.exception("Failed to fetch researcher %s", agent_id)
