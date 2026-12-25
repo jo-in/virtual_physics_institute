@@ -187,6 +187,11 @@ def test_p1_34_remote_client_handles_get_client_error(monkeypatch: pytest.Monkey
 def test_p1_34_sandbox_service_token_file_fail_fast_timeout_and_exclude_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("VPI_VERIFIER_MODE", raising=False)
+    monkeypatch.setattr(
+        sandbox_server, "_MAX_REQUESTS_THRESHOLD", sandbox_server._MAX_REQUESTS_THRESHOLD
+    )
+    monkeypatch.setattr(sandbox_server, "_AUTH_TOKEN", sandbox_server._AUTH_TOKEN)
     try:
         # Missing token file fails fast
         monkeypatch.delenv("VPI_SANDBOX_AUTH_TOKEN", raising=False)

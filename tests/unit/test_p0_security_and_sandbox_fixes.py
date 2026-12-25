@@ -46,6 +46,10 @@ def test_p0_1_sandbox_service_works_with_vpi_env_production(monkeypatch: pytest.
     monkeypatch.setenv("VPI_ALLOW_INSECURE_VERIFIER_URL", "1")
     monkeypatch.setenv("VPI_SANDBOX_AUTH_TOKEN", "prod-sandbox-secret")
     monkeypatch.delenv("VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER", raising=False)
+    monkeypatch.delenv("VPI_VERIFIER_MODE", raising=False)
+    monkeypatch.setattr(srv, "_MAX_REQUESTS_THRESHOLD", srv._MAX_REQUESTS_THRESHOLD)
+    monkeypatch.setattr(srv, "_TOTAL_REQUESTS", srv._TOTAL_REQUESTS)
+    monkeypatch.setattr(srv, "_DRAINING", srv._DRAINING)
 
     prev_token = srv._AUTH_TOKEN
     try:

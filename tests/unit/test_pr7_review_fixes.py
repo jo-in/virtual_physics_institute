@@ -1131,6 +1131,11 @@ def test_pr7_round3_sandbox_service_max_requests_one_never_zero(
     monkeypatch.setenv("VPI_SANDBOX_MAX_REQUESTS", "1")
     monkeypatch.delenv("VPI_SANDBOX_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("VPI_SANDBOX_AUTH_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("VPI_VERIFIER_MODE", raising=False)
+    monkeypatch.setattr(sb_srv, "_MAX_REQUESTS_THRESHOLD", sb_srv._MAX_REQUESTS_THRESHOLD)
+    monkeypatch.setattr(sb_srv, "_AUTH_TOKEN", sb_srv._AUTH_TOKEN)
+    monkeypatch.setattr(sb_srv, "_TOTAL_REQUESTS", sb_srv._TOTAL_REQUESTS)
+    monkeypatch.setattr(sb_srv, "_DRAINING", sb_srv._DRAINING)
     monkeypatch.setattr(sb_srv.random, "uniform", lambda _a, _b: 0.9)
     try:
         sb_srv._init_security_and_auth()

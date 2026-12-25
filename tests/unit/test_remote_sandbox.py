@@ -646,7 +646,9 @@ def test_sandbox_service_asgi_endpoints(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setenv("VPI_SANDBOX_AUTH_TOKEN", "test-auth-token")
     from sandbox_service import server
-    server._AUTH_TOKEN = b"test-auth-token"
+    monkeypatch.setattr(server, "_AUTH_TOKEN", b"test-auth-token")
+    monkeypatch.setattr(server, "_MAX_REQUESTS_THRESHOLD", 0)
+    monkeypatch.setattr(server, "_DRAINING", False)
 
     main_client = TestClient(create_app())
     health_client = TestClient(create_health_app())
