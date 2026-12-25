@@ -1145,7 +1145,11 @@ def test_pr7_round3_sandbox_service_max_requests_one_never_zero(
 
 
 @pytest.mark.unit
-async def test_pr7_round3_phase4_revote_gen1_children_and_phase5_preserves_failed() -> None:
+async def test_pr7_round3_phase4_revote_gen1_children_and_phase5_preserves_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
     from backend.schemas import Proposal, RubricVote, VerificationArtifact
 
     # 1. Phase 4 re-voting when max_generations == 1 must still vote on new Gen-1 children
@@ -1206,14 +1210,25 @@ async def test_pr7_round3_phase4_revote_gen1_children_and_phase5_preserves_faile
     p2_votes = [v for v in session.votes if v.target_proposal_id == "P-MCTS-1"]
     assert len(p2_votes) >= 1
 
-    # 2. Phase 5 must preserve FAILED status when winner passed standalone SymPy but failed spec/adversarial
+    # 2. Phase 5 (live mode) must preserve FAILED status when winner passed standalone SymPy
+    #    but failed prior constraint-spec / adversarial verification.
     s2 = DeliberationSession(
         problem="Failed winner preservation",
         scenario_key="custom",
         budget_per_agent=8,
         max_generations=1,
+        llm_config=LLMConfig(provider="openai", model="gpt-4o", api_key="sk-test"),
         pace_seconds=0.0,
     )
+
+    async def _fake_p5_dispatch(_cfg: LLMConfig, _sys: str, user_prompt: str) -> str:
+        if "STE100" in user_prompt or "Plain English" in user_prompt or "ste100_markdown" in user_prompt:
+            return json.dumps({"title": "Failed Spec Report", "ste100_markdown": "Plain summary."})
+        if "Technical" in user_prompt or "technical_paper_markdown" in user_prompt:
+            return json.dumps({"title": "Failed Spec Paper", "technical_paper_markdown": "Technical paper."})
+        return json.dumps({"verified": False, "approved": True, "summary": "Spec failed; caveat noted."})
+
+    monkeypatch.setattr(s2.llm, "_dispatch_provider", _fake_p5_dispatch)
     failed_winner = Proposal(
         proposal_id="P1",
         title="Failed Spec Winner",
@@ -1239,5 +1254,7 @@ async def test_pr7_round3_phase4_revote_gen1_children_and_phase5_preserves_faile
     s2.winning_proposal_id = "P1"
     await orch_phases.run_phase5_synthesize_and_publish(s2)
     assert s2.report is not None
+    assert s2.report.final_verification_subject == "P1"
     assert s2.report.final_verification.status == "FAILED"
     assert s2.report.final_verification.trust_level == "UNVERIFIED"
+    assert "Preserved FAILED status" in s2.report.final_verification.stderr
