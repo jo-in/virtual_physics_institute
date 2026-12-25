@@ -248,13 +248,20 @@ async def test_p0_7_bearer_auth_failures_are_rate_limited(monkeypatch: pytest.Mo
         "BEARER_AUTH_FAILURE_LIMITER",
         security.SlidingWindowRateLimiter(max_events=2, namespace="bearer_auth_fail", fail_closed=True),
     )
+    # Valid tokens from a clean IP are never penalized by the failure limiter
+    async with _client("127.0.0.2") as clean_client:
+        for _ in range(4):
+            assert (
+                await clean_client.get("/api/presets", headers={"Authorization": "Bearer real-secret-token"})
+            ).status_code == 200
+
     async with _client("127.0.0.1") as c:
         assert (await c.get("/api/presets", headers={"Authorization": "Bearer wrong1"})).status_code == 401
         assert (await c.get("/api/presets", headers={"Authorization": "Bearer wrong2"})).status_code == 401
         resp = await c.get("/api/presets", headers={"Authorization": "Bearer wrong3"})
         assert resp.status_code == 429
-        # Valid token is not penalized by the failure limiter
-        assert (await c.get("/api/presets", headers={"Authorization": "Bearer real-secret-token"})).status_code == 200
+        # P0-16: Once locked out, even presenting the real token from the same IP is blocked before verification
+        assert (await c.get("/api/presets", headers={"Authorization": "Bearer real-secret-token"})).status_code == 429
 
 
 @pytest.mark.asyncio

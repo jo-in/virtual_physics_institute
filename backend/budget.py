@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -142,8 +143,10 @@ class BudgetGuard:
             raise ValueError("max_calls_per_agent must be at least 4.")
         if closing_reserve < 0 or closing_reserve >= max_calls_per_agent:
             raise ValueError("closing_reserve must satisfy 0 <= reserve < max_calls_per_agent.")
-        if max_usd_budget is not None and max_usd_budget <= 0:
-            raise ValueError("max_usd_budget must be positive when set.")
+        if max_usd_budget is not None and (
+            not math.isfinite(float(max_usd_budget)) or float(max_usd_budget) <= 0
+        ):
+            raise ValueError("max_usd_budget must be a finite positive number when set.")
 
         self._max_calls = max_calls_per_agent
         self._agent_max_calls: dict[str, int] = {}
@@ -223,7 +226,11 @@ class BudgetGuard:
 
     def can_spend(self, agent_id: str, allow_reserve: bool = False) -> bool:
         self._validate_agent(agent_id)
-        if self._max_usd_budget is not None and self._total_cost_usd >= self._max_usd_budget:
+        if self._max_usd_budget is not None and (
+            not math.isfinite(self._total_cost_usd)
+            or not math.isfinite(self._max_usd_budget)
+            or self._total_cost_usd >= self._max_usd_budget
+        ):
             return False
         agent_max = self._agent_max_calls[agent_id]
         cap = agent_max if allow_reserve else (agent_max - self._closing_reserve)
@@ -260,7 +267,11 @@ class BudgetGuard:
     ) -> BudgetRecord:
         """Atomically consume 1 LLM call for `agent_id` or raise QuotaExhaustedError."""
         self._validate_agent(agent_id)
-        if self._max_usd_budget is not None and self._total_cost_usd >= self._max_usd_budget:
+        if self._max_usd_budget is not None and (
+            not math.isfinite(self._total_cost_usd)
+            or not math.isfinite(self._max_usd_budget)
+            or self._total_cost_usd >= self._max_usd_budget
+        ):
             raise QuotaExhaustedError(
                 f"Session reached hard USD cost budget (${self._total_cost_usd:.4f} >= "
                 f"${self._max_usd_budget:.4f})."

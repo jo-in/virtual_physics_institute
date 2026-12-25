@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -28,9 +28,14 @@ from starlette.routing import Route
 
 from backend.provers.cadabra_prover import run_cadabra_verification
 from backend.provers.lean4_prover import run_lean4_verification
-from backend.provers.sandbox import is_native_verifier_request, mark_sandbox_server_process
+from backend.provers.sandbox import (
+    is_native_verifier_request,
+    mark_sandbox_server_process,
+    register_secret_mount_dir,
+)
 from backend.provers.suite import detect_prover_toolchains
 from backend.provers.sympy_prover import run_sympy_check
+from backend.schemas import ProverCheckResult
 
 logger = logging.getLogger("sandbox_service")
 
@@ -92,16 +97,52 @@ def _init_security_and_auth() -> None:
 
     token_str = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN", "").strip()
     token_file = os.environ.pop("VPI_SANDBOX_AUTH_TOKEN_FILE", "").strip()
+    unlink_token_file = os.environ.pop("VPI_SANDBOX_UNLINK_TOKEN_FILE", "").strip() == "1"
+    if token_file:
+        register_secret_mount_dir(Path(token_file).parent)
 
     if not token_str and token_file:
         p = Path(token_file)
-        if p.is_file():
-            token_str = p.read_text().strip()
+        if not p.is_file():
+            raise RuntimeError(
+                f"VPI_SANDBOX_AUTH_TOKEN_FILE={token_file!r} does not exist or is not a file."
+            )
+        try:
+            token_str = p.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(
+                f"Failed to read VPI_SANDBOX_AUTH_TOKEN_FILE={token_file!r}: {exc}"
+            ) from exc
+        if not token_str:
+            raise RuntimeError(
+                f"VPI_SANDBOX_AUTH_TOKEN_FILE={token_file!r} is empty."
+            )
+        if unlink_token_file:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not unlink VPI_SANDBOX_AUTH_TOKEN_FILE %s: %s", token_file, exc)
 
     if token_str:
         _AUTH_TOKEN = token_str.encode("utf-8")
     else:
         _AUTH_TOKEN = None
+
+    if token_file and Path(token_file).is_file():
+        tcs = detect_prover_toolchains()
+        native_present = [
+            name
+            for name in ("lean4", "cadabra2")
+            if isinstance(tcs.get(name), dict) and tcs[name].get("native")
+        ]
+        if native_present:
+            logger.warning(
+                "Native prover(s) %s detected while token file %s remains readable on disk; "
+                "isolate native provers in a separate UID/mount namespace or stage the token in tmpfs "
+                "with VPI_SANDBOX_UNLINK_TOKEN_FILE=1.",
+                ", ".join(native_present),
+                token_file,
+            )
 
     if is_prod and not _AUTH_TOKEN:
         raise RuntimeError(
@@ -110,6 +151,8 @@ def _init_security_and_auth() -> None:
 
     tls_cert = os.environ.get("VPI_SANDBOX_TLS_CERT_FILE", "").strip()
     tls_key = os.environ.get("VPI_SANDBOX_TLS_KEY_FILE", "").strip()
+    if tls_key:
+        register_secret_mount_dir(Path(tls_key).parent)
     tls_ca = os.environ.get("VPI_SANDBOX_TLS_CLIENT_CA_FILE", "").strip()
     allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
 
@@ -130,7 +173,7 @@ def _init_security_and_auth() -> None:
     max_reqs = _parse_int_env("VPI_SANDBOX_MAX_REQUESTS", 0, minimum=0)
     if max_reqs > 0:
         # +/- 10% jitter
-        _MAX_REQUESTS_THRESHOLD = int(max_reqs * random.uniform(0.9, 1.1))  # nosec B311
+        _MAX_REQUESTS_THRESHOLD = max(1, int(max_reqs * random.uniform(0.9, 1.1)))  # nosec B311
     else:
         _MAX_REQUESTS_THRESHOLD = 0
 
@@ -138,15 +181,53 @@ def _init_security_and_auth() -> None:
 class VerifyRequestBody(BaseModel):
     prover: Literal["sympy", "cadabra2", "lean4"]
     code: str = Field(max_length=MAX_CODE_CHARS)
-    timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
+    timeout_seconds: float = Field(default=15.0, ge=1.0, le=180.0)
     require_assertion: bool = False
 
+    @field_validator("code")
+    @classmethod
+    def _validate_utf8_code(cls, value: str) -> str:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("code must be valid UTF-8 (no lone surrogates)") from exc
+        return value
 
-async def healthz_endpoint(_request: Request) -> Response:
-    """Unauthenticated health probe endpoint."""
+
+def _scrub_auth_token_from_result(result: ProverCheckResult) -> ProverCheckResult:
+    """Defense-in-depth: fail and scrub if the sandbox auth token ever appears in prover output."""
+    if _AUTH_TOKEN is None or len(_AUTH_TOKEN) < 8:
+        return result
+    secret = _AUTH_TOKEN.decode("utf-8", errors="ignore")
+    if not secret:
+        return result
+    if secret in (result.stdout or "") or secret in (result.stderr or ""):
+        logger.error("Sandbox security violation: auth token detected in prover output; scrubbing response")
+        return result.model_copy(
+            update={
+                "status": "FAILED",
+                "stdout": "",
+                "stderr": "Sandbox security violation: secret material detected in prover output.",
+            }
+        )
+    return result
+
+
+async def livez_endpoint(_request: Request) -> Response:
+    """Unauthenticated liveness probe: stays 200 during graceful drain so K8s won't kill in-flight work."""
+    return JSONResponse({"status": "alive"}, status_code=200)
+
+
+async def readyz_endpoint(_request: Request) -> Response:
+    """Unauthenticated readiness probe: flips to 503 immediately while draining."""
     if _DRAINING:
         return JSONResponse({"status": "draining"}, status_code=503)
     return JSONResponse({"status": "ok"}, status_code=200)
+
+
+async def healthz_endpoint(_request: Request) -> Response:
+    """Unauthenticated health probe endpoint (backward-compatible readiness alias)."""
+    return await readyz_endpoint(_request)
 
 
 def _check_auth(request: Request) -> bool:
@@ -209,6 +290,9 @@ async def verify_endpoint(request: Request) -> Response:
     max_concurrent_native = _parse_int_env("VPI_SANDBOX_MAX_CONCURRENT_NATIVE", 1, minimum=1)
 
     is_native = is_native_verifier_request(req.prover, req.code)
+    req_id = uuid.uuid4().hex[:8]
+    code_sha = hashlib.sha256(req.code.encode("utf-8", errors="replace")).hexdigest()[:16]
+    started = time.perf_counter()
 
     # Atomic counter check (native requests also count against total concurrency cap)
     with _CONCURRENCY_LOCK:
@@ -229,12 +313,29 @@ async def verify_endpoint(request: Request) -> Response:
             _ACTIVE_NATIVE_REQUESTS += 1
         _TOTAL_REQUESTS += 1
 
-    req_id = uuid.uuid4().hex[:8]
-    code_sha = hashlib.sha256(req.code.encode("utf-8")).hexdigest()[:16]
-    started = time.perf_counter()
+    slot_released = False
+    worker_entered = False
 
-    def _run_in_worker() -> Any:
+    def _release_slot_locked() -> None:
         global _ACTIVE_REQUESTS, _ACTIVE_NATIVE_REQUESTS
+        nonlocal slot_released
+        if slot_released:
+            return
+        slot_released = True
+        _ACTIVE_REQUESTS = max(0, _ACTIVE_REQUESTS - 1)
+        if is_native:
+            _ACTIVE_NATIVE_REQUESTS = max(0, _ACTIVE_NATIVE_REQUESTS - 1)
+
+    def _release_slot() -> None:
+        with _CONCURRENCY_LOCK:
+            _release_slot_locked()
+
+    def _run_in_worker() -> ProverCheckResult | None:
+        nonlocal worker_entered
+        with _CONCURRENCY_LOCK:
+            if slot_released:
+                return None
+            worker_entered = True
         try:
             if req.prover == "sympy":
                 return run_sympy_check(
@@ -248,16 +349,20 @@ async def verify_endpoint(request: Request) -> Response:
                 return run_lean4_verification(req.code, timeout_seconds=req.timeout_seconds)
             return None
         finally:
-            with _CONCURRENCY_LOCK:
-                _ACTIVE_REQUESTS = max(0, _ACTIVE_REQUESTS - 1)
-                if is_native:
-                    _ACTIVE_NATIVE_REQUESTS = max(0, _ACTIVE_NATIVE_REQUESTS - 1)
+            _release_slot()
 
     try:
-        result = await asyncio.to_thread(_run_in_worker)
+        try:
+            result = await asyncio.to_thread(_run_in_worker)
+        except BaseException:
+            with _CONCURRENCY_LOCK:
+                if not worker_entered and not slot_released:
+                    _release_slot_locked()
+            raise
         if result is None:
             return JSONResponse({"error": f"Unsupported prover: {req.prover}"}, status_code=400)
 
+        result = _scrub_auth_token_from_result(result)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.info(
             "Verify completed",
@@ -270,7 +375,7 @@ async def verify_endpoint(request: Request) -> Response:
                 "duration_ms": round(elapsed_ms, 2),
             },
         )
-        return JSONResponse(result.model_dump())
+        return JSONResponse(result.model_dump(exclude={"code"}))
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "Internal verification failure: %s",
@@ -300,6 +405,8 @@ async def verify_endpoint(request: Request) -> Response:
 def create_app() -> Starlette:
     """Create Starlette ASGI application for the main sandbox listener."""
     routes = [
+        Route("/livez", livez_endpoint, methods=["GET"]),
+        Route("/readyz", readyz_endpoint, methods=["GET"]),
         Route("/healthz", healthz_endpoint, methods=["GET"]),
         Route("/toolchains", toolchains_endpoint, methods=["GET"]),
         Route("/v1/verify", verify_endpoint, methods=["POST"]),
@@ -310,20 +417,24 @@ def create_app() -> Starlette:
 def create_health_app() -> Starlette:
     """Create Starlette ASGI application for loopback-only health listener."""
     routes = [
+        Route("/livez", livez_endpoint, methods=["GET"]),
+        Route("/readyz", readyz_endpoint, methods=["GET"]),
         Route("/healthz", healthz_endpoint, methods=["GET"]),
     ]
     return Starlette(routes=routes)
 
 
-def run_healthcheck_cli() -> int:
+def run_healthcheck_cli(path: str = "/healthz") -> int:
     """Execute CLI healthcheck testing loopback health endpoint and main TCP port."""
     health_port = int(os.environ.get("VPI_SANDBOX_HEALTH_PORT", "8092"))
     main_port = int(os.environ.get("VPI_SANDBOX_PORT", "8091"))
 
     # 1. Probe loopback health HTTP endpoint
     try:
-        url = f"http://127.0.0.1:{health_port}/healthz"
+        url = f"http://127.0.0.1:{health_port}{path}"
+        # Hardcoded loopback HTTP probe URL for local container/K8s healthchecks.
         req = urllib.request.Request(url, headers={"User-Agent": "vpi-sandbox-healthcheck"})  # nosec B310
+        # Hardcoded loopback HTTP probe URL for local container/K8s healthchecks.
         with urllib.request.urlopen(req, timeout=3.0) as resp:  # nosec B310
             if resp.status != 200:
                 print(f"Healthcheck HTTP failed with status {resp.status}", file=sys.stderr)
@@ -375,7 +486,7 @@ async def serve() -> None:
         ssl_cert_reqs=ssl_cert_reqs,
         ssl_version=ssl.PROTOCOL_TLS_SERVER,
         ssl_ciphers="ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM",
-        timeout_graceful_shutdown=35,
+        timeout_graceful_shutdown=185,
         access_log=False,
     )
     main_config.load()

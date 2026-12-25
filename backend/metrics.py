@@ -45,10 +45,12 @@ class _FallbackRegistry:
             self._gauge_labels[name] = labelnames
 
     def register_counter(self, name: str, help_text: str, labelnames: tuple[str, ...] = ()) -> None:
-        self._counters[name] = (help_text, labelnames, defaultdict(float))
+        with self._lock:
+            self._counters[name] = (help_text, labelnames, defaultdict(float))
 
     def register_histogram(self, name: str, help_text: str, labelnames: tuple[str, ...] = ()) -> None:
-        self._histograms[name] = (help_text, labelnames, {})
+        with self._lock:
+            self._histograms[name] = (help_text, labelnames, {})
 
     def set_gauge(self, name: str, value: float, labels: tuple[str, ...] = ()) -> None:
         with self._lock:
@@ -144,6 +146,7 @@ try:
         "vpi_llm_latency_seconds",
         "End-to-end latency of LLM calls in seconds",
         ["provider"],
+        buckets=_DEFAULT_BUCKETS,
         registry=_PROM_REGISTRY,
     )
     _C_LLM_FALLBACKS = Counter(
@@ -162,6 +165,7 @@ try:
         "vpi_prover_duration_seconds",
         "Duration of individual prover executions in seconds",
         ["prover"],
+        buckets=_DEFAULT_BUCKETS,
         registry=_PROM_REGISTRY,
     )
     _HAS_PROMETHEUS = True

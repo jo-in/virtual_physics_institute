@@ -20,7 +20,9 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ from urllib.parse import SplitResult, urlsplit
 
 from fastapi import HTTPException, Request
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
@@ -406,9 +409,11 @@ async def require_api_access(request: Request) -> Principal:
     if auth_is_configured():
         bearer = _bearer_token(request)
         if bearer:
+            client_ip = extract_client_ip(request)
+            await BEARER_AUTH_FAILURE_LIMITER.ensure_not_limited_async(client_ip)
             principal = authenticate_token(bearer)
             if principal is None:
-                await BEARER_AUTH_FAILURE_LIMITER.check_async(extract_client_ip(request))
+                await BEARER_AUTH_FAILURE_LIMITER.check_async(client_ip)
         else:
             principal = await resolve_session_principal(request)
             if principal is not None:
@@ -452,6 +457,20 @@ return 1
 """
 
 
+_REDIS_SLIDING_WINDOW_CHECK_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local max_events = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+local count = redis.call('ZCARD', key)
+if count >= max_events then
+    return 0
+end
+return 1
+"""
+
+
 class RateLimitBackend(Protocol):
     """Pluggable distributed backend for sliding-window rate limiting."""
 
@@ -472,16 +491,63 @@ class RedisRateLimitBackend:
         self._url = (redis_url or "").strip() or os.environ.get("VPI_REDIS_URL", "").strip()
         self._client = client
         self._script: Any | None = None
+        self._check_script: Any | None = None
         self._seq = 0
+        self._instance_id = uuid.uuid4().hex[:8]
+        self._lock = threading.Lock()
 
     def _get_script(self) -> Any:
-        if self._client is None:
-            import redis
+        with self._lock:
+            if self._client is None:
+                import redis
 
-            self._client = redis.Redis.from_url(self._url)
-        if self._script is None:
-            self._script = self._client.register_script(_REDIS_SLIDING_WINDOW_LUA)
-        return self._script
+                self._client = redis.Redis.from_url(
+                    self._url,
+                    socket_connect_timeout=3.0,
+                    socket_timeout=5.0,
+                )
+            if self._script is None:
+                self._script = self._client.register_script(_REDIS_SLIDING_WINDOW_LUA)
+            return self._script
+
+    def _get_check_script(self) -> Any:
+        with self._lock:
+            if self._client is None:
+                import redis
+
+                self._client = redis.Redis.from_url(
+                    self._url,
+                    socket_connect_timeout=3.0,
+                    socket_timeout=5.0,
+                )
+            if self._check_script is None:
+                self._check_script = self._client.register_script(_REDIS_SLIDING_WINDOW_CHECK_LUA)
+            return self._check_script
+
+    def close(self) -> None:
+        with self._lock:
+            client = self._client
+            self._client = None
+            self._script = None
+            self._check_script = None
+        if client is not None and hasattr(client, "close"):
+            client.close()
+
+    def is_allowed(
+        self,
+        namespace: str,
+        key: str,
+        now: float,
+        window_seconds: float,
+        max_events: int,
+    ) -> bool:
+        redis_key = f"vpi:ratelimit:{namespace}:{key}"
+        script = self._get_check_script()
+        allowed = script(
+            keys=[redis_key],
+            args=[now, window_seconds, max_events],
+        )
+        return bool(int(allowed))
 
     def check_and_record(
         self,
@@ -491,9 +557,11 @@ class RedisRateLimitBackend:
         window_seconds: float,
         max_events: int,
     ) -> bool:
-        self._seq += 1
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
         redis_key = f"vpi:ratelimit:{namespace}:{key}"
-        member = f"{now:.6f}:{os.getpid()}:{self._seq}"
+        member = f"{now:.6f}:{self._instance_id}:{seq}"
         script = self._get_script()
         allowed = script(
             keys=[redis_key],
@@ -639,6 +707,41 @@ class SlidingWindowRateLimiter:
         elif not allowed:
             raise HTTPException(status_code=429, detail="Too many requests; slow down")
 
+    def _check_blocked_local(self, key: str) -> None:
+        """Raise 429 if `key` has already reached `max_events` in the current window (does not record)."""
+        now = time.monotonic()
+        bucket = self._events.get(key)
+        if bucket is None:
+            return
+        while bucket and now - bucket[0] > self.window:
+            bucket.popleft()
+        if len(bucket) >= self.max_events:
+            raise HTTPException(status_code=429, detail="Too many requests; slow down")
+
+    async def ensure_not_limited_async(self, key: str) -> None:
+        """Reject with 429 if `key` is already locked out, without recording a new failure."""
+        allowed: bool | None = None
+        try:
+            backend = self._active_backend()
+            is_allowed_fn = getattr(backend, "is_allowed", None) if backend is not None else None
+            if callable(is_allowed_fn):
+                allowed = bool(
+                    await asyncio.to_thread(
+                        is_allowed_fn,
+                        self.namespace,
+                        key,
+                        time.time(),
+                        self.window,
+                        self.max_events,
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            self._backend_failed()
+        if allowed is None:
+            self._check_blocked_local(key)
+        elif not allowed:
+            raise HTTPException(status_code=429, detail="Too many requests; slow down")
+
     async def check_async(self, key: str) -> None:
         allowed: bool | None = None
         try:
@@ -721,8 +824,10 @@ def configured_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6N
 
 def is_trusted_proxy_peer(peer_host: str) -> bool:
     """True when `peer_host` is an allowed reverse proxy (CIDR allowlist if set, else VPI_TRUST_PROXY_HEADERS)."""
-    nets = configured_trusted_proxies()
-    if nets:
+    if os.environ.get("VPI_TRUSTED_PROXIES", "").strip():
+        nets = configured_trusted_proxies()
+        if not nets:
+            return False
         ip = _literal_ip(peer_host)
         if ip is None:
             return False
@@ -733,16 +838,41 @@ def is_trusted_proxy_peer(peer_host: str) -> bool:
     return trust_proxy_headers()
 
 
+def _header_values(headers: Any, name: str) -> list[str]:
+    """Return all header values for `name` (supports Starlette `Headers.getlist` and plain `dict` mocks)."""
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return [str(v) for v in getlist(name)]
+    raw = headers.get(name) if hasattr(headers, "get") else None
+    return [str(raw)] if raw else []
+
+
 def effective_request_scheme(request: Request) -> str:
     """Return effective HTTP scheme, honoring `X-Forwarded-Proto` only from trusted proxies."""
     peer = request.client.host if request.client else ""
     if is_trusted_proxy_peer(peer):
-        xfp = (request.headers.get("x-forwarded-proto") or "").strip()
-        if xfp:
-            proto = xfp.rsplit(",", 1)[-1].strip().lower()
+        xfp_values = _header_values(request.headers, "x-forwarded-proto")
+        for raw_xfp in reversed(xfp_values):
+            proto = raw_xfp.rsplit(",", 1)[-1].strip().lower()
             if proto in {"http", "https"}:
                 return proto
     return (request.url.scheme or "http").lower()
+
+
+def effective_scope_scheme(scope: Scope) -> str:
+    """Return effective HTTP scheme for a raw ASGI scope, honoring `X-Forwarded-Proto` from trusted proxies."""
+    client = scope.get("client")
+    peer = str(client[0]) if client and len(client) >= 1 else ""
+    if is_trusted_proxy_peer(peer):
+        xfp_values: list[str] = []
+        for raw_k, raw_v in scope.get("headers") or ():
+            if raw_k.lower() == b"x-forwarded-proto":
+                xfp_values.append(raw_v.decode("latin-1"))
+        if xfp_values:
+            proto = xfp_values[-1].rsplit(",", 1)[-1].strip().lower()
+            if proto in {"http", "https"}:
+                return proto
+    return str(scope.get("scheme", "http")).lower()
 
 
 def extract_client_ip(request: Request) -> str:
@@ -753,14 +883,15 @@ def extract_client_ip(request: Request) -> str:
     """
     peer = request.client.host if request.client else "unknown"
     if is_trusted_proxy_peer(peer):
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            last = xff.rsplit(",", 1)[-1].strip()
-            if last:
-                return last
-        xri = request.headers.get("x-real-ip", "").strip()
-        if xri:
-            return xri
+        for raw_xff in reversed(_header_values(request.headers, "x-forwarded-for")):
+            for part in reversed(raw_xff.split(",")):
+                candidate = part.strip()
+                if candidate:
+                    return candidate
+        for raw_xri in reversed(_header_values(request.headers, "x-real-ip")):
+            candidate = raw_xri.strip()
+            if candidate:
+                return candidate
     return peer
 
 
@@ -830,7 +961,7 @@ class SecurityHeadersMiddleware:
         path = scope.get("path", "")
         is_ui = path == "/" or path.startswith(_CSP_PATH_PREFIXES)
         is_api = path.startswith(_API_PATH_PREFIX)
-        scheme = str(scope.get("scheme", "http")).lower()
+        scheme = effective_scope_scheme(scope)
         send_hsts = should_send_hsts(scheme)
 
         if path in _DOCS_PATHS and not docs_enabled():
@@ -873,7 +1004,22 @@ def configured_allowed_hosts() -> list[str]:
     raw = os.environ.get("VPI_ALLOWED_HOSTS", "").strip()
     if not raw:
         return []
-    return [h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip()]
+    entries: list[str] = []
+    for part in raw.split(","):
+        item = part.strip().lower().rstrip(".")
+        if not item:
+            continue
+        if item == "*" or item.startswith("*."):
+            entries.append(item)
+            continue
+        literal_ip = _literal_ip(item)
+        if literal_ip is not None:
+            entries.append(str(literal_ip).lower())
+            continue
+        parsed = _parse_host_header(item)
+        if parsed:
+            entries.append(parsed)
+    return entries
 
 
 def _parse_host_header(raw_host: str) -> str | None:
@@ -924,8 +1070,10 @@ class TrustedHostGuardMiddleware:
             await self.app(scope, receive, send)
             return
 
+        raw_allowed = os.environ.get("VPI_ALLOWED_HOSTS", "").strip()
         configured = configured_allowed_hosts()
-        if configured:
+        if raw_allowed:
+            # Fail closed if operator configured VPI_ALLOWED_HOSTS with no parseable entries.
             allowed: Iterable[str] = configured
         elif not auth_is_configured():
             allowed = _LOCAL_TRUSTED_HOSTS
@@ -933,16 +1081,26 @@ class TrustedHostGuardMiddleware:
             await self.app(scope, receive, send)
             return
 
-        raw_host = ""
-        for k, v in scope.get("headers") or ():
-            if k.lower() == b"host":
-                raw_host = v.decode("latin-1")
-                break
-
-        hostname = _parse_host_header(raw_host)
+        host_headers = [
+            v.decode("latin-1")
+            for k, v in (scope.get("headers") or ())
+            if k.lower() == b"host"
+        ]
+        hostname = _parse_host_header(host_headers[0]) if len(host_headers) == 1 else None
         if hostname is not None and _is_host_allowed(hostname, allowed):
             await self.app(scope, receive, send)
             return
+
+        if (
+            scope_type == "http"
+            and scope.get("path") in {"/healthz", "/readyz"}
+            and scope.get("method", "GET") in {"GET", "HEAD"}
+            and hostname is not None
+        ):
+            ip = _literal_ip(hostname)
+            if hostname == "localhost" or (ip is not None and (ip.is_loopback or ip.is_private)):
+                await self.app(scope, receive, send)
+                return
 
         if scope_type == "websocket":
             await send({"type": "websocket.close", "code": 1008})
@@ -954,3 +1112,80 @@ class TrustedHostGuardMiddleware:
         ]
         await send({"type": "http.response.start", "status": 400, "headers": raw_headers})
         await send({"type": "http.response.body", "body": b'{"detail":"Invalid host header"}'})
+
+
+DEFAULT_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+
+def configured_max_request_body_bytes() -> int:
+    raw = os.environ.get("VPI_MAX_REQUEST_BODY_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_REQUEST_BODY_BYTES
+    try:
+        return max(4096, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_REQUEST_BODY_BYTES
+
+
+class _PayloadTooLargeError(StarletteHTTPException):
+    """HTTP 413 signal raised by `BodySizeLimitMiddleware` when streamed request body exceeds cap."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=413, detail="Request body too large")
+
+
+class BodySizeLimitMiddleware:
+    """Pure ASGI middleware bounding HTTP request body sizes before FastAPI parses JSON."""
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int | None = None) -> None:
+        self.app = app
+        self._max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = self._max_bytes if self._max_bytes is not None else configured_max_request_body_bytes()
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"content-length":
+                try:
+                    if int(v.decode("latin-1").strip()) > limit:
+                        await self._send_413(send)
+                        return
+                except ValueError:
+                    pass
+
+        received = 0
+        response_started = False
+
+        async def _limited_receive() -> Message:
+            nonlocal received
+            msg = await receive()
+            if msg["type"] == "http.request":
+                body = msg.get("body", b"")
+                received += len(body)
+                if received > limit:
+                    raise _PayloadTooLargeError()
+            return msg
+
+        async def _tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _limited_receive, _tracking_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                await self._send_413(send)
+
+    @staticmethod
+    async def _send_413(send: Send) -> None:
+        raw_headers = [
+            (b"content-type", b"application/json"),
+            *((k.lower().encode("ascii"), v.encode("ascii")) for k, v in _BASE_SECURITY_HEADERS.items()),
+        ]
+        await send({"type": "http.response.start", "status": 413, "headers": raw_headers})
+        await send({"type": "http.response.body", "body": b'{"detail":"Request body too large"}'})

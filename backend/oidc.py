@@ -259,20 +259,27 @@ class OIDCClient:
         async with self._http() as http:
             resp = await http.get(str(meta["jwks_uri"]))
         resp.raise_for_status()
-        keys = resp.json().get("keys")
+        doc = resp.json()
+        if not isinstance(doc, dict):
+            raise OIDCError("JWKS document is not a JSON object")
+        keys = doc.get("keys")
         if not isinstance(keys, list):
             raise OIDCError("JWKS document has no keys")
         self._jwks = [k for k in keys if isinstance(k, dict)]
         self._jwks_at = now
         return self._jwks
 
-    async def _signing_key(self, kid: str | None) -> Any:
+    async def _signing_key(self, kid: str | None, alg: str | None = None) -> Any:
         for force in (False, True):
             keys = await self._load_jwks(force=force)
-            for jwk in keys:
-                if jwk.get("use") not in (None, "sig"):
-                    continue
-                if (kid is None and len(keys) == 1) or (kid is not None and jwk.get("kid") == kid):
+            sig_keys = [
+                jwk
+                for jwk in keys
+                if jwk.get("use") in (None, "sig")
+                and (alg is None or jwk.get("alg") is None or jwk.get("alg") == alg)
+            ]
+            for jwk in sig_keys:
+                if (kid is None and len(sig_keys) == 1) or (kid is not None and jwk.get("kid") == kid):
                     return jwt.PyJWK.from_dict(jwk).key
         raise OIDCError("no matching signing key in the IdP JWKS")
 
@@ -317,7 +324,10 @@ class OIDCClient:
         if resp.status_code != 200:
             logger.warning("OIDC token endpoint rejected the code exchange", extra={"status": resp.status_code})
             raise OIDCError("token endpoint rejected the authorization code")
-        id_token = resp.json().get("id_token")
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            raise OIDCError("token response is not a JSON object")
+        id_token = payload.get("id_token")
         if not isinstance(id_token, str) or not id_token:
             raise OIDCError("token response has no id_token")
         return id_token
@@ -329,7 +339,7 @@ class OIDCClient:
             alg = header.get("alg")
             if alg not in ALLOWED_ID_TOKEN_ALGORITHMS:
                 raise OIDCError("ID token uses a disallowed signing algorithm")
-            key = await self._signing_key(header.get("kid"))
+            key = await self._signing_key(header.get("kid"), alg=alg)
             claims = jwt.decode(
                 id_token,
                 key=key,

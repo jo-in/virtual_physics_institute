@@ -24,8 +24,12 @@ from .sandbox import (
 _FORBIDDEN_CDB_PATTERNS = re.compile(
     r"__"
     r"|(?<![A-Za-z0-9_])(?:import|from|open|eval|exec|compile|getattr|setattr|delattr|globals|locals|"
-    r"vars|input|breakpoint|exit|quit|os|sys|subprocess|system|popen|importlib|builtins|pickle|"
-    r"ctypes|socket|lambda)(?![A-Za-z0-9_])"
+    r"vars|input|breakpoint|exit|quit|memoryview|os|sys|subprocess|system|popen|importlib|builtins|pickle|"
+    r"ctypes|ctypeslib|f2py|socket|lambda|"
+    r"gi_frame|gi_code|cr_frame|cr_code|ag_frame|ag_code|"
+    r"f_builtins|f_globals|f_locals|f_back|f_code|tb_frame|tb_next|co_consts|"
+    r"sympify|parse_expr|parse_latex|parse_mathematica|eval_expr|format|format_map|"
+    r"importtools|import_module|lambdify|autowrap|ufuncify|codegen)(?![A-Za-z0-9_])"
 )
 _BRIDGE_ONLY_DIRECTIVES = (
     "bianchi_ym_cyclic_check(",
@@ -75,6 +79,84 @@ def _strip_cadabra_comments(cdb_code: str) -> str:
     return "".join(out)
 
 
+_PYTHON_STRING_PREFIXES = frozenset({"r", "u", "b", "f", "fr", "rf", "br", "rb"})
+
+
+def _is_string_prefix_before(code: str, quote_idx: int) -> bool:
+    """Return True if the token immediately preceding `quote_idx` is a Python string prefix."""
+    end = quote_idx
+    start = end
+    while start > 0 and (code[start - 1].isalnum() or code[start - 1] == "_"):
+        start -= 1
+    if start == end:
+        return False
+    return code[start:end].lower() in _PYTHON_STRING_PREFIXES
+
+
+def _is_primed_index_quote(code: str, quote_idx: int) -> bool:
+    """Return True when `'` at `quote_idx` is a Cadabra2 primed index/symbol rather than a string quote."""
+    if quote_idx <= 0:
+        return False
+    prev = code[quote_idx - 1]
+    if prev in ("'", "}", ")", "]"):
+        return True
+    if prev.isalnum() or prev == "_":
+        return not _is_string_prefix_before(code, quote_idx)
+    return False
+
+
+def _strip_cadabra_comments_and_strings(cdb_code: str) -> str:
+    """Strip `# ...` comments and string literal contents while preserving Cadabra2 primed indices."""
+    out: list[str] = []
+    i = 0
+    n = len(cdb_code)
+    in_quote: str | None = None
+    while i < n:
+        ch = cdb_code[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if len(in_quote) == 3 and cdb_code[i : i + 3] == in_quote:
+                in_quote = None
+                out.append('""')
+                i += 3
+                continue
+            if len(in_quote) == 1 and ch == in_quote:
+                in_quote = None
+                out.append('""')
+                i += 1
+                continue
+            if len(in_quote) == 1 and ch == "\n":
+                # Reset single-line quotes at unescaped newline so an unmatched prime never eats EOF.
+                in_quote = None
+                out.append("\n")
+                i += 1
+                continue
+            i += 1
+            continue
+        if ch == "'" and _is_primed_index_quote(cdb_code, i):
+            # Primed index/symbol in Cadabra2 (e.g., a', a''', R_{a' b'}), not a string literal.
+            out.append(ch)
+            i += 1
+            continue
+        if cdb_code[i : i + 3] in ('"""', "'''"):
+            in_quote = cdb_code[i : i + 3]
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and cdb_code[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def validate_cadabra_code(cdb_code: str) -> None:
     """Validate Cadabra2 script against forbidden system/dunder tokens and required checks."""
     if not cdb_code or not cdb_code.strip():
@@ -83,7 +165,7 @@ def validate_cadabra_code(cdb_code: str) -> None:
         raise UnsafeVerificationCodeError("Non-ASCII characters are disallowed in Cadabra2 scripts.")
     if _FORBIDDEN_CDB_PATTERNS.search(cdb_code):
         raise UnsafeVerificationCodeError("Forbidden system/dunder token in Cadabra2 script.")
-    uncommented = _strip_cadabra_comments(cdb_code)
+    uncommented = _strip_cadabra_comments_and_strings(cdb_code)
     if not any(
         tok in uncommented
         for tok in ("assert_zero", "fierz_chiral_check", "fierz_lr_check", "canonicalise")
@@ -304,7 +386,11 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
                 )
             elif fn == "fierz_chiral_check":
                 has_assertion = True
-                coeff_val = arg or "-1"
+                if not arg:
+                    raise UnsafeVerificationCodeError(
+                        "fierz_chiral_check requires an explicit numeric coefficient argument."
+                    )
+                coeff_val = arg
                 if not re.fullmatch(r"[+-]?\d+(?:/\d+)?", coeff_val):
                     raise UnsafeVerificationCodeError(f"Invalid Fierz coefficient '{coeff_val}'")
                 py_lines.append(
@@ -325,7 +411,11 @@ def _transpile_cadabra_to_python(cdb_code: str) -> str:
                 )
             elif fn == "fierz_lr_check":
                 has_assertion = True
-                coeff_val = arg or "2"
+                if not arg:
+                    raise UnsafeVerificationCodeError(
+                        "fierz_lr_check requires an explicit numeric coefficient argument."
+                    )
+                coeff_val = arg
                 if not re.fullmatch(r"[+-]?\d+(?:/\d+)?", coeff_val):
                     raise UnsafeVerificationCodeError(f"Invalid Fierz LR coefficient '{coeff_val}'")
                 py_lines.append(
@@ -385,7 +475,20 @@ def run_cadabra_verification(
             duration_ms=round(elapsed_ms, 2),
         )
 
-    if get_verifier_mode() == "remote":
+    try:
+        mode = get_verifier_mode()
+    except RuntimeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover="cadabra2",
+            engine_used="cadabra2-validator",
+            code=cdb_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Cadabra2 Configuration Error: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )
+    if mode == "remote":
         from .remote_client import run_remote_verification
 
         return run_remote_verification(
@@ -397,7 +500,7 @@ def run_cadabra_verification(
 
     resolver = resolve_verifier_hook("_resolve_cadabra_binary", _resolve_cadabra_binary)
     cdb_bin = resolver()
-    uncommented = _strip_cadabra_comments(cdb_code)
+    uncommented = _strip_cadabra_comments_and_strings(cdb_code)
     has_bridge_directives = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
     if cdb_bin and not has_bridge_directives:
         with tempfile.TemporaryDirectory(prefix="vpi-cadabra-") as scratch:

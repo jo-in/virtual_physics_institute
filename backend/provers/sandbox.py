@@ -6,6 +6,7 @@ import ast
 import functools
 import io
 import logging
+import math
 import os
 import shutil
 import subprocess  # nosec B404
@@ -36,6 +37,9 @@ def _read_timeout_env(env_var: str, default: float, *, minimum: float = 1.0, max
         val = float(raw)
     except ValueError:
         logger.warning("Invalid %s=%r; using default %.1fs", env_var, raw, default)
+        return default
+    if not math.isfinite(val):
+        logger.warning("Non-finite %s=%r; using default %.1fs", env_var, raw, default)
         return default
     return max(minimum, min(maximum, val))
 
@@ -77,6 +81,9 @@ FORBIDDEN_SUBMODULES = frozenset(
         "numpy.testing",
         "sympy.external",
         "sympy.external.importtools",
+        "sympy.printing.preview",
+        "sympy.utilities.runtests",
+        "sympy.interactive",
     }
 )
 
@@ -273,17 +280,100 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
     except SyntaxError as exc:
         raise UnsafeVerificationCodeError(f"SyntaxError in verification script: {exc}") from exc
 
+    scipy_aliases: set[str] = {"scipy"}
+    numpy_aliases: set[str] = {"numpy"}
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "scipy" or alias.name.startswith("scipy."):
+                    scipy_aliases.add(alias.asname or alias.name.split(".")[0])
+                if alias.name == "numpy" or alias.name.startswith("numpy."):
+                    numpy_aliases.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and (node.module or "") == "scipy":
+            for alias in node.names:
+                if alias.name == "io":
+                    scipy_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and (node.module or "") == "numpy":
+            for alias in node.names:
+                if alias.name == "testing":
+                    numpy_aliases.add(alias.asname or alias.name)
+
+    def _check_binding_name(ident: str | None, *, allow_safe_dunder: bool = False) -> None:
+        if ident is None:
+            return
+        _check_ascii_identifier(ident)
+        if ident.startswith("__vpi_"):
+            raise UnsafeVerificationCodeError(
+                f"Forbidden identifier '{ident}' in verification script."
+            )
+        if ident in _PROTECTED_EXCEPTION_NAMES:
+            raise UnsafeVerificationCodeError(
+                f"Rebinding built-in exception name '{ident}' is disallowed in verification scripts."
+            )
+        is_safe_dunder = (
+            allow_safe_dunder
+            and ident in _SAFE_CLASS_DUNDER_DEFS
+            and ident not in _FORBIDDEN_DUNDER_DEFS
+        )
+        if ident in FORBIDDEN_BUILTINS or ident in FORBIDDEN_NAMES or (
+            ident.startswith("__") and not is_safe_dunder
+        ):
+            raise UnsafeVerificationCodeError(
+                f"Forbidden identifier '{ident}' in verification script."
+            )
+
+    def _reject_finally_jumps(stmts: list[ast.stmt]) -> None:
+        stack: list[ast.AST] = list(stmts)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(cur, (ast.Return, ast.Break, ast.Continue)):
+                raise UnsafeVerificationCodeError(
+                    "Control-flow jump (return/break/continue) inside a finally block is disallowed."
+                )
+            stack.extend(ast.iter_child_nodes(cur))
+
+    class_method_nodes: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for stmt in node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    class_method_nodes.add(stmt)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _check_ascii_identifier(node.name)
+            if node.name in _FORBIDDEN_DUNDER_DEFS:
+                raise UnsafeVerificationCodeError(
+                    f"Dunder method definition '{node.name}' is disallowed in verification scripts."
+                )
+            _check_binding_name(node.name, allow_safe_dunder=(node in class_method_nodes))
+        elif isinstance(node, ast.ClassDef):
+            _check_binding_name(node.name)
         elif isinstance(node, ast.arg):
-            _check_ascii_identifier(node.arg)
+            _check_binding_name(node.arg)
         elif isinstance(node, ast.keyword):
             _check_ascii_identifier(node.arg)
+        elif isinstance(node, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+        ):
+            if node.finalbody:
+                _reject_finally_jumps(node.finalbody)
+        elif isinstance(node, ast.MatchClass):
+            raise UnsafeVerificationCodeError(
+                "Structural class pattern matching (MatchClass) is disallowed in verification scripts."
+            )
+        elif isinstance(node, ast.MatchAs):
+            _check_binding_name(node.name)
+        elif isinstance(node, ast.MatchStar):
+            _check_binding_name(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            _check_binding_name(node.rest)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 _check_ascii_identifier(alias.name)
-                _check_ascii_identifier(alias.asname)
+                _check_binding_name(alias.asname)
                 root = alias.name.split(".")[0]
                 if root not in ALLOWED_MODULES:
                     raise UnsafeVerificationCodeError(
@@ -303,7 +393,9 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
             _check_dotted_module_path(mod_name)
             for alias in node.names:
                 _check_ascii_identifier(alias.name)
-                _check_ascii_identifier(alias.asname)
+                _check_binding_name(alias.asname)
+                if alias.asname is None and alias.name != "*":
+                    _check_binding_name(alias.name)
                 qualified = f"{mod_name}.{alias.name}" if mod_name else alias.name
                 _check_dotted_module_path(qualified)
         elif isinstance(node, ast.Attribute):
@@ -312,21 +404,35 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
                 raise UnsafeVerificationCodeError(
                     f"Dunder attribute access '{node.attr}' is disallowed."
                 )
-            if node.attr in FORBIDDEN_NAMES or (
-                node.attr == "io"
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "scipy"
+            if (
+                node.attr in FORBIDDEN_NAMES
+                or (
+                    node.attr == "io"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in scipy_aliases
+                )
+                or (
+                    node.attr == "testing"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in numpy_aliases
+                )
             ):
                 raise UnsafeVerificationCodeError(
                     f"Forbidden attribute '{node.attr}' (string evaluation / file / OS access)."
                 )
-        elif isinstance(node, ast.ExceptHandler) and _handler_swallows_assertions(node):
-            raise UnsafeVerificationCodeError(
-                "Exception handlers that can catch AssertionError (bare `except`, `Exception`, "
-                "`BaseException`, `AssertionError`) are disallowed: they can hide a failed assertion."
-            )
+        elif isinstance(node, ast.ExceptHandler):
+            _check_binding_name(node.name)
+            if _handler_swallows_assertions(node):
+                raise UnsafeVerificationCodeError(
+                    "Exception handlers that can catch AssertionError (bare `except`, `Exception`, "
+                    "`BaseException`, `AssertionError`) are disallowed: they can hide a failed assertion."
+                )
         elif isinstance(node, ast.Name):
             _check_ascii_identifier(node.id)
+            if isinstance(node.ctx, ast.Store) and node.id in _PROTECTED_EXCEPTION_NAMES:
+                raise UnsafeVerificationCodeError(
+                    f"Rebinding built-in exception name '{node.id}' is disallowed in verification scripts."
+                )
             if (
                 node.id in FORBIDDEN_BUILTINS
                 or node.id in FORBIDDEN_NAMES
@@ -343,13 +449,100 @@ def validate_verification_ast(code: str, require_assertion: bool = False) -> Non
         )
 
 
+_ALLOWED_EXCEPT_NAMES = frozenset(
+    {
+        "ValueError",
+        "TypeError",
+        "ZeroDivisionError",
+        "ArithmeticError",
+        "OverflowError",
+        "FloatingPointError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "StopIteration",
+        "NotImplementedError",
+        "RuntimeError",
+        "RecursionError",
+    }
+)
+_PROTECTED_EXCEPTION_NAMES = _ALLOWED_EXCEPT_NAMES | frozenset(
+    {"AssertionError", "Exception", "BaseException"}
+)
+_FORBIDDEN_DUNDER_DEFS = frozenset(
+    {
+        "__exit__",
+        "__aexit__",
+        "__del__",
+        "__getattr__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "__init_subclass__",
+        "__set_name__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__class_getitem__",
+    }
+)
+_SAFE_CLASS_DUNDER_DEFS = frozenset(
+    {
+        "__init__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__ne__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__hash__",
+        "__bool__",
+        "__len__",
+        "__iter__",
+        "__next__",
+        "__getitem__",
+        "__setitem__",
+        "__delitem__",
+        "__contains__",
+        "__call__",
+        "__add__",
+        "__radd__",
+        "__sub__",
+        "__rsub__",
+        "__mul__",
+        "__rmul__",
+        "__truediv__",
+        "__rtruediv__",
+        "__floordiv__",
+        "__rfloordiv__",
+        "__mod__",
+        "__rmod__",
+        "__pow__",
+        "__rpow__",
+        "__matmul__",
+        "__rmatmul__",
+        "__neg__",
+        "__pos__",
+        "__abs__",
+        "__invert__",
+        "__complex__",
+        "__int__",
+        "__float__",
+        "__index__",
+        "__round__",
+    }
+)
+
+
 def _handler_swallows_assertions(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
     caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    if not caught:
+        return True
     for exc in caught:
-        name = exc.id if isinstance(exc, ast.Name) else exc.attr if isinstance(exc, ast.Attribute) else ""
-        if name in _ASSERTION_SWALLOWING_EXCEPTIONS:
+        if not isinstance(exc, ast.Name) or exc.id not in _ALLOWED_EXCEPT_NAMES:
             return True
     return False
 
@@ -511,10 +704,10 @@ def _iter_reachable_assertions(stmts: list[ast.stmt]) -> list[ast.Assert]:
             if not _is_empty_iterable_literal(stmt.iter):
                 found.extend(_iter_reachable_assertions(stmt.body))
             found.extend(_iter_reachable_assertions(stmt.orelse))
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+        ):
             found.extend(_iter_reachable_assertions(stmt.body))
-            for handler in stmt.handlers:
-                found.extend(_iter_reachable_assertions(handler.body))
             found.extend(_iter_reachable_assertions(stmt.orelse))
             found.extend(_iter_reachable_assertions(stmt.finalbody))
         elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.ClassDef)):
@@ -547,7 +740,7 @@ def count_meaningful_assertions(code: str) -> int:
 # Runs inside the child interpreter (`python -I -B -c RUNNER <cpu_s> <mem_bytes>`), reading the
 # already AST-validated script from stdin.
 _SANDBOX_RUNNER = r'''
-import ast, os, re, sys, unicodedata
+import ast, os, re, sys, traceback, unicodedata
 
 try:
     import resource
@@ -579,17 +772,25 @@ _BLOCKED_EVENTS = frozenset({
     "os.system", "os.startfile", "os.kill", "os.killpg", "os.remove", "os.rename", "os.rmdir",
     "os.mkdir", "os.chmod", "os.chown", "os.chdir", "os.chroot", "os.link", "os.symlink",
     "os.truncate", "os.utime", "os.mkfifo", "os.mknod", "os.setuid", "os.setgid", "os.putenv",
-    "os.unsetenv", "os.fork", "os.forkpty", "os.posix_spawn", "os.add_dll_directory",
+    "os.unsetenv", "os.fork", "os.forkpty", "os.add_dll_directory",
     "pty.spawn", "webbrowser.open", "shutil.rmtree", "shutil.copyfile", "shutil.copytree",
     "shutil.move", "shutil.make_archive", "shutil.unpack_archive", "shutil.chown",
+    "code.__new__", "sys.settrace", "sys.setprofile",
 })
 _BLOCKED_PREFIXES = (
-    "subprocess.", "socket.", "os.exec", "os.spawn", "urllib.", "http.client.", "smtplib.",
+    "subprocess.", "socket.", "os.exec", "os.spawn", "os.posix_spawn", "urllib.", "http.client.", "smtplib.",
     "ftplib.", "telnetlib.", "ssl.", "mmap.", "winreg.",
 )
 
 
 def _setup_sandbox():
+    _os = os
+    _sys = sys
+    _ast = ast
+    _unicodedata = unicodedata
+    _traceback = traceback
+    _getframe = sys._getframe
+    _sys_exit = sys.exit
     _allowed_read = _ALLOWED_READ
     _blocked_events = _BLOCKED_EVENTS
     _blocked_prefixes = _BLOCKED_PREFIXES
@@ -598,17 +799,27 @@ def _setup_sandbox():
     _forbidden_submodules = frozenset({
         "scipy.io", "scipy.datasets", "numpy.f2py", "numpy.ctypeslib", "numpy.testing",
         "sympy.external", "sympy.external.importtools",
+        "sympy.printing.preview", "sympy.utilities.runtests", "sympy.interactive",
     })
+    _always_blocked_submodules = frozenset({
+        "scipy.io", "scipy.datasets", "sympy.utilities.runtests",
+    })
+    _lazy_loader_suffixes = (
+        "scipy/__init__.py", "scipy\\__init__.py",
+        "numpy/__init__.py", "numpy\\__init__.py",
+        "sympy/__init__.py", "sympy\\__init__.py",
+    )
     _raw_builtins = __builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__
     _orig_import = _raw_builtins.get("__import__")
     _sympy_guard_state = {"installed": False}
+    _in_user_exec = [False]
 
     def _under_allowed(path):
         try:
-            real = os.path.realpath(os.fsdecode(path))
+            real = _os.path.realpath(_os.fsdecode(path))
         except Exception:
             return False
-        return any(real == a or real.startswith(a + os.sep) for a in _allowed_read) or real == os.devnull
+        return any(real == a or real.startswith(a + _os.sep) for a in _allowed_read) or real == _os.devnull
 
     def _audit(event, args):
         if event in _blocked_events or event.startswith(_blocked_prefixes):
@@ -630,16 +841,228 @@ def _setup_sandbox():
                 raise PermissionError("sandbox: file reads outside the interpreter paths are blocked")
         elif event in ("os.listdir", "os.scandir"):
             path = args[0] if args else None
-            if isinstance(path, (str, bytes, os.PathLike)) and not _under_allowed(path):
+            if isinstance(path, (str, bytes, _os.PathLike)) and not _under_allowed(path):
                 raise PermissionError("sandbox: directory listing outside the interpreter paths is blocked")
 
-    sys.addaudithook(_audit)
-    sys.dont_write_bytecode = True
+    class _SandboxMetaPathFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if not _in_user_exec[0]:
+                return None
+            norm = _unicodedata.normalize("NFKC", fullname)
+            if any(norm == bad or norm.startswith(bad + ".") for bad in _always_blocked_submodules):
+                raise PermissionError(f"sandbox: submodule import '{fullname}' is blocked")
+            try:
+                frame = _getframe(1)
+            except ValueError:
+                frame = None
+            while frame is not None:
+                fname = frame.f_code.co_filename or ""
+                if (
+                    "importlib" in fname
+                    or fname.endswith(_lazy_loader_suffixes)
+                    or frame.f_code.co_name == "find_spec"
+                ):
+                    frame = frame.f_back
+                    continue
+                if fname in ("<verification>", "<string-eval>"):
+                    root = norm.split(".")[0]
+                    if root not in _allowed_roots:
+                        raise PermissionError(f"sandbox: import of '{fullname}' is blocked")
+                    if any(norm == bad or norm.startswith(bad + ".") for bad in _forbidden_submodules):
+                        raise PermissionError(f"sandbox: submodule import '{fullname}' is blocked")
+                break
+            return None
+
+    _sys.addaudithook(_audit)
+    _sys.meta_path.insert(0, _SandboxMetaPathFinder())
+    _sys.dont_write_bytecode = True
+
+    def _setup_sympy_eval_guard(_sp, _sp_parser, _restricted_builtins):
+        _deny_names = frozenset({
+            "lambdify", "parse_expr", "sympify", "S", "var", "preview",
+            "init_session", "init_printing", "print_gtk", "pager_print",
+            "test", "doctest",
+        })
+        _safe_globals = {}
+        for _k in getattr(_sp, "__all__", []):
+            _v = getattr(_sp, _k, None)
+            if _v is None:
+                continue
+            if type(_v).__name__ == "module":
+                continue
+            _m = getattr(_v, "__module__", "") or ""
+            if not _m.startswith("sympy"):
+                continue
+            if _k in _deny_names or _k.startswith("plot"):
+                continue
+            _safe_globals[_k] = _v
+        if hasattr(_sp, "Max"):
+            _safe_globals["max"] = _sp.Max
+        if hasattr(_sp, "Min"):
+            _safe_globals["min"] = _sp.Min
+        for _b in ("abs", "pow", "round"):
+            if _b in _restricted_builtins:
+                _safe_globals[_b] = _restricted_builtins[_b]
+        _safe_globals["__builtins__"] = {}
+
+        def _validate_eval_ast(node, safe_locals):
+            if isinstance(node, _ast.Expression):
+                _validate_eval_ast(node.body, safe_locals)
+                return
+            if isinstance(node, _ast.Constant):
+                if isinstance(node.value, str) and len(node.value) > 1000:
+                    raise PermissionError("sandbox: string constant too long in sympify expression")
+                if isinstance(node.value, (int, float, complex, str, bool, type(None))):
+                    return
+                raise PermissionError("sandbox: forbidden constant type in expression")
+            if isinstance(node, _ast.Name):
+                if node.id.startswith("_") or (node.id not in _safe_globals and node.id not in safe_locals):
+                    raise PermissionError("sandbox: forbidden name in expression: " + node.id)
+                return
+            if isinstance(node, _ast.BinOp):
+                if not isinstance(node.op, (_ast.Add, _ast.Sub, _ast.Mult, _ast.Div, _ast.FloorDiv, _ast.Mod, _ast.Pow)):
+                    raise PermissionError("sandbox: forbidden binop in expression")
+                _validate_eval_ast(node.left, safe_locals)
+                _validate_eval_ast(node.right, safe_locals)
+                return
+            if isinstance(node, _ast.UnaryOp):
+                if not isinstance(node.op, (_ast.USub, _ast.UAdd, _ast.Not)):
+                    raise PermissionError("sandbox: forbidden unary op in expression")
+                _validate_eval_ast(node.operand, safe_locals)
+                return
+            if isinstance(node, _ast.BoolOp):
+                for val in node.values:
+                    _validate_eval_ast(val, safe_locals)
+                return
+            if isinstance(node, _ast.Compare):
+                if not all(isinstance(op, (_ast.Eq, _ast.NotEq, _ast.Lt, _ast.LtE, _ast.Gt, _ast.GtE)) for op in node.ops):
+                    raise PermissionError("sandbox: forbidden comparison op in expression")
+                _validate_eval_ast(node.left, safe_locals)
+                for comp in node.comparators:
+                    _validate_eval_ast(comp, safe_locals)
+                return
+            if isinstance(node, (_ast.Tuple, _ast.List)):
+                if not isinstance(node.ctx, _ast.Load):
+                    raise PermissionError("sandbox: non-load context in expression")
+                for elt in node.elts:
+                    _validate_eval_ast(elt, safe_locals)
+                return
+            if isinstance(node, _ast.Call):
+                if isinstance(node.func, _ast.Name):
+                    if node.func.id.startswith("_") or (node.func.id not in _safe_globals and node.func.id not in safe_locals):
+                        raise PermissionError("sandbox: forbidden call target in expression: " + node.func.id)
+                elif (isinstance(node.func, _ast.Call) and
+                      isinstance(node.func.func, _ast.Name) and node.func.func.id == "Function" and
+                      len(node.func.args) == 1 and isinstance(node.func.args[0], _ast.Constant) and
+                      isinstance(node.func.args[0].value, str) and not node.func.args[0].value.startswith("_") and
+                      not node.func.keywords):
+                    pass
+                else:
+                    raise PermissionError("sandbox: forbidden call target in expression")
+                for arg in node.args:
+                    if isinstance(arg, _ast.Starred):
+                        raise PermissionError("sandbox: starred arguments forbidden in expression")
+                    _validate_eval_ast(arg, safe_locals)
+                for kw in node.keywords:
+                    if kw.arg is None or kw.arg.startswith("_"):
+                        raise PermissionError("sandbox: **kwargs or forbidden kwarg in expression")
+                    _validate_eval_ast(kw.value, safe_locals)
+                return
+            raise PermissionError(f"sandbox: forbidden AST node in eval expression: {type(node).__name__}")
+
+        def _guarded_eval_expr(code, local_dict, global_dict):
+            expr_str = code if isinstance(code, str) else ""
+            try:
+                parsed = _ast.parse(expr_str, mode="eval")
+            except Exception as _e:
+                raise PermissionError(f"sandbox: invalid expression syntax: {_e}")
+            safe_locals = {}
+            if local_dict:
+                for k, v in local_dict.items():
+                    if isinstance(k, str) and not k.startswith("_"):
+                        if isinstance(v, (int, float, complex, str)):
+                            safe_locals[k] = v
+                        else:
+                            m = getattr(type(v), "__module__", "") or ""
+                            if m.startswith("sympy") or m.startswith("mpmath"):
+                                safe_locals[k] = v
+            _validate_eval_ast(parsed, safe_locals)
+            eval_globals = dict(_safe_globals)
+            return eval(compile(parsed, "<string-eval>", "eval"), eval_globals, safe_locals)
+
+        _sp_parser.eval_expr = _guarded_eval_expr
+
+        def _blocked_sympy_helper(*_a, **_kw):
+            raise PermissionError("sandbox: blocked sympy helper")
+
+        for _mod_name, _attrs in (
+            ("sympy", ("preview", "init_session", "init_printing", "test", "doctest")),
+            ("sympy.printing", ("preview",)),
+            ("sympy.printing.preview", ("preview",)),
+            ("sympy.interactive", ("init_session", "init_printing")),
+            ("sympy.interactive.session", ("init_session",)),
+            ("sympy.interactive.printing", ("init_printing", "preview")),
+        ):
+            _mobj = _sys.modules.get(_mod_name)
+            if _mobj is not None:
+                for _attr in _attrs:
+                    if hasattr(_mobj, _attr):
+                        try:
+                            setattr(_mobj, _attr, _blocked_sympy_helper)
+                        except Exception:
+                            pass
+
+    _guarded_root_attrs = {
+        "numpy": frozenset({"testing", "ctypeslib", "f2py"}),
+        "scipy": frozenset({"io", "datasets"}),
+    }
+    _orig_mod_getattrs = {}
+
+    def _scrub_forbidden_module_attrs():
+        for _root_name, _blocked_attrs in _guarded_root_attrs.items():
+            _root_mod = _sys.modules.get(_root_name)
+            if _root_mod is None:
+                continue
+            for _attr in _blocked_attrs:
+                if _attr in _root_mod.__dict__:
+                    try:
+                        delattr(_root_mod, _attr)
+                    except Exception:
+                        pass
+            if _root_name not in _orig_mod_getattrs:
+                _prev_getattr = _root_mod.__dict__.get("__getattr__")
+                _orig_mod_getattrs[_root_name] = _prev_getattr
+
+                def _make_guarded_getattr(_rn, _ba, _pg):
+                    def _guarded_getattr(_attr_name):
+                        if _attr_name in _ba:
+                            _frame = _sys._getframe(1)
+                            if _frame is not None and _frame.f_code.co_filename == "<verification>":
+                                raise PermissionError(
+                                    f"sandbox: submodule '{_rn}.{_attr_name}' is blocked"
+                                )
+                            _loaded = _sys.modules.get(f"{_rn}.{_attr_name}")
+                            if _loaded is not None:
+                                return _loaded
+                        if _pg is not None:
+                            return _pg(_attr_name)
+                        raise AttributeError(f"module '{_rn}' has no attribute '{_attr_name}'")
+
+                    return _guarded_getattr
+
+                try:
+                    setattr(
+                        _root_mod,
+                        "__getattr__",
+                        _make_guarded_getattr(_root_name, _blocked_attrs, _prev_getattr),
+                    )
+                except Exception:
+                    pass
 
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level != 0:
             raise PermissionError("sandbox: relative imports are blocked")
-        norm_name = unicodedata.normalize("NFKC", name)
+        norm_name = _unicodedata.normalize("NFKC", name)
         root = norm_name.split(".")[0]
         if root not in _allowed_roots:
             raise PermissionError(f"sandbox: import of '{name}' is blocked")
@@ -647,7 +1070,7 @@ def _setup_sandbox():
             raise PermissionError(f"sandbox: submodule import '{name}' is blocked")
         if fromlist:
             for item in fromlist:
-                norm_item = unicodedata.normalize("NFKC", item)
+                norm_item = _unicodedata.normalize("NFKC", item)
                 qual = f"{norm_name}.{norm_item}"
                 if any(qual == bad or qual.startswith(bad + ".") for bad in _forbidden_submodules):
                     raise PermissionError(f"sandbox: submodule import '{qual}' is blocked")
@@ -657,6 +1080,7 @@ def _setup_sandbox():
             _sp_mod = _orig_import("sympy", None, None, (), 0)
             _sp_parser_mod = _orig_import("sympy.parsing.sympy_parser", None, None, ("eval_expr",), 0)
             _setup_sympy_eval_guard(_sp_mod, _sp_parser_mod, _restricted)
+        _scrub_forbidden_module_attrs()
         return mod
 
     _allowed_names = (
@@ -665,152 +1089,89 @@ def _setup_sandbox():
         "isinstance", "issubclass", "int", "float", "complex", "str", "bool", "list",
         "tuple", "dict", "set", "frozenset", "slice", "repr", "iter", "next", "object",
         "AssertionError", "ValueError", "TypeError", "ZeroDivisionError", "ArithmeticError",
-        "OverflowError", "StopIteration", "NotImplementedError", "RuntimeError", "KeyError",
-        "IndexError", "PermissionError", "OSError", "Exception", "BaseException", "__build_class__",
+        "OverflowError", "FloatingPointError", "StopIteration", "NotImplementedError",
+        "RuntimeError", "RecursionError", "KeyError", "IndexError", "AttributeError",
+        "PermissionError", "OSError", "Exception", "BaseException", "__build_class__",
     )
 
     _restricted = {k: _raw_builtins[k] for k in _allowed_names if k in _raw_builtins}
     _restricted["__import__"] = _safe_import
-    return _restricted
+    _require_assert = len(_sys.argv) > 3 and _sys.argv[3] == "1"
 
+    def _is_trivial_assert_expr(_expr):
+        if isinstance(_expr, _ast.Constant):
+            return bool(_expr.value)
+        if isinstance(_expr, _ast.UnaryOp) and isinstance(_expr.op, _ast.Not):
+            if isinstance(_expr.operand, _ast.Constant):
+                return not bool(_expr.operand.value)
+        if (
+            isinstance(_expr, _ast.Compare)
+            and len(_expr.ops) == 1
+            and isinstance(_expr.ops[0], (_ast.Eq, _ast.Is))
+            and _ast.dump(_expr.left) == _ast.dump(_expr.comparators[0])
+        ):
+            return True
+        return False
 
-_RESTRICTED_BUILTINS = _setup_sandbox()
+    class _AssertCounter(_ast.NodeTransformer):
+        def visit_Assert(self, node):
+            self.generic_visit(node)
+            _meaningful = not _is_trivial_assert_expr(node.test)
+            node.test = _ast.Call(
+                func=_ast.Name(id="__vpi_check_assert__", ctx=_ast.Load()),
+                args=[node.test, _ast.Constant(value=_meaningful)],
+                keywords=[],
+            )
+            return node
 
-def _setup_sympy_eval_guard(_sp, _sp_parser, _restricted_builtins):
-    _deny_names = frozenset({
-        "lambdify", "parse_expr", "sympify", "S", "var", "preview",
-        "init_session", "init_printing", "print_gtk", "pager_print",
-        "test", "doctest",
-    })
-    _safe_globals = {}
-    for _k in getattr(_sp, "__all__", []):
-        _v = getattr(_sp, _k, None)
-        if _v is None:
-            continue
-        if type(_v).__name__ == "module":
-            continue
-        _m = getattr(_v, "__module__", "") or ""
-        if not _m.startswith("sympy"):
-            continue
-        if _k in _deny_names or _k.startswith("plot"):
-            continue
-        _safe_globals[_k] = _v
-    if hasattr(_sp, "Max"):
-        _safe_globals["max"] = _sp.Max
-    if hasattr(_sp, "Min"):
-        _safe_globals["min"] = _sp.Min
-    for _b in ("abs", "pow", "round"):
-        if _b in _restricted_builtins:
-            _safe_globals[_b] = _restricted_builtins[_b]
-    _safe_globals["__builtins__"] = {}
+    def _run_user_code(code_str, ns):
+        _assert_count = [0]
+        _assert_failed = [False]
 
-    def _validate_eval_ast(node, safe_locals):
-        if isinstance(node, ast.Expression):
-            _validate_eval_ast(node.body, safe_locals)
-            return
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, str) and len(node.value) > 1000:
-                raise PermissionError("sandbox: string constant too long in sympify expression")
-            if isinstance(node.value, (int, float, complex, str, bool, type(None))):
-                return
-            raise PermissionError("sandbox: forbidden constant type in expression")
-        if isinstance(node, ast.Name):
-            if node.id.startswith("_") or (node.id not in _safe_globals and node.id not in safe_locals):
-                raise PermissionError("sandbox: forbidden name in expression: " + node.id)
-            return
-        if isinstance(node, ast.BinOp):
-            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
-                raise PermissionError("sandbox: forbidden binop in expression")
-            _validate_eval_ast(node.left, safe_locals)
-            _validate_eval_ast(node.right, safe_locals)
-            return
-        if isinstance(node, ast.UnaryOp):
-            if not isinstance(node.op, (ast.USub, ast.UAdd, ast.Not)):
-                raise PermissionError("sandbox: forbidden unary op in expression")
-            _validate_eval_ast(node.operand, safe_locals)
-            return
-        if isinstance(node, ast.BoolOp):
-            for val in node.values:
-                _validate_eval_ast(val, safe_locals)
-            return
-        if isinstance(node, ast.Compare):
-            if not all(isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops):
-                raise PermissionError("sandbox: forbidden comparison op in expression")
-            _validate_eval_ast(node.left, safe_locals)
-            for comp in node.comparators:
-                _validate_eval_ast(comp, safe_locals)
-            return
-        if isinstance(node, (ast.Tuple, ast.List)):
-            if not isinstance(node.ctx, ast.Load):
-                raise PermissionError("sandbox: non-load context in expression")
-            for elt in node.elts:
-                _validate_eval_ast(elt, safe_locals)
-            return
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name):
-                if node.func.id.startswith("_") or (node.func.id not in _safe_globals and node.func.id not in safe_locals):
-                    raise PermissionError("sandbox: forbidden call target in expression: " + node.func.id)
-            elif (isinstance(node.func, ast.Call) and
-                  isinstance(node.func.func, ast.Name) and node.func.func.id == "Function" and
-                  len(node.func.args) == 1 and isinstance(node.func.args[0], ast.Constant) and
-                  isinstance(node.func.args[0].value, str) and not node.func.args[0].value.startswith("_") and
-                  not node.func.keywords):
-                pass
-            else:
-                raise PermissionError("sandbox: forbidden call target in expression")
-            for arg in node.args:
-                if isinstance(arg, ast.Starred):
-                    raise PermissionError("sandbox: starred arguments forbidden in expression")
-                _validate_eval_ast(arg, safe_locals)
-            for kw in node.keywords:
-                if kw.arg is None or kw.arg.startswith("_"):
-                    raise PermissionError("sandbox: **kwargs or forbidden kwarg in expression")
-                _validate_eval_ast(kw.value, safe_locals)
-            return
-        raise PermissionError(f"sandbox: forbidden AST node in eval expression: {type(node).__name__}")
+        def _check_assert(val, is_meaningful):
+            if not bool(val):
+                _assert_failed[0] = True
+                return False
+            if is_meaningful:
+                _assert_count[0] += 1
+            return True
 
-    def _guarded_eval_expr(code, local_dict, global_dict):
-        expr_str = code if isinstance(code, str) else ""
+        _in_user_exec[0] = True
         try:
-            parsed = ast.parse(expr_str, mode="eval")
-        except Exception as _e:
-            raise PermissionError(f"sandbox: invalid expression syntax: {_e}")
-        safe_locals = {}
-        if local_dict:
-            for k, v in local_dict.items():
-                if isinstance(k, str) and not k.startswith("_"):
-                    if isinstance(v, (int, float, complex, str)):
-                        safe_locals[k] = v
-                    else:
-                        m = getattr(type(v), "__module__", "") or ""
-                        if m.startswith("sympy") or m.startswith("mpmath"):
-                            safe_locals[k] = v
-        _validate_eval_ast(parsed, safe_locals)
-        eval_globals = dict(_safe_globals)
-        return eval(compile(parsed, "<string-eval>", "eval"), eval_globals, safe_locals)
+            if _require_assert:
+                _tree = _ast.parse(code_str, "<verification>", "exec")
+                _tree = _AssertCounter().visit(_tree)
+                _ast.fix_missing_locations(_tree)
+                ns["__vpi_check_assert__"] = _check_assert
+                exec(compile(_tree, "<verification>", "exec"), ns)
+                if _assert_failed[0]:
+                    raise AssertionError("Verification script had a failed assertion.")
+                if _assert_count[0] == 0:
+                    raise AssertionError("Verification script executed 0 assertions at runtime.")
+            else:
+                exec(compile(code_str, "<verification>", "exec"), ns)
+        except BaseException as _exc:
+            _in_user_exec[0] = False
+            _tb = _exc.__traceback__
+            _traceback.print_exception(type(_exc), _exc, _tb.tb_next if _tb is not None else None)
+            _sys_exit(1)
+        finally:
+            _in_user_exec[0] = False
 
-    _sp_parser.eval_expr = _guarded_eval_expr
-
-
-def _make_exec_namespace():
-    return {
-        "__name__": "__main__",
-        "__builtins__": dict(_RESTRICTED_BUILTINS),
-    }
+    return _restricted, _run_user_code
 
 
-_ns = _make_exec_namespace()
+_RESTRICTED_BUILTINS, _run_user_code = _setup_sandbox()
+
+_ns = {
+    "__name__": "__main__",
+    "__builtins__": dict(_RESTRICTED_BUILTINS),
+}
 for _g in list(globals().keys()):
-    if _g.startswith("_") and _g not in ("_code", "_ns", "_setup_sympy_eval_guard"):
+    if _g not in ("_code", "_ns", "_run_user_code"):
         globals().pop(_g, None)
 
-try:
-    exec(compile(_code, "<verification>", "exec"), _ns)
-except BaseException as _exc:
-    import traceback
-    _tb = _exc.__traceback__
-    traceback.print_exception(type(_exc), _exc, _tb.tb_next if _tb is not None else None)
-    sys.exit(1)
+_run_user_code(_code, _ns)
 '''
 
 _SANDBOX_MEMORY_BYTES = 2 * 1024**3
@@ -840,12 +1201,12 @@ def is_native_verifier_request(prover: str, code: str) -> bool:
         from .cadabra_prover import (
             _BRIDGE_ONLY_DIRECTIVES,
             _resolve_cadabra_binary,
-            _strip_cadabra_comments,
+            _strip_cadabra_comments_and_strings,
         )
 
         resolver = resolve_verifier_hook("_resolve_cadabra_binary", _resolve_cadabra_binary)
         cdb_bin = resolver()
-        uncommented = _strip_cadabra_comments(code)
+        uncommented = _strip_cadabra_comments_and_strings(code)
         has_bridge = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
         return bool(cdb_bin and not has_bridge)
     if prover == "lean4":
@@ -966,7 +1327,7 @@ def validate_verifier_settings() -> None:
                 raise RuntimeError(
                     "VPI_SANDBOX_AUTH_TOKEN or VPI_SANDBOX_AUTH_TOKEN_FILE is required when VPI_ENV=production."
                 )
-            if url.startswith("http://"):
+            if parsed_url.scheme == "http":
                 allow_insecure = os.environ.get("VPI_ALLOW_INSECURE_VERIFIER_URL", "").strip() == "1"
                 if not allow_insecure:
                     raise RuntimeError(
@@ -1038,6 +1399,12 @@ def _build_container_command(
         "OPENBLAS_NUM_THREADS=1",
         "-e",
         "OMP_NUM_THREADS=1",
+        "-e",
+        "MKL_NUM_THREADS=1",
+        "-e",
+        "NUMEXPR_NUM_THREADS=1",
+        "-e",
+        "VECLIB_MAXIMUM_THREADS=1",
         image,
         *inner_cmd,
     ])
@@ -1152,13 +1519,16 @@ def _native_env(binary: str, *, home_dir: str | None = None) -> dict[str, str]:
     path_dirs = [str(Path(binary).parent), "/usr/local/bin", "/usr/bin", "/bin"]
     env = {
         "PATH": os.pathsep.join(dict.fromkeys(path_dirs)),
+        "OPENBLAS_MAIN_FREE": "1",
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
     }
     if home_dir is not None:
         env["HOME"] = home_dir
+        env["TMPDIR"] = home_dir
     for key in _NATIVE_ENV_PASSTHROUGH:
         if key in os.environ:
             env[key] = os.environ[key]
@@ -1193,6 +1563,8 @@ def _run_bounded_subprocess(
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     limit_exceeded = threading.Event()
+    bytes_lock = threading.Lock()
+    combined_bytes = [0]
     _CHUNK_SIZE = 4096
 
     def _kill_proc_group() -> None:
@@ -1223,14 +1595,15 @@ def _run_bounded_subprocess(
     def _read_stream(stream, chunks: list[bytes]) -> None:
         if stream is None:
             return
-        total_bytes = 0
         try:
             while not limit_exceeded.is_set():
                 chunk = stream.read(_CHUNK_SIZE)
                 if not chunk:
                     break
-                total_bytes += len(chunk)
-                if total_bytes > max_output_bytes:
+                with bytes_lock:
+                    combined_bytes[0] += len(chunk)
+                    overflow = combined_bytes[0] > max_output_bytes
+                if overflow:
                     limit_exceeded.set()
                     _kill_proc_group()
                     break
@@ -1255,7 +1628,10 @@ def _run_bounded_subprocess(
         proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         _kill_proc_group()
-        proc.wait()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
         stdout_thread.join(timeout=1.0)
         stderr_thread.join(timeout=1.0)
         raise subprocess.TimeoutExpired(argv, timeout_seconds) from None
@@ -1272,6 +1648,69 @@ def _run_bounded_subprocess(
         stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
         stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
     )
+
+
+_EXTRA_SECRET_MOUNT_DIRS: set[str] = set()
+
+
+def register_secret_mount_dir(path: str | Path) -> None:
+    """Register a secret mount directory to mask with tmpfs when bubblewrap is usable."""
+    raw = str(path).strip()
+    if raw and raw != "/":
+        _EXTRA_SECRET_MOUNT_DIRS.add(raw)
+
+
+@functools.lru_cache(maxsize=4)
+def _bwrap_is_usable(bwrap_bin: str) -> bool:
+    """Probe whether bubblewrap user namespaces and mount flags are permitted under current policy."""
+    try:
+        # Static probe command matching the mount flags used by _run_native_contained (no user input).
+        res = subprocess.run(  # nosec B603
+            [
+                bwrap_bin,
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                # Mounts a private in-memory tmpfs over /tmp inside the bwrap probe namespace (bandit B108).
+                "--tmpfs",
+                "/tmp",  # nosec B108
+                "--die-with-parent",
+                "--",
+                "/bin/true",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _secret_mount_dirs() -> list[str]:
+    """Return existing container/K8s secret directories to mask when bubblewrap is usable."""
+    candidates: list[str] = [
+        "/run/secrets",
+        "/var/run/vpi/sandbox",
+        "/var/run/vpi/sandbox-tls",
+        *sorted(_EXTRA_SECRET_MOUNT_DIRS),
+    ]
+    for env_key in ("VPI_SANDBOX_AUTH_TOKEN_FILE", "VPI_SANDBOX_TLS_KEY_FILE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            parent = str(Path(raw).parent)
+            if parent and parent != "/":
+                candidates.append(parent)
+    existing: list[str] = []
+    for path in dict.fromkeys(candidates):
+        if os.path.isdir(path):
+            existing.append(os.path.realpath(path))
+    return list(dict.fromkeys(existing))
 
 
 def _run_native_contained(
@@ -1338,12 +1777,49 @@ def _run_native_contained(
         str(memory_bytes),
         *cmd,
     ]
+    effective_home = home_dir or cwd
+    secret_dirs = _secret_mount_dirs() if os.name == "posix" else []
+    if os.name == "posix" and secret_dirs:
+        bwrap_bin = shutil.which("bwrap")
+        if bwrap_bin and _bwrap_is_usable(bwrap_bin):
+            cwd_real = os.path.realpath(cwd)
+            home_real = os.path.realpath(effective_home)
+            if cwd_real == "/" or any(
+                cwd_real == sd or cwd_real.startswith(sd + "/") for sd in secret_dirs
+            ):
+                raise RuntimeError(
+                    "Refusing to bind-mount unsafe working directory in native sandbox."
+                )
+            cwd_bind_flag = "--ro-bind" if readonly_workdir else "--bind"
+            bwrap_argv = [
+                bwrap_bin,
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+            ]
+            for sd in secret_dirs:
+                bwrap_argv.extend(["--tmpfs", sd])
+            bwrap_argv.extend([cwd_bind_flag, cwd_real, cwd_real])
+            if (
+                home_real != cwd_real
+                and home_real != "/"
+                and not any(
+                    home_real == sd or home_real.startswith(sd + "/") for sd in secret_dirs
+                )
+            ):
+                bwrap_argv.extend(["--bind", home_real, home_real])
+            bwrap_argv.extend(["--chdir", cwd_real, "--die-with-parent", "--", *argv])
+            argv = bwrap_argv
     bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)
     return bounded_runner(
         argv,
         timeout_seconds=timeout_seconds,
         cwd=cwd,
-        env=_native_env(cmd[0], home_dir=home_dir or cwd),
+        env=_native_env(cmd[0], home_dir=effective_home),
     )
 
 
@@ -1392,6 +1868,7 @@ def _execute_python_sandbox(
                         _SANDBOX_RUNNER,
                         str(int(timeout_seconds) + 2),
                         str(_SANDBOX_MEMORY_BYTES),
+                        "1" if require_assertion else "0",
                     ],
                     timeout_seconds=timeout_seconds,
                     workdir=scratch,
@@ -1409,6 +1886,7 @@ def _execute_python_sandbox(
                         _SANDBOX_RUNNER,
                         str(int(timeout_seconds) + 2),
                         str(_SANDBOX_MEMORY_BYTES),
+                        "1" if require_assertion else "0",
                     ],
                     input_text=code,
                     timeout_seconds=timeout_seconds,

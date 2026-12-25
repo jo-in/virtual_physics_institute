@@ -50,14 +50,14 @@ What replaces the Compose services:
 | **Database** | SQLite is the default and writes to `/app/data`, which is not writable under an arbitrary UID or a read-only root filesystem. | Always set `DATABASE_URL` to PostgreSQL. Migrations run at startup under a PostgreSQL advisory lock, so concurrent pods are safe. |
 | **Verifier isolation** | `VPI_VERIFIER_MODE=remote` delegates verification to the standalone TLS-enabled `vpi-sandbox` service (`deploy/k8s/vpi-sandbox.yaml`). `VPI_VERIFIER_MODE=container` shells out to `docker`/`podman` and is deprecated. | Deploy `vpi-sandbox` with TLS (`VPI_VERIFIER_URL=https://vpi-sandbox.vpi.svc.cluster.local:8091`, `VPI_VERIFIER_CA_BUNDLE`, and `vpi-sandbox-token`). Keep `VPI_VERIFIER_MODE=subprocess` + `VPI_ALLOW_UNSAFE_SUBPROCESS_VERIFIER=1` as a break-glass fallback only. See section 3. |
 | **TLS** | The app speaks plain HTTP on 8090 and binds `0.0.0.0` inside the pod (documented exception in the `Dockerfile`). | Terminate TLS at the Route/Ingress; expose the app only through a `ClusterIP` Service and restrict who may reach it with a `NetworkPolicy`. |
-| **Client IP** | Rate limits and proxy-aware scheme detection key on the right-most `X-Forwarded-For` / `X-Forwarded-Proto` entry, honoured only when the peer matches `VPI_TRUSTED_PROXIES` (CIDR allowlist) or when `VPI_TRUST_PROXY_HEADERS=1` is set and the peer is in `VPI_FORWARDED_ALLOW_IPS`. | Set `VPI_TRUSTED_PROXIES` and `VPI_FORWARDED_ALLOW_IPS` to the router/ingress pods' address range, never `*` unless a `NetworkPolicy` guarantees only the router can connect. |
+| **Client IP** | Rate limits and proxy-aware scheme detection key on the right-most `X-Forwarded-For` / `X-Forwarded-Proto` entry; `backend/security.py` enforces `VPI_TRUSTED_PROXIES` (CIDR allowlist) while Uvicorn's `--proxy-headers` uses `VPI_FORWARDED_ALLOW_IPS`. | Set both `VPI_TRUSTED_PROXIES` and `VPI_FORWARDED_ALLOW_IPS` to the router/ingress pods' address range, never `*` unless a `NetworkPolicy` guarantees only the router can connect. |
 | **Cookies / HSTS** | `VPI_COOKIE_SECURE=true` forces `Secure` cookies and HSTS. | Required, because the pod itself only sees HTTP. |
 | **Temp files** | Each verification uses a scratch directory from `tempfile` (`/tmp`). | With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`. |
 | **Non-root user** | The image declares `USER vpi` by name. | OpenShift assigns a random UID, which works because the application files are world-readable. On Kubernetes, `runAsNonRoot` cannot verify a named user, so set a numeric `runAsUser`. |
 
 ### Base image
 
-The repository `Dockerfile` builds on `python:3.13-slim` from Docker Hub. For clusters that follow the Red Hat registry
+The repository `Dockerfile` builds on `python:3.11-slim` from Docker Hub (pinned by digest). For clusters that follow the Red Hat registry
 policy, rebuild both stages on a supported UBI 9 Python minimal image from `registry.redhat.io` (the application needs
 Python ≥ 3.11) and pin the result by digest. This guide does not change the `Dockerfile`; the rebuilt image has not been
 tested here.
@@ -116,6 +116,7 @@ data:
   VPI_TRUST_PROXY_HEADERS: "1"
   VPI_COOKIE_SECURE: "true"
   # Address range of the router / ingress pods (see section 6). Example only.
+  VPI_TRUSTED_PROXIES: "10.128.0.0/14"
   VPI_FORWARDED_ALLOW_IPS: "10.128.0.0/14"
   VPI_VERIFIER_MODE: "remote"
   VPI_VERIFIER_URL: "https://vpi-sandbox.vpi.svc.cluster.local:8091"
@@ -449,8 +450,7 @@ when the router uses host networking.
 ## 8. Optional: Scale-Out with Redis and External Workers
 
 Only adopt this if one API pod is not enough or you need runs to survive API restarts. It needs PostgreSQL, Redis, and an
-image built with the `scale` extra (the stock `Dockerfile` installs only `postgres` and `metrics`; add `--extra scale` to
-its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTURE.md) (ADR-15).
+image built with the `scale` extra (included by default in the stock `Dockerfile` via `--extra scale`). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTURE.md) (ADR-15).
 
 1. Provide Redis with authentication and TLS (a managed service, or an operator-managed instance from
    `registry.redhat.io`), and add `VPI_REDIS_URL=rediss://:<password>@<host>:6379/0` to `vpi-secrets`.
@@ -523,10 +523,10 @@ its `uv sync` line). Background and limits are in [`ARCHITECTURE.md`](ARCHITECTU
 
 Operational notes for this mode:
 
-* A job is moved to a Redis "processing" list while it runs and removed when the worker finishes it. The worker does not
-  requeue leftover jobs when it starts, and it does not handle `SIGTERM` gracefully, so a killed worker leaves its job in
-  `vpi:jobs:deliberation:processing` and its session lock expires after its TTL (300 s). Recover an interrupted session
-  by waiting for the lock to expire and calling `POST /api/sessions/{id}/resume?auto_run=true`.
+* A job is moved to a Redis "processing" list while it runs and removed when the worker finishes it. On startup the worker
+  calls `requeue_inflight(lock=lock)` to re-enqueue orphaned (unlocked) jobs from `vpi:jobs:deliberation:processing`, and handles `SIGTERM`
+  gracefully to finish or release its active job cleanly. If a pod is hard-killed (`SIGKILL`), its session lock expires
+  after its TTL (300 s) and you can also recover via `POST /api/sessions/{id}/resume?auto_run=true`.
 * Cancelling a session sets a Redis flag that the worker checks between phases, so cancellation takes effect at the next
   phase boundary.
 * Keep the pod count of API and workers consistent with the database connection limit (section 7).

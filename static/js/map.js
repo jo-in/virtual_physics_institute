@@ -69,7 +69,7 @@ export function renderSpatialAvatars() {
               <span class="dot" style="background:${escapeHtml(ag.profile.avatar_color)}"></span>
               ${escapeHtml(ag.profile.name)}
             </span>
-            <span class="badge">📍 ${formatZoneName(ag.current_zone)}</span>
+            <span class="badge">📍 ${escapeHtml(formatZoneName(ag.current_zone))}</span>
           </div>
           <div class="subtitle" style="margin-top:3px;">${escapeHtml(ag.status_text || "Standing by")}</div>
         </div>`

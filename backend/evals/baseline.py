@@ -20,6 +20,7 @@ from ..payloads import (
     coerce_payload,
     coerce_steps,
 )
+from ..provers.coupling import apply_verification_strength
 from ..schemas import LLMConfig, VerificationArtifact
 from ..verifier import run_verification_suite_async
 from .grader import grade_submission_async
@@ -103,11 +104,12 @@ async def run_single_model_baseline(
     """Execute a single-model baseline (1-shot, verify-repair, or budget-matched best-of-N)."""
     t0 = time.perf_counter()
     num_candidates = max(1, int(arm.baseline_candidates))
-    max_calls = (
+    requested_max_calls = (
         int(arm.baseline_max_calls)
         if arm.baseline_max_calls is not None
         else max(4, num_candidates * (arm.max_repair_retries + 2))
     )
+    max_calls = max(4, requested_max_calls)
     budget = BudgetGuard(
         agent_ids=["baseline"],
         max_calls_per_agent=max_calls,
@@ -148,7 +150,9 @@ async def run_single_model_baseline(
 
         effective_candidates = num_candidates if is_live else 1
         for cand_idx in range(1, effective_candidates + 1):
-            if not budget.can_spend("baseline", allow_reserve=True):
+            if budget.total_calls_used >= requested_max_calls or not budget.can_spend(
+                "baseline", allow_reserve=True
+            ):
                 break
             try:
                 call_res = await llm.call_agent_json_ex(
@@ -191,6 +195,7 @@ async def run_single_model_baseline(
                 "",
                 timeout_seconds=timeout_seconds,
             )
+            verification = apply_verification_strength(verification, ansatz_latex)
 
             if (
                 verification.status == "FAILED"
@@ -198,8 +203,10 @@ async def run_single_model_baseline(
                 and is_live
             ):
                 for attempt in range(1, arm.max_repair_retries + 1):
-                    if verification.status != "FAILED" or not budget.can_spend(
-                        "baseline", allow_reserve=True
+                    if (
+                        verification.status != "FAILED"
+                        or budget.total_calls_used >= requested_max_calls
+                        or not budget.can_spend("baseline", allow_reserve=True)
                     ):
                         break
                     repair_fallback = {
@@ -246,6 +253,7 @@ async def run_single_model_baseline(
                         repair_attempts=attempt,
                         patched_by="baseline",
                     )
+                    verification = apply_verification_strength(verification, ansatz_latex)
 
             candidates.append((payload, ansatz_latex, sympy_code, verification))
             prior_summaries.append(

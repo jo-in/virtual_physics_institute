@@ -23,6 +23,10 @@ from .prompts import NO_FORMAT_INSTRUCTION
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VALID_SPEC_CATEGORIES: frozenset[str] = frozenset(get_args(SpecCheckCategory))
+MAX_SPEC_CHECKS = 20
+MAX_SPEC_CHECK_CODE_CHARS = 8_000
+MAX_SPEC_EXPECTED_SYMBOLS = 24
+MAX_SPEC_CONVENTIONS = 20
 _ALLOWED_SYMBOL_ASSUMPTIONS: frozenset[str] = frozenset(
     {
         "positive=True",
@@ -122,6 +126,53 @@ class PhysicsConstraintSpec(BaseModel):
                 desc = f": {chk.description}" if chk.description else ""
                 lines.append(f"  - [{chk.category}] {chk.name} ({req_tag}){desc}")
         return "\n".join(lines)
+
+
+def validate_client_constraint_spec(raw: dict[str, Any]) -> PhysicsConstraintSpec:
+    """Strictly validate and bound a client-supplied Phase 0 PhysicsConstraintSpec."""
+    spec = PhysicsConstraintSpec.model_validate(raw)
+    if len(spec.title) > 240:
+        raise ValueError("constraint_spec.title exceeds 240 characters.")
+    if len(spec.target_quantity) > 500:
+        raise ValueError("constraint_spec.target_quantity exceeds 500 characters.")
+    if len(spec.authored_by) > 64:
+        raise ValueError("constraint_spec.authored_by exceeds 64 characters.")
+    if len(spec.conventions) > MAX_SPEC_CONVENTIONS:
+        raise ValueError(f"constraint_spec.conventions exceeds maximum of {MAX_SPEC_CONVENTIONS} entries.")
+    for k, v in spec.conventions.items():
+        if len(k) > 100 or len(v) > 500:
+            raise ValueError("constraint_spec.conventions key/value exceeds maximum length.")
+    if len(spec.expected_symbols) > MAX_SPEC_EXPECTED_SYMBOLS:
+        raise ValueError(
+            f"constraint_spec.expected_symbols exceeds maximum of {MAX_SPEC_EXPECTED_SYMBOLS} symbols."
+        )
+    for sym in spec.expected_symbols:
+        if len(sym) > 64 or not _is_safe_identifier(sym):
+            raise ValueError(f"Invalid expected symbol {sym!r} in constraint_spec.")
+    if len(spec.symbol_assumptions) > MAX_SPEC_EXPECTED_SYMBOLS:
+        raise ValueError(
+            f"constraint_spec.symbol_assumptions exceeds maximum of {MAX_SPEC_EXPECTED_SYMBOLS} entries."
+        )
+    spec.symbol_assumptions = {
+        sym: _sanitize_assumption(assump)
+        for sym, assump in spec.symbol_assumptions.items()
+        if len(sym) <= 64 and _is_safe_identifier(sym)
+    }
+    if len(spec.checks) > MAX_SPEC_CHECKS:
+        raise ValueError(f"constraint_spec.checks exceeds maximum of {MAX_SPEC_CHECKS} checks.")
+    for chk in spec.checks:
+        name = chk.name.strip()
+        if not name or len(name) > 120:
+            raise ValueError("Each constraint_spec check name must be 1..120 characters.")
+        if len(chk.description) > 1000:
+            raise ValueError(f"Check '{name}' description exceeds 1000 characters.")
+        code = chk.sympy_code.strip()
+        if not code or len(code) > MAX_SPEC_CHECK_CODE_CHARS:
+            raise ValueError(
+                f"Check '{name}' sympy_code must be 1..{MAX_SPEC_CHECK_CODE_CHARS} characters."
+            )
+        validate_verification_ast(code, require_assertion=True)
+    return spec
 
 
 class SpecEvaluationOutcome(BaseModel):
@@ -427,7 +478,21 @@ def evaluate_proposal_against_spec(
     preamble = _build_spec_preamble(spec)
 
     results: list[SpecCheckResult] = []
+    sandbox_unavailable = False
     for check in spec.checks:
+        if sandbox_unavailable:
+            results.append(
+                SpecCheckResult(
+                    name=check.name,
+                    category=check.category,
+                    required=check.required,
+                    passed=False,
+                    status="UNAVAILABLE",
+                    detail="Skipped after verifier sandbox became unavailable.",
+                    duration_ms=0.0,
+                )
+            )
+            continue
         combined = (
             stripped
             + "\n\n# --- FROZEN CONSTRAINT SPEC CHECK ---\n"
@@ -441,6 +506,8 @@ def evaluate_proposal_against_spec(
             require_assertion=True,
         )
         passed = prover_res.status == "VERIFIED"
+        if prover_res.status == "UNAVAILABLE":
+            sandbox_unavailable = True
         if passed:
             detail = prover_res.stdout.strip()[:500]
         else:

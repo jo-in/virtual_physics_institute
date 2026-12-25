@@ -129,7 +129,7 @@ Every `/api/*` route except the `/api/auth/*` endpoints requires a `Principal`; 
 
 ### Rate limiting
 
-Limiters key on the client address (`X-Forwarded-For` only from peers matching `VPI_TRUSTED_PROXIES`, or when `VPI_TRUST_PROXY_HEADERS=1`, using its right-most entry). Invalid `Authorization: Bearer` attempts are also throttled per IP via `VPI_BEARER_AUTH_FAILURES_PER_MINUTE` (default `20`). Without `VPI_REDIS_URL` counters are per process; with it they are shared across replicas. If the shared
+Limiters key on the client address (`X-Forwarded-For` only from peers matching `VPI_TRUSTED_PROXIES`, or when `VPI_TRUST_PROXY_HEADERS=1`, using its right-most entry). Invalid `Authorization: Bearer` attempts are throttled per IP via `VPI_BEARER_AUTH_FAILURES_PER_MINUTE` (default `20`), and lockout is checked *before* token validation (`ensure_not_limited_async`) so locked-out IPs receive `429` before candidate tokens are tested while clean IPs presenting valid tokens are never penalized. Without `VPI_REDIS_URL` counters are per process; with it they are shared across replicas. If the shared
 backend fails, the login and OIDC limiters answer `503` instead of falling back to per-process counters, while others
 (for example session creation) fall back and log a warning. `VPI_RATE_LIMIT_FAIL_MODE=closed|open` applies one
 behaviour to every limiter. The bundled nginx additionally limits `/api/auth/*` to 30 requests/min per address.

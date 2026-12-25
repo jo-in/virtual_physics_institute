@@ -228,12 +228,12 @@ export function buildAgentOverrideMatrix() {
           <span style="color:var(--text-muted);font-size:11px;">${escapeHtml(prof.role_title)}</span>
         </div>
         <div class="row-inline">
-          <select id="ovr-prov-${prof.agent_id}" data-agent="${prof.agent_id}" class="ovr-prov">
+          <select id="ovr-prov-${escapeHtml(prof.agent_id)}" data-agent="${escapeHtml(prof.agent_id)}" class="ovr-prov">
             ${providers.map((p) => `<option value="${p}">${p}</option>`).join("")}
           </select>
-          <input id="ovr-model-${prof.agent_id}" type="text" placeholder="model id" />
+          <input id="ovr-model-${escapeHtml(prof.agent_id)}" type="text" placeholder="model id" />
         </div>
-        <input id="ovr-base-${prof.agent_id}" type="url" class="ovr-base hidden" maxlength="512" placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" />
+        <input id="ovr-base-${escapeHtml(prof.agent_id)}" type="url" class="ovr-base hidden" maxlength="512" placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" />
         <input id="ovr-key-${escapeHtml(prof.agent_id)}" type="password" autocomplete="new-password" placeholder="Optional per-agent API key" />
       </div>`
     )
@@ -351,7 +351,7 @@ export function renderAgentRoster() {
         <span class="agent-name">
           <span class="dot" style="background:${escapeHtml(prof.avatar_color)}"></span>
           ${escapeHtml(prof.name)} ${prof.is_scholar ? '<span class="badge badge-scholar">PhD Wildcard</span>' : ""}
-          ${prof.is_default ? '<span class="badge" style="font-size:10px;opacity:0.8;">Default</span>' : '<span class="badge" style="font-size:10px;background:var(--accent-dim);color:var(--accent);">Custom</span>'}
+          ${prof.is_default ? '<span class="badge" style="font-size:10px;opacity:0.8;">Default</span>' : '<span class="badge" style="font-size:10px;background:var(--accent-soft);color:var(--accent);">Custom</span>'}
         </span>
         <div class="row-inline" style="gap:6px;align-items:center;">
           <strong>${ag.calls_used} / ${maxC} calls</strong>
@@ -360,7 +360,7 @@ export function renderAgentRoster() {
       </div>
       <div class="agent-meta">
         <span>${escapeHtml(prof.role_title)} · <em>${escapeHtml(String(prof.role || "proposer").replace("_", " "))}</em></span>
-        <span>📍 ${formatZoneName(ag.current_zone)}</span>
+        <span>📍 ${escapeHtml(formatZoneName(ag.current_zone))}</span>
       </div>
       <div class="subtitle" style="margin-top:2px;font-size:11px;">${escapeHtml(prof.specialty)}</div>
       <div style="margin-top:4px;">
@@ -537,13 +537,13 @@ export function renderProverPills(verif) {
     return verif.checks
       .map(
         (c) =>
-          `<span class="status-pill status-${c.status}" title="${escapeHtml(c.engine_used)}">${escapeHtml(
+          `<span class="status-pill status-${escapeHtml(c.status)}" title="${escapeHtml(c.engine_used)}">${escapeHtml(
             names[c.prover] || c.prover
           )}: ${escapeHtml(formatVerificationStatus(c.status, trust))}</span>`
       )
       .join("");
   }
-  return `<span class="status-pill status-${verif.status}">Suite: ${escapeHtml(
+  return `<span class="status-pill status-${escapeHtml(verif.status)}">Suite: ${escapeHtml(
     formatVerificationStatus(verif.status, trust)
   )}</span>`;
 }
@@ -888,7 +888,7 @@ export function renderProposals(winnerId = null) {
           .map(
             (c) => `
           <div class="critique-item ${c.is_scholar_interjection ? "scholar-idea" : ""} math-target">
-            <strong>${escapeHtml(c.reviewer_name)} [${c.severity} · Step ${c.target_step_number}]:</strong>
+            <strong>${escapeHtml(c.reviewer_name)} [${escapeHtml(c.severity)} · Step ${escapeHtml(c.target_step_number)}]:</strong>
             ${escapeHtml(c.objection)}
             ${c.suggested_fix_latex ? `<div style="margin-top:4px;">$$${escapeHtml(c.suggested_fix_latex)}$$</div>` : ""}
             ${c.rebuttal ? `<div style="margin-top:4px;color:var(--text-muted);"><em>Author Response:</em> ${escapeHtml(c.rebuttal)}</div>` : ""}
@@ -932,7 +932,7 @@ export function renderSympyConsole() {
           <div style="margin-top:6px;">
             <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:3px;">
               <span><strong>${escapeHtml(c.prover.toUpperCase())}</strong> via <code>${escapeHtml(c.engine_used)}</code> (${c.duration_ms} ms)</span>
-              <span class="status-pill status-${c.status}">${escapeHtml(formatVerificationStatus(c.status, trust))}</span>
+              <span class="status-pill status-${escapeHtml(c.status)}">${escapeHtml(formatVerificationStatus(c.status, trust))}</span>
             </div>
             <pre class="code-block">${escapeHtml(c.code)}\n# --- Output ---\n${escapeHtml(
             c.stdout || c.stderr || "(pending)"
@@ -945,7 +945,7 @@ export function renderSympyConsole() {
       <div style="margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--border);">
         <div style="display:flex;justify-content:space-between;margin-bottom:4px;font-size:12px;">
           <strong>${escapeHtml(p.proposal_id)} — ${escapeHtml(p.title)} (Total: ${p.verification.duration_ms} ms)</strong>
-          <span class="status-pill status-${p.verification.status}">Suite: ${escapeHtml(formatVerificationStatus(p.verification.status, trust))}</span>
+          <span class="status-pill status-${escapeHtml(p.verification.status)}">Suite: ${escapeHtml(formatVerificationStatus(p.verification.status, trust))}</span>
         </div>
         ${checkBlocks}
       </div>`;
@@ -978,7 +978,7 @@ export function renderLeaderboard(winnerId) {
           <tr>
             <td><strong>${escapeHtml(r.proposal_id)}</strong></td>
             <td>${escapeHtml(r.author_name)}</td>
-            <td><span class="status-pill status-${r.sympy_status}">${escapeHtml(formatVerificationStatus(r.sympy_status, trust))}</span></td>
+            <td><span class="status-pill status-${escapeHtml(r.sympy_status)}">${escapeHtml(formatVerificationStatus(r.sympy_status, trust))}</span></td>
             <td>${r.raw_average}</td>
             <td>${r.referee_penalty > 0 ? `-${r.referee_penalty}` : "0.0"}</td>
             <td><strong>${r.final_score}</strong></td>

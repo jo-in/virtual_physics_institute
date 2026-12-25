@@ -6,8 +6,10 @@ import json
 from typing import TYPE_CHECKING
 
 from ..mcts import compute_proposal_reward
+from ..provers.coupling import apply_verification_strength
 from ..schemas import ZoneId
 from .mcts_runner import _score_verified_branch, checkpoint_fallback_template
+from .phases import has_eligible_phase4_voters
 from .prompts import build_beam_expansion_prompt, build_halving_refinement_prompt
 
 if TYPE_CHECKING:
@@ -136,7 +138,7 @@ async def _expand_and_verify_candidate(
         0,
         None,
     )
-    child_prop.verification = verif
+    child_prop.verification = apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
     verif = child_prop.verification
 
@@ -149,6 +151,18 @@ async def _expand_and_verify_candidate(
             purpose=f"{purpose} Scoring",
             min_remaining=2,
         )
+    elif verif.status == "WARNING":
+        child_prop.pruned = False
+        child_prop.referee_gate_penalty = 1.0
+        scored = await _score_verified_branch(
+            session,
+            child_prop,
+            verif,
+            default_score=max(6.0, default_verified_score - 1.0),
+            purpose=f"{purpose} Scoring",
+            min_remaining=2,
+        )
+        child_prop.average_score = round(max(0.0, scored - 1.0), 2)
     elif verif.status == "UNAVAILABLE":
         child_prop.pruned = False
         child_prop.referee_gate_penalty = 0.0
@@ -192,6 +206,17 @@ async def _expand_and_verify_candidate(
     return child_prop
 
 
+def _allocate_unique_proposal_id(session: DeliberationSession, base_pid: str) -> str:
+    """Return a proposal ID not already used by `session.proposals` or `session.mcts.nodes`."""
+    existing_pids = {p.proposal_id for p in session.proposals}
+    candidate = base_pid
+    suffix = 2
+    while candidate in existing_pids or f"N-{candidate}" in session.mcts.nodes:
+        candidate = f"{base_pid}-r{suffix}"
+        suffix += 1
+    return candidate
+
+
 async def run_beam_search_batch(session: DeliberationSession) -> None:
     """Verifier-guided Beam Search: maintain top-k verified branches across depths."""
     beam_width = max(1, min(6, session.beam_width))
@@ -210,7 +235,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
     for depth_idx in range(1, beam_depths + 1):
         if not active_beam:
             break
-        if session.generation < session.max_generations or depth_idx == 1:
+        if session.generation < session.max_generations:
             session.generation += 1
 
         session._emit(
@@ -231,7 +256,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
             if not available:
                 break
             author_id = available[(slot_idx - 1) % len(available)]
-            pid = f"P-BEAM-D{depth_idx}-{slot_idx}"
+            pid = _allocate_unique_proposal_id(session, f"P-BEAM-D{depth_idx}-{slot_idx}")
             parent_nid = f"N-{parent_prop.proposal_id}"
             parent_node = session.mcts.nodes.get(parent_nid)
             bb_json = json.dumps(
@@ -313,7 +338,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
     if (
         session.llm.is_live_provider
         and created_total > 0
-        and any(session.budget.can_spend(aid, allow_reserve=False) for aid in session.agents)
+        and has_eligible_phase4_voters(session)
     ):
         await session._run_phase4_referee_gate_and_vote()
 
@@ -337,6 +362,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
     slots.sort(key=_proposal_search_rank, reverse=True)
 
     round_num = 0
+    created_total = 0
     while len(slots) > 1:
         round_num += 1
         if round_num == 1 and session.generation < session.max_generations:
@@ -346,6 +372,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
         fidelity = "sympy_dimensional_stress" if round_num == 1 else "deep_tri_prover_refinement"
 
         representatives: list[Proposal] = []
+        replaced_contenders: list[Proposal] = []
         for idx, contender in enumerate(slots, start=1):
             available = [
                 a for a in session.expander_ids() if session.budget.can_spend(a, allow_reserve=False)
@@ -364,7 +391,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 continue
 
             author_id = available[(idx - 1) % len(available)]
-            pid = f"P-SH-R{round_num}-{idx}"
+            pid = _allocate_unique_proposal_id(session, f"P-SH-R{round_num}-{idx}")
             parent_nid = f"N-{contender.proposal_id}"
             parent_node = session.mcts.nodes.get(parent_nid)
             bb_json = json.dumps(
@@ -402,17 +429,31 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 prior_score=0.90,
                 default_verified_score=default_score,
             )
-            if child is not None and not child.pruned and child.verification.status != "FAILED":
+            if child is not None:
+                created_total += 1
+            if (
+                child is not None
+                and not child.pruned
+                and child.verification.status != "FAILED"
+                and _proposal_search_rank(child) >= _proposal_search_rank(contender)
+            ):
                 representatives.append(child)
+                replaced_contenders.append(contender)
             else:
+                if child is not None and not child.pruned:
+                    _prune_proposal_and_node(session, child)
                 representatives.append(contender)
             await session._pause()
 
         ranked = sorted(representatives, key=_proposal_search_rank, reverse=True)
         survivors = ranked[:keep]
+        survivor_ids = {p.proposal_id for p in survivors}
         eliminated = ranked[keep:]
         for elim in eliminated:
             _prune_proposal_and_node(session, elim)
+        for old in replaced_contenders:
+            if old.proposal_id not in survivor_ids:
+                _prune_proposal_and_node(session, old)
 
         session._emit(
             "halving_round_completed",
@@ -442,6 +483,13 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 "eliminated_ids": [],
             },
         )
+
+    if (
+        session.llm.is_live_provider
+        and created_total > 0
+        and has_eligible_phase4_voters(session)
+    ):
+        await session._run_phase4_referee_gate_and_vote()
 
     session._search_batch_completed = True
     top_prop = (

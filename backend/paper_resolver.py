@@ -7,6 +7,7 @@ import html
 import json
 import re
 import socket
+import zlib
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
@@ -64,13 +65,17 @@ def validate_public_reference_url(url: str) -> str:
     return candidate
 
 
-async def _assert_public_host(host: str) -> None:
-    """Verify via DNS that `host` resolves exclusively to public IP addresses."""
+async def _assert_public_host(host: str) -> list[str]:
+    """Verify via DNS that `host` resolves exclusively to public IP addresses.
+
+    Returns the deduplicated list of validated public IP strings (or `[]` for literal public IPs)
+    so callers can pin TCP dialing via `_PinnedIPAsyncTransport` (`vpi_pinned_ip`).
+    """
     ip = _literal_ip(host)
     if ip is not None:
         if not _ip_is_public(ip):
             raise PaperResolutionError("Reference URL must not point to a private or loopback IP.")
-        return
+        return []
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
@@ -78,10 +83,84 @@ async def _assert_public_host(host: str) -> None:
         raise PaperResolutionError(f"Could not resolve host '{host}'.") from exc
     if not infos:
         raise PaperResolutionError(f"Could not resolve host '{host}'.")
+    validated_ips: list[str] = []
     for info in infos:
         resolved = _literal_ip(str(info[4][0]))
         if resolved is None or not _ip_is_public(resolved):
             raise PaperResolutionError("Reference URL resolves to a non-public IP address.")
+        ip_str = str(resolved)
+        if ip_str not in validated_ips:
+            validated_ips.append(ip_str)
+    return validated_ips
+
+
+async def _read_response_bounded(
+    resp: httpx.Response,
+    max_bytes: int,
+    *,
+    truncate: bool,
+) -> bytes:
+    """Stream an HTTP response body with a strict memory cap even under gzip/deflate Content-Encoding."""
+    if resp.is_stream_consumed:
+        data = resp.content
+        if len(data) > max_bytes:
+            if truncate:
+                return data[:max_bytes]
+            raise PaperResolutionError("Response body exceeds maximum allowed size.")
+        return data
+
+    enc = resp.headers.get("content-encoding", "").strip().lower()
+    buf = bytearray()
+    if enc in {"", "identity"}:
+        async for chunk in resp.aiter_raw():
+            if not chunk:
+                continue
+            remaining = max_bytes - len(buf)
+            if len(chunk) > remaining:
+                if truncate:
+                    buf.extend(chunk[:remaining])
+                    return bytes(buf)
+                raise PaperResolutionError("Response body exceeds maximum allowed size.")
+            buf.extend(chunk)
+            if truncate and len(buf) >= max_bytes:
+                return bytes(buf)
+        return bytes(buf)
+
+    if enc in {"gzip", "x-gzip", "deflate"}:
+        wbits = (zlib.MAX_WBITS | 32) if "gzip" in enc else zlib.MAX_WBITS
+        decompressor = zlib.decompressobj(wbits)
+        try:
+            async for chunk in resp.aiter_raw():
+                if not chunk:
+                    continue
+                remaining = max_bytes - len(buf)
+                limit = remaining if truncate else remaining + 1
+                if limit <= 0:
+                    if truncate:
+                        return bytes(buf)
+                    raise PaperResolutionError("Response body exceeds maximum allowed size.")
+                out = decompressor.decompress(chunk, limit)
+                buf.extend(out)
+                if len(buf) > max_bytes:
+                    raise PaperResolutionError("Response body exceeds maximum allowed size.")
+                if decompressor.unconsumed_tail:
+                    if truncate:
+                        return bytes(buf[:max_bytes])
+                    raise PaperResolutionError("Response body exceeds maximum allowed size.")
+                if truncate and len(buf) >= max_bytes:
+                    return bytes(buf[:max_bytes])
+            remaining = max_bytes - len(buf)
+            tail = decompressor.flush(remaining if truncate else remaining + 1)
+            buf.extend(tail)
+            if len(buf) > max_bytes:
+                if truncate:
+                    return bytes(buf[:max_bytes])
+                raise PaperResolutionError("Response body exceeds maximum allowed size.")
+        except zlib.error as exc:
+            raise PaperResolutionError("Failed to decompress HTTP response body.") from exc
+        return bytes(buf)
+
+    raise PaperResolutionError(f"Unsupported Content-Encoding: {enc!r}.")
 
 
 async def _safe_fetch(
@@ -92,38 +171,47 @@ async def _safe_fetch(
     timeout: float = 8.0,
     max_bytes: int = _MAX_FETCH_BYTES,
 ) -> tuple[str, str]:
-    """Fetch `url` while validating every redirect hop against SSRF rules and capping body size."""
+    """Fetch `url` while validating every redirect hop against SSRF rules and capping streamed body size."""
     client = http_client if http_client is not None else get_shared_http_client()
     current = validate_public_reference_url(url)
 
     for _ in range(_MAX_REDIRECTS + 1):
         host = (urlsplit(current).hostname or "").lower().rstrip(".")
-        await _assert_public_host(host)
+        pinned_ips = await _assert_public_host(host)
+        req_kwargs: dict[str, Any] = {
+            "headers": {
+                "User-Agent": _USER_AGENT,
+                "Accept": accept,
+                "Accept-Encoding": "identity",
+            },
+            "timeout": timeout,
+            "follow_redirects": False,
+        }
+        if pinned_ips and isinstance(client, httpx.AsyncClient):
+            req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
         try:
-            resp = await client.get(
-                current,
-                headers={"User-Agent": _USER_AGENT, "Accept": accept},
-                timeout=timeout,
-                follow_redirects=False,
-            )
+            async with client.stream("GET", current, **req_kwargs) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location", "").strip()
+                    if not location:
+                        raise PaperResolutionError("Redirect response lacked a Location header.")
+                    current = validate_public_reference_url(urljoin(current, location))
+                    continue
+
+                if resp.status_code >= 400:
+                    raise PaperResolutionError(f"Remote server returned HTTP {resp.status_code}.")
+
+                raw_bytes = await _read_response_bounded(resp, max_bytes, truncate=True)
+                encoding = resp.encoding or "utf-8"
+                try:
+                    decoded = raw_bytes.decode(encoding, errors="replace")
+                except LookupError:
+                    decoded = raw_bytes.decode("utf-8", errors="replace")
+                return decoded, current
+        except PaperResolutionError:
+            raise
         except httpx.HTTPError as exc:
             raise PaperResolutionError(f"Failed to fetch URL: {type(exc).__name__}.") from exc
-
-        if resp.status_code in {301, 302, 303, 307, 308}:
-            location = resp.headers.get("location", "").strip()
-            if not location:
-                raise PaperResolutionError("Redirect response lacked a Location header.")
-            current = validate_public_reference_url(urljoin(current, location))
-            continue
-
-        if resp.status_code >= 400:
-            raise PaperResolutionError(f"Remote server returned HTTP {resp.status_code}.")
-
-        raw = resp.content[: max_bytes + 1]
-        if len(raw) > max_bytes:
-            raw = raw[:max_bytes]
-        encoding = resp.encoding or "utf-8"
-        return raw.decode(encoding, errors="replace"), str(resp.url or current)
 
     raise PaperResolutionError("Too many redirects while resolving URL.")
 

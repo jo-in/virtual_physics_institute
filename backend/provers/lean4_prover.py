@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
@@ -26,14 +27,41 @@ from .sandbox import (
 _LEAN_CHEAT_TOKENS = re.compile(
     r"\b(sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
     r"ofReduceBool|ofReduceNat|trustCompiler|set_option|"
-    r"elab|elab_rules|run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
+    r"include_str|include_bin|"
+    r"elab|elab_rules|by_elab|command_elab|term_elab|tactic_elab|"
+    r"run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
     r"macro|macro_rules|notation|syntax|declare_syntax_cat)\b"
+    r"|@\[[^\]]*\b(?:builtin_)?init\b|\battribute\s+\[[^\]]*\b(?:builtin_)?init\b"
     r"|#eval|#exec|#print\s+axioms\b"
     r"|«|»"
-    r"|\bIO\s*\.|\bSystem\s*\.|\bLean\s*\.|\bopen\s+(?:IO|System|Lean)\b"
+    r"|\b(?:_root_\s*\.\s*)?(?:IO|System|Lean)\s*\.|\bopen\s+(?:_root_\s*\.\s*)?(?:IO|System|Lean)\b"
 )
 _LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
-_LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
+_LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_.']*)")
+_LEAN_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.']*)")
+_LEAN_END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$")
+
+
+def _extract_qualified_lean_decls(code: str) -> list[str]:
+    """Extract declared theorem/lemma names qualified by enclosing `namespace ... end` blocks."""
+    ns_stack: list[str] = []
+    decls: list[str] = []
+    for line in code.splitlines():
+        ns_m = _LEAN_NAMESPACE_RE.match(line)
+        if ns_m:
+            ns_stack.append(ns_m.group(1))
+            continue
+        end_m = _LEAN_END_RE.match(line)
+        if end_m and ns_stack:
+            target = end_m.group(1)
+            if target is None or ns_stack[-1] == target:
+                ns_stack.pop()
+            continue
+        for decl_m in _LEAN_DECL_NAME_RE.finditer(line):
+            name = decl_m.group(1)
+            full_name = ".".join([*ns_stack, name]) if ns_stack else name
+            decls.append(full_name)
+    return decls
 _LEAN_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
 _LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
 
@@ -173,6 +201,12 @@ def _lean_expr_to_sympy(expr: str) -> str:
     s = re.sub(r"\bReal\.sqrt\b", "sp.sqrt", s)
     s = s.replace("^", "**")
     s = re.sub(r"(?<![A-Za-z0-9_.])(\d+)(?![A-Za-z0-9_.])", r"sp.Integer(\1)", s)
+    try:
+        ast.parse(s, mode="eval")
+    except SyntaxError as exc:
+        raise UnsafeVerificationCodeError(
+            f"Invalid Lean 4 expression syntax after transpilation: {exc}"
+        ) from exc
     return s
 
 
@@ -316,7 +350,20 @@ def run_lean4_verification(
             duration_ms=round(elapsed_ms, 2),
         )
 
-    if get_verifier_mode() == "remote":
+    try:
+        mode = get_verifier_mode()
+    except RuntimeError as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return ProverCheckResult(
+            prover="lean4",
+            engine_used="lean4-soundness-gate",
+            code=lean_code,
+            status="FAILED",
+            stdout="",
+            stderr=f"Lean 4 Configuration Error: {exc}",
+            duration_ms=round(elapsed_ms, 2),
+        )
+    if mode == "remote":
         from .remote_client import run_remote_verification
 
         return run_remote_verification(
@@ -329,7 +376,16 @@ def run_lean4_verification(
     resolver = resolve_verifier_hook("_resolve_lean4_binary", _resolve_lean4_binary)
     lean_bin, lake_bin = resolver()
     physlean_dir = os.environ.get("PHYSLEAN_PROJECT_DIR", "")
-    has_physlean_project = bool(physlean_dir and Path(physlean_dir).is_dir() and lake_bin)
+    physlean_path = Path(physlean_dir) if physlean_dir else None
+    has_physlean_project = bool(
+        physlean_path is not None
+        and physlean_path.is_dir()
+        and (
+            (physlean_path / "lakefile.lean").is_file()
+            or (physlean_path / "lakefile.toml").is_file()
+        )
+        and lake_bin
+    )
 
     if lean_bin:
         code_to_run = stripped
@@ -339,7 +395,7 @@ def run_lean4_verification(
                 for ln in stripped.splitlines()
                 if not ln.strip().startswith(("import PhysLean", "import Mathlib"))
             )
-        declared_theorems = _LEAN_DECL_NAME_RE.findall(code_to_run)
+        declared_theorems = _extract_qualified_lean_decls(code_to_run)
         axiom_checks = "\n".join(f"#print axioms {thm}" for thm in declared_theorems)
         if axiom_checks:
             code_to_run = f"{code_to_run.rstrip()}\n\n{axiom_checks}\n"
@@ -450,10 +506,13 @@ def run_lean4_verification(
             duration_ms=round(elapsed_ms, 2),
         )
 
-    return _execute_python_sandbox(
+    res = _execute_python_sandbox(
         code=kernel_py,
         prover="lean4",
         engine_used="lean4-equational-kernel",
         display_code=lean_code,
         timeout_seconds=min(timeout_seconds, 5.0),
     )
+    if res.status == "VERIFIED":
+        return res.model_copy(update={"status": "WARNING"})
+    return res

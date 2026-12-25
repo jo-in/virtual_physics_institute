@@ -29,7 +29,15 @@ _AIZA_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")
 _DSN_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:)[^@\s/]+(@)")
 _JSON_SECRET_RE = re.compile(
-    r'("(?:api_key|token|secret|password|authorization)"\s*:\s*")[^"]+(")',
+    r"""(["'][A-Za-z0-9_-]*(?:api_key|token|secret|password|authorization)["']\s*:\s*["'])[^"']+(["'])""",
+    re.IGNORECASE,
+)
+_HEADER_SECRET_RE = re.compile(
+    r"""(["']?(?:x-api-key|x-goog-api-key|x-sandbox-token)["']?\s*[:=]\s*["']?)[^\s"',}]+""",
+    re.IGNORECASE,
+)
+_COOKIE_SECRET_RE = re.compile(
+    r"\b((?:vpi_session|vpi_oidc_bind)=)[^\s;\"']+",
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
@@ -70,7 +78,7 @@ def bind_session_id(session_id: str) -> Iterator[None]:
 
 
 def redact_text(text: str) -> str:
-    """Scrub API keys, Bearer/Basic/JWT tokens, DSN passwords, JSON secrets, and query-param secrets."""
+    """Scrub API keys, Bearer/Basic/JWT tokens, DSN passwords, JSON/header/cookie secrets, and query-param secrets."""
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", text)
     cleaned = _BASIC_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _SK_KEY_RE.sub("sk-[REDACTED]", cleaned)
@@ -78,15 +86,32 @@ def redact_text(text: str) -> str:
     cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
     cleaned = _DSN_CRED_RE.sub(r"\1[REDACTED]\2", cleaned)
     cleaned = _JSON_SECRET_RE.sub(r"\1[REDACTED]\2", cleaned)
+    cleaned = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _COOKIE_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     return _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
 
 
 class _RedactingFilter(logging.Filter):
-    """Filter scrubbing secrets from record messages and extras before propagation/formatting."""
+    """Filter scrubbing secrets from record messages, args, and extras before propagation/formatting."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = redact_text(record.msg)
+        try:
+            formatted = record.getMessage()
+        except Exception:  # noqa: BLE001
+            if isinstance(record.msg, str):
+                record.msg = redact_text(record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_text(arg) if isinstance(arg, str) else arg for arg in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (redact_text(v) if isinstance(v, str) else v)
+                    for k, v in record.args.items()
+                }
+        else:
+            record.msg = redact_text(formatted)
+            record.args = None
         for key in list(record.__dict__.keys()):
             if key in _STANDARD_RECORD_ATTRS:
                 continue
@@ -132,6 +157,11 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+def _escape_log_newlines(text: str) -> str:
+    """Escape CR/LF so untrusted values cannot forge fake lines in plain-text logs."""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 class TextLogFormatter(logging.Formatter):
     """Human-readable log formatter carrying correlation context and redacted secrets."""
 
@@ -141,17 +171,21 @@ class TextLogFormatter(logging.Formatter):
         sess_id = getattr(record, "session_id", None) or session_id_var.get()
         ctx_parts: list[str] = []
         if req_id:
-            ctx_parts.append(f"req={req_id}")
+            ctx_parts.append(f"req={_escape_log_newlines(str(req_id))}")
         if sess_id:
-            ctx_parts.append(f"sess={sess_id}")
+            ctx_parts.append(f"sess={_escape_log_newlines(str(sess_id))}")
         ctx = f" [{' '.join(ctx_parts)}]" if ctx_parts else ""
         extras = _extract_safe_extras(record)
         extra_str = ""
         if extras:
-            extra_str = " | " + " ".join(f"{k}={v}" for k, v in extras.items())
-        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {redact_text(record.getMessage())}{extra_str}"
+            extra_str = " | " + " ".join(
+                f"{_escape_log_newlines(str(k))}={_escape_log_newlines(str(v))}"
+                for k, v in extras.items()
+            )
+        msg = _escape_log_newlines(redact_text(record.getMessage()))
+        line = f"[{ts}] {record.levelname} {record.name}{ctx}: {msg}{extra_str}"
         if record.exc_info:
-            line += "\n" + redact_text(self.formatException(record.exc_info))
+            line += "\n" + redact_text(self.formatException(record.exc_info)).replace("\r", "\\r")
         return line
 
 
@@ -189,6 +223,7 @@ def configure_logging(*, force: bool = False) -> logging.Logger:
             pkg_logger.removeHandler(handler)
 
     handler = logging.StreamHandler()
+    handler.addFilter(_RedactingFilter())
     fmt = _resolved_log_format()
     handler.setFormatter(JsonLogFormatter() if fmt == "json" else TextLogFormatter())
     pkg_logger.addHandler(handler)

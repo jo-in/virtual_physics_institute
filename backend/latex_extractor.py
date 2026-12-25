@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import bz2
 import gzip
 import io
+import lzma
 import re
 import tarfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -20,12 +23,14 @@ from .paper_resolver import (
     _USER_AGENT,
     PaperResolutionError,
     _assert_public_host,
+    _read_response_bounded,
     validate_public_reference_url,
 )
 
 MAX_ARCHIVE_BYTES = 5 * 1024 * 1024
 MAX_DECOMPRESSED_TEX_BYTES = 2 * 1024 * 1024
 MAX_TEX_FILES = 64
+MAX_TAR_MEMBERS = 1000
 
 _READ_CHUNK_BYTES = 64 * 1024
 _MAX_EQUATIONS = 60
@@ -143,6 +148,34 @@ def _is_unsafe_member_path(name: str) -> bool:
     return False
 
 
+class _BoundedReadStream:
+    """Streaming reader wrapper that aborts decompression once cumulative bytes exceed `max_bytes`."""
+
+    def __init__(self, inner: Any, max_bytes: int) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._read_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._inner.read(size)
+        if data:
+            self._read_bytes += len(data)
+            if self._read_bytes > self._max_bytes:
+                raise LatexExtractionError("Archive exceeds maximum decompressed TeX size.")
+        return bytes(data)
+
+
+def _open_decompressed_stream(raw: bytes) -> Any:
+    """Return a lazy decompressor stream matching `raw`'s compression magic bytes."""
+    if raw[:2] == b"\x1f\x8b":
+        return gzip.GzipFile(fileobj=io.BytesIO(raw))
+    if raw[:3] == b"BZh":
+        return bz2.BZ2File(io.BytesIO(raw))
+    if raw[:6] == b"\xfd7zXZ\x00":
+        return lzma.LZMAFile(io.BytesIO(raw))
+    return io.BytesIO(raw)
+
+
 def _read_stream_bounded(stream: Any, remaining_bytes: int) -> bytes:
     chunks: list[bytes] = []
     total = 0
@@ -169,32 +202,39 @@ def extract_tex_from_archive_bytes(
     if len(raw) > max_archive_bytes:
         raise LatexExtractionError("Archive exceeds maximum allowed size.")
 
-    # 1. Try tar / tar.gz / tar.bz2 / tar.xz strictly in-memory via extractfile().
+    # 1. Try tar / tar.gz / tar.bz2 / tar.xz strictly in-memory via streaming mode ("r|") and extractfile().
     tar_opened = False
     tex_entries: list[tuple[str, str]] = []
+    max_tar_stream_bytes = max(max_decompressed_bytes * 4, 32_768)
     try:
-        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tar:
-            tar_opened = True
-            total_decompressed = 0
-            for member in tar.getmembers():
-                if not member.isfile():
-                    continue
-                if _is_unsafe_member_path(member.name):
-                    continue
-                if not member.name.lower().endswith(".tex"):
-                    continue
-                if len(tex_entries) >= MAX_TEX_FILES:
-                    break
-                extracted = tar.extractfile(member)
-                if extracted is None:
-                    continue
-                remaining = max_decompressed_bytes - total_decompressed
-                data = _read_stream_bounded(extracted, remaining)
-                total_decompressed += len(data)
-                tex_entries.append((member.name, data.decode("utf-8", errors="replace")))
+        with _open_decompressed_stream(raw) as decomp:
+            bounded: Any = _BoundedReadStream(decomp, max_tar_stream_bytes)
+            with tarfile.open(fileobj=bounded, mode="r|") as tar:
+                tar_opened = True
+                total_decompressed = 0
+                member_count = 0
+                for member in tar:
+                    member_count += 1
+                    if member_count > MAX_TAR_MEMBERS:
+                        raise LatexExtractionError("Archive exceeds maximum entry count.")
+                    if not member.isfile():
+                        continue
+                    if _is_unsafe_member_path(member.name):
+                        continue
+                    if not member.name.lower().endswith(".tex"):
+                        continue
+                    if len(tex_entries) >= MAX_TEX_FILES:
+                        break
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        continue
+                    remaining = max_decompressed_bytes - total_decompressed
+                    data = _read_stream_bounded(extracted, remaining)
+                    total_decompressed += len(data)
+                    tex_entries.append((member.name, data.decode("utf-8", errors="replace")))
     except LatexExtractionError:
         raise
-    except (tarfile.TarError, EOFError, OSError):
+    except (tarfile.TarError, EOFError, OSError, lzma.LZMAError, zlib.error):
         tar_opened = False
 
     if tar_opened:
@@ -218,7 +258,7 @@ def extract_tex_from_archive_bytes(
                 decompressed = _read_stream_bounded(gz, max_decompressed_bytes)
         except LatexExtractionError:
             raise
-        except (OSError, EOFError) as exc:
+        except (OSError, EOFError, zlib.error) as exc:
             raise LatexExtractionError("Failed to decompress gzip TeX payload.") from exc
         text = decompressed.decode("utf-8", errors="replace")
         if not text.strip():
@@ -465,44 +505,49 @@ async def _safe_fetch_bytes(
     for _ in range(_MAX_REDIRECTS + 1):
         host = (urlsplit(current).hostname or "").lower().rstrip(".")
         try:
-            await _assert_public_host(host)
+            pinned_ips = await _assert_public_host(host)
         except PaperResolutionError as exc:
             raise LatexExtractionError(str(exc)) from exc
 
+        req_kwargs: dict[str, Any] = {
+            "headers": {
+                "User-Agent": _USER_AGENT,
+                "Accept": "application/x-eprint-tar, application/gzip, application/x-tex, */*",
+                "Accept-Encoding": "identity",
+            },
+            "timeout": timeout,
+            "follow_redirects": False,
+        }
+        if pinned_ips and isinstance(client, httpx.AsyncClient):
+            req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
+
         try:
-            resp = await client.get(
-                current,
-                headers={
-                    "User-Agent": _USER_AGENT,
-                    "Accept": "application/x-eprint-tar, application/gzip, application/x-tex, */*",
-                },
-                timeout=timeout,
-                follow_redirects=False,
-            )
+            async with client.stream("GET", current, **req_kwargs) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location", "").strip()
+                    if not location:
+                        raise LatexExtractionError("Redirect response lacked a Location header.")
+                    try:
+                        current = validate_public_reference_url(urljoin(current, location))
+                    except PaperResolutionError as exc:
+                        raise LatexExtractionError(str(exc)) from exc
+                    continue
+
+                if resp.status_code >= 400:
+                    raise LatexExtractionError(f"arXiv source server returned HTTP {resp.status_code}.")
+
+                content_length = resp.headers.get("content-length", "").strip()
+                if content_length.isdigit() and int(content_length) > max_bytes:
+                    raise LatexExtractionError("Archive exceeds maximum allowed size.")
+
+                try:
+                    return await _read_response_bounded(resp, max_bytes, truncate=False)
+                except PaperResolutionError as exc:
+                    raise LatexExtractionError("Archive exceeds maximum allowed size.") from exc
+        except LatexExtractionError:
+            raise
         except httpx.HTTPError as exc:
             raise LatexExtractionError(f"Failed to fetch arXiv source: {type(exc).__name__}.") from exc
-
-        if resp.status_code in {301, 302, 303, 307, 308}:
-            location = resp.headers.get("location", "").strip()
-            if not location:
-                raise LatexExtractionError("Redirect response lacked a Location header.")
-            try:
-                current = validate_public_reference_url(urljoin(current, location))
-            except PaperResolutionError as exc:
-                raise LatexExtractionError(str(exc)) from exc
-            continue
-
-        if resp.status_code >= 400:
-            raise LatexExtractionError(f"arXiv source server returned HTTP {resp.status_code}.")
-
-        content_length = resp.headers.get("content-length", "").strip()
-        if content_length.isdigit() and int(content_length) > max_bytes:
-            raise LatexExtractionError("Archive exceeds maximum allowed size.")
-
-        payload = resp.content
-        if len(payload) > max_bytes:
-            raise LatexExtractionError("Archive exceeds maximum allowed size.")
-        return payload
 
     raise LatexExtractionError("Too many redirects while fetching arXiv source.")
 

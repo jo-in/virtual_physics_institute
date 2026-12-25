@@ -554,7 +554,7 @@ function bindControls() {
   const reportContainer = document.getElementById("report-container");
   if (reportContainer) {
     reportContainer.addEventListener("click", async (e) => {
-      const resumeBtn = e.target.closest("[data-resume-session]");
+      const resumeBtn = e.target.closest("[data-resume-active-session]");
       if (resumeBtn) {
         await resumeActiveSession();
         return;
@@ -710,11 +710,6 @@ async function testLLMConnection() {
 }
 
 async function startNewSession() {
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
-  }
-
   const projectId = state.activeProjectId;
   if (!projectId) {
     window.alert("Select or create a project first.");
@@ -744,54 +739,69 @@ async function startNewSession() {
   const decorrelationPreset = document.getElementById("decorrelation-select").value;
   const agentOverrides = collectAgentOverridesFromMatrix(decorrelationPreset);
 
-  resetSessionUI(budgetPerAgent);
-  state.enablePhase0Spec = enablePhase0Spec;
+  const startBtn = document.getElementById("start-btn");
+  if (startBtn) startBtn.disabled = true;
+  try {
+    const resp = await fetch("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        problem,
+        scenario_key: scenarioKey,
+        project_id: projectId,
+        budget_per_agent: budgetPerAgent,
+        max_generations: maxGenerations,
+        search_mode: searchMode,
+        mcts_rollouts: mctsRollouts,
+        beam_width: beamWidth,
+        budget_policy: budgetPolicy,
+        derivation_mode: derivationMode,
+        max_scratchpad_turns: maxScratchpadTurns,
+        enable_phase0_spec: enablePhase0Spec,
+        enable_triangulation: enableTriangulation,
+        skip_ste100: skipSte100,
+        auto_run: autoRun,
+        llm_config: { provider, model, base_url: baseUrl, api_key: apiKey },
+        decorrelation_preset: decorrelationPreset,
+        agent_llm_overrides: agentOverrides,
+      }),
+    });
 
-  const resp = await fetch("/api/sessions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      problem,
-      scenario_key: scenarioKey,
-      project_id: projectId,
-      budget_per_agent: budgetPerAgent,
-      max_generations: maxGenerations,
-      search_mode: searchMode,
-      mcts_rollouts: mctsRollouts,
-      beam_width: beamWidth,
-      budget_policy: budgetPolicy,
-      derivation_mode: derivationMode,
-      max_scratchpad_turns: maxScratchpadTurns,
-      enable_phase0_spec: enablePhase0Spec,
-      enable_triangulation: enableTriangulation,
-      skip_ste100: skipSte100,
-      auto_run: autoRun,
-      llm_config: { provider, model, base_url: baseUrl, api_key: apiKey },
-      decorrelation_preset: decorrelationPreset,
-      agent_llm_overrides: agentOverrides,
-    }),
-  });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+        else if (Array.isArray(err.detail)) detail = err.detail.map((d) => d.msg).join("; ");
+      } catch (_) {}
+      appendFeedItem("Session launch failed", detail, false);
+      setLaunchError(`Session launch failed: ${detail}`);
+      window.alert(`Session launch failed: ${detail}`);
+      return;
+    }
 
-  if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const err = await resp.json();
-      if (typeof err.detail === "string") detail = err.detail;
-      else if (Array.isArray(err.detail)) detail = err.detail.map((d) => d.msg).join("; ");
-    } catch (_) {}
+    const snap = await resp.json();
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    resetSessionUI(budgetPerAgent);
+    state.enablePhase0Spec = enablePhase0Spec;
+    hydrateUIFromSnapshot(snap, autoRun);
+    await refreshSavedSessionsList();
+    if (snap.phase !== "completed" && !snap.failure_reason) {
+      connectSSE(state.sessionId, snap.last_event_seq || 0);
+    }
+
+    if (autoRun && state.activeModal === "launch") {
+      closeModal();
+    }
+  } catch (err) {
+    const detail = err?.message || "Network error while launching session.";
     appendFeedItem("Session launch failed", detail, false);
     setLaunchError(`Session launch failed: ${detail}`);
-    window.alert(`Session launch failed: ${detail}`);
-    return;
-  }
-
-  const snap = await resp.json();
-  hydrateUIFromSnapshot(snap, autoRun);
-  await refreshSavedSessionsList();
-  connectSSE(state.sessionId);
-
-  if (autoRun && state.activeModal === "launch") {
-    closeModal();
+  } finally {
+    if (startBtn) startBtn.disabled = false;
   }
 }
 
@@ -843,63 +853,98 @@ async function cancelActiveSession() {
   if (!state.sessionId) return;
   const cancelBtn = document.getElementById("cancel-btn");
   if (cancelBtn) cancelBtn.disabled = true;
-  const resp = await fetch(`/api/sessions/${state.sessionId}/cancel`, { method: "POST" });
-  if (!resp.ok) {
+  try {
+    const resp = await fetch(`/api/sessions/${state.sessionId}/cancel`, { method: "POST" });
+    if (!resp.ok) {
+      if (cancelBtn) cancelBtn.disabled = false;
+      appendFeedItem("Cancel request failed", `HTTP ${resp.status}`, false);
+      return;
+    }
+    const data = await resp.json();
+    setCancelButtonState(false);
+    updatePhaseStepper(data.session ? data.session.phase : state.phase, { running: false });
+    const stepBtn = document.getElementById("step-btn");
+    if (stepBtn && data.session && data.session.phase !== "completed") {
+      stepBtn.disabled = false;
+    }
+    await refreshSavedSessionsList();
+  } catch (err) {
     if (cancelBtn) cancelBtn.disabled = false;
-    appendFeedItem("Cancel request failed", `HTTP ${resp.status}`, false);
-    return;
+    appendFeedItem("Cancel request failed", err?.message || "Network error", false);
   }
-  const data = await resp.json();
-  setCancelButtonState(false);
-  updatePhaseStepper(data.session ? data.session.phase : state.phase, { running: false });
-  const stepBtn = document.getElementById("step-btn");
-  if (stepBtn && data.session && data.session.phase !== "completed") {
-    stepBtn.disabled = false;
-  }
-  await refreshSavedSessionsList();
 }
 
 async function stepNextPhase() {
   if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
   const btn = document.getElementById("step-btn");
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   setLaunchError(null);
   if (state.phase !== "idle") {
     updatePhaseStepper(state.phase, { running: true, failedPhase: null });
   }
-  const resp = await fetch(`/api/sessions/${state.sessionId}/advance`, { method: "POST" });
-  if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const err = await resp.json();
-      if (typeof err.detail === "string") detail = err.detail;
-    } catch (_) {}
+  try {
+    const resp = await fetch(`/api/sessions/${targetSessionId}/advance`, { method: "POST" });
+    if (state.sessionId !== targetSessionId) return;
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      if (state.sessionId !== targetSessionId) return;
+      appendFeedItem("Cannot advance phase manually", detail, false);
+      setLaunchError(`Phase advance failed: ${detail}`);
+      updateLiveTicker(`Phase advance failed: ${detail}`);
+      updatePhaseStepper(state.phase, { running: false });
+      markTileUnread("seminar");
+      if (btn && resp.status !== 409) btn.disabled = false;
+      return;
+    }
+    const snap = await resp.json();
+    if (state.sessionId !== targetSessionId) return;
+    hydrateUIFromSnapshot(snap, false);
+    if (
+      snap.phase !== "completed" &&
+      !snap.failure_reason &&
+      (!state.eventSource || state.eventSource.readyState === EventSource.CLOSED)
+    ) {
+      connectSSE(state.sessionId, Math.max(snap.last_event_seq || 0, state.lastEventSeq || 0));
+    }
+  } catch (err) {
+    if (state.sessionId !== targetSessionId) return;
+    const detail = err?.message || "Network error";
     appendFeedItem("Cannot advance phase manually", detail, false);
     setLaunchError(`Phase advance failed: ${detail}`);
-    updateLiveTicker(`Phase advance failed: ${detail}`);
     updatePhaseStepper(state.phase, { running: false });
-    markTileUnread("seminar");
-    if (resp.status !== 409) btn.disabled = false;
-    return;
-  }
-  const snap = await resp.json();
-  updatePhaseStepper(snap.phase, { running: false, failedPhase: null });
-  if (snap.phase !== "completed") {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
 async function sendDirective() {
   if (!state.sessionId) return;
   const input = document.getElementById("directive-input");
+  const btn = document.getElementById("directive-btn");
   const val = input.value.trim();
   if (!val) return;
   input.value = "";
-  await fetch(`/api/sessions/${state.sessionId}/directive`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ directive: val }),
-  });
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/sessions/${state.sessionId}/directive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ directive: val }),
+    });
+    if (!resp.ok) {
+      input.value = val;
+      appendFeedItem("Directive failed", `HTTP ${resp.status}`, false);
+    }
+  } catch (err) {
+    input.value = val;
+    appendFeedItem("Directive failed", err?.message || "Network error", false);
+  } finally {
+    if (btn && state.sessionId) btn.disabled = false;
+  }
 }
 
 async function approveConstraintSpec(btn) {
@@ -928,6 +973,7 @@ async function approveConstraintSpec(btn) {
 }
 
 function hydrateUIFromSnapshot(snap, autoRun = false) {
+  const isSameSession = state.sessionId === snap.session_id;
   state.sessionId = snap.session_id;
   state.phase = snap.phase;
   state.generation = snap.generation;
@@ -938,7 +984,9 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.arxivFetchError = snap.arxiv_fetch_error || null;
   state.critiques = snap.critiques || [];
   state.auditFlags = snap.audit_flags || [];
-  state.lastEventSeq = Number(snap.last_event_seq || 0);
+  state.lastEventSeq = isSameSession
+    ? Math.max(state.lastEventSeq || 0, Number(snap.last_event_seq || 0))
+    : Number(snap.last_event_seq || 0);
   state.proposals = {};
   (snap.proposals || []).forEach((p) => {
     state.proposals[p.proposal_id] = p;
@@ -947,9 +995,10 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
     .filter((p) => p.average_score || p.pruned)
     .map((p) => ({
       proposal_id: p.proposal_id,
+      title: p.title || "",
       author_name: p.author_name,
       sympy_status: p.verification?.status || "PENDING",
-      raw_average: p.average_score || 0,
+      raw_average: Number(((p.average_score || 0) + (p.referee_gate_penalty || 0)).toFixed(2)),
       referee_penalty: p.referee_gate_penalty || 0,
       final_score: p.average_score || 0,
       pruned: Boolean(p.pruned),
@@ -962,7 +1011,9 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   state.constraintSpec = snap.constraint_spec || null;
   state.triangulationSummary = snap.triangulation_summary || null;
   state.lemmaGraph = snap.lemma_graph || null;
-  state.scratchpadSteps = [];
+  if (!isSameSession) {
+    state.scratchpadSteps = [];
+  }
   state.mctsTree = snap.mcts_tree || { total_nodes: 0, nodes: [], best_node_id: null };
   state.report = snap.report || null;
   state.isSimulated = Boolean(snap.is_simulated);
@@ -1097,19 +1148,38 @@ async function compilePartialReport() {
 
 async function resumeSessionById(sid) {
   if (!sid) return;
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
-  }
   const autorunEl = document.getElementById("autorun-toggle");
   const autoRun = autorunEl ? autorunEl.checked : false;
-  const resp = await fetch(`/api/sessions/${sid}/resume?auto_run=${autoRun}`, { method: "POST" });
-  if (!resp.ok) return;
-  const snap = await resp.json();
-  resetSessionUI(snap.budget_per_agent);
-  hydrateUIFromSnapshot(snap, autoRun);
-  connectSSE(sid, snap.last_event_seq || 0);
-  closeModal();
+  try {
+    const resp = await fetch(`/api/sessions/${encodeURIComponent(sid)}/resume?auto_run=${autoRun}`, {
+      method: "POST",
+    });
+    if (!resp.ok) {
+      let detail = `Resume failed (HTTP ${resp.status})`;
+      try {
+        const err = await resp.json();
+        if (err && typeof err.detail === "string") detail = err.detail;
+      } catch (_) {}
+      setLaunchError(detail);
+      appendFeedItem("Resume session failed", detail, false);
+      return;
+    }
+    const snap = await resp.json();
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    resetSessionUI(snap.budget_per_agent);
+    hydrateUIFromSnapshot(snap, autoRun);
+    if (snap.phase !== "completed" && !snap.failure_reason) {
+      connectSSE(sid, snap.last_event_seq || 0);
+    }
+    closeModal();
+  } catch (err) {
+    const detail = err?.message || "Network error while resuming session.";
+    setLaunchError(detail);
+    appendFeedItem("Resume session failed", detail, false);
+  }
 }
 
 function updateAllTilePreviews() {
@@ -1321,7 +1391,9 @@ async function loadLatestSessionForActiveProject(seq) {
   if (seq !== switchSeq) return;
   resetSessionUI(snap.budget_per_agent);
   hydrateUIFromSnapshot(snap, false);
-  connectSSE(latest.session_id);
+  if (snap.phase !== "completed" && !snap.failure_reason) {
+    connectSSE(latest.session_id, snap.last_event_seq || 0);
+  }
 }
 
 function closeNewProjectForm() {

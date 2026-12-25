@@ -124,14 +124,19 @@ def run_verification_suite(
         record_prover_run(chk.prover, chk.status, chk.duration_ms / 1000.0)
 
     total_ms = round(sum(c.duration_ms for c in checks), 2)
+    extra_warnings: list[str] = []
     if any(c.status == "FAILED" for c in checks):
         overall: VerificationStatus = "FAILED"
     elif any(c.status == "UNAVAILABLE" for c in checks):
         overall = "UNAVAILABLE"
-    elif any(c.status == "WARNING" for c in checks):
+    elif any(c.status == "WARNING" and c.engine_used != "lean4-equational-kernel" for c in checks):
         overall = "WARNING"
     else:
         overall = "VERIFIED"
+        if any(c.status == "WARNING" and c.engine_used == "lean4-equational-kernel" for c in checks):
+            extra_warnings.append(
+                "Lean 4 binary unavailable; checked symbolically via SymPy equational kernel (not a formal Lean proof)."
+            )
 
     stdout_parts = [
         f"[{c.prover.upper()} · {c.engine_used}] {c.stdout}"
@@ -155,6 +160,7 @@ def run_verification_suite(
         repair_attempts=repair_attempts,
         patched_by=patched_by,
         checks=checks,
+        verification_warnings=extra_warnings,
     )
     return apply_verification_strength(artifact)
 

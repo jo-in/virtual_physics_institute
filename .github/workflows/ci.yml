@@ -50,7 +50,7 @@ jobs:
           cache-dependency-glob: "uv.lock"
       - run: uv sync --extra dev --extra postgres
       # SAST on application code; intentional findings carry a `# nosec Bxxx` with the reason next to it.
-      - run: uv run bandit -q -r backend -c pyproject.toml
+      - run: uv run bandit -q -r backend sandbox_service -c pyproject.toml
       # Known-vulnerability scan of every installed (locked) dependency; any finding fails the job.
       - run: uv run pip-audit --local
 

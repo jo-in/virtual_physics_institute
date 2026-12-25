@@ -149,6 +149,7 @@ def test_lean_with_physlean_project_keeps_project_cwd_but_scrubs_env(
 ) -> None:
     project = tmp_path / "physlean"
     project.mkdir()
+    (project / "lakefile.lean").write_text("-- fake lakefile\n")
     lean_bin = _fake_binary(tmp_path, "lean", "")
     # `lake env lean <file>` is the command line for the PhysLean case; the fake lake reports its state.
     lake_bin = _fake_binary(tmp_path, "lake", _REPORT_SCRIPT)
