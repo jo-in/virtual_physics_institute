@@ -6,6 +6,7 @@ import ast
 import asyncio
 import functools
 import io
+import json
 import logging
 import math
 import os
@@ -912,6 +913,18 @@ def _setup_sandbox():
         "sympy.utilities.matchpy_connector", "sympy.testing",
         "sympy.plotting.experimental_lambdify",
     })
+    if len(_sys.argv) > 4 and _sys.argv[4]:
+        import json as _json
+        _profile_cfg = _json.loads(_sys.argv[4])
+        if isinstance(_profile_cfg, dict):
+            if isinstance(_profile_cfg.get("allowed"), list):
+                _allowed_roots = frozenset(str(x) for x in _profile_cfg["allowed"])
+            if isinstance(_profile_cfg.get("forbidden"), list):
+                _forbidden_submodules = frozenset(str(x) for x in _profile_cfg["forbidden"])
+            if isinstance(_profile_cfg.get("extra_always_blocked"), list):
+                _always_blocked_submodules = _always_blocked_submodules | frozenset(
+                    str(x) for x in _profile_cfg["extra_always_blocked"]
+                )
     _lazy_loader_suffixes = (
         "scipy/__init__.py", "scipy\\__init__.py",
         "numpy/__init__.py", "numpy\\__init__.py",
@@ -2028,6 +2041,18 @@ def _execute_python_sandbox(
         else get_sympy_python()
     )
 
+    profile_arg = (
+        json.dumps(
+            {
+                "allowed": sorted(profile.allowed_modules),
+                "forbidden": sorted(FORBIDDEN_SUBMODULES | profile.forbidden_submodules),
+                "extra_always_blocked": sorted(profile.forbidden_submodules),
+            }
+        )
+        if profile is not None
+        else ""
+    )
+
     try:
         mode = get_verifier_mode()
         with tempfile.TemporaryDirectory(prefix="vpi-sandbox-") as scratch:
@@ -2035,17 +2060,20 @@ def _execute_python_sandbox(
                 container_runner = resolve_verifier_hook(
                     "_run_container_contained", _run_container_contained
                 )
+                container_argv = [
+                    "python3",
+                    "-I",
+                    "-B",
+                    "-c",
+                    _SANDBOX_RUNNER,
+                    str(int(timeout_seconds) + 2),
+                    str(_SANDBOX_MEMORY_BYTES),
+                    "1" if require_assertion else "0",
+                ]
+                if profile_arg:
+                    container_argv.append(profile_arg)
                 proc = container_runner(
-                    [
-                        "python3",
-                        "-I",
-                        "-B",
-                        "-c",
-                        _SANDBOX_RUNNER,
-                        str(int(timeout_seconds) + 2),
-                        str(_SANDBOX_MEMORY_BYTES),
-                        "1" if require_assertion else "0",
-                    ],
+                    container_argv,
                     timeout_seconds=timeout_seconds,
                     workdir=scratch,
                     stdin_text=code,
@@ -2053,17 +2081,20 @@ def _execute_python_sandbox(
                 )
             else:
                 bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)
+                sub_argv = [
+                    python_exe,
+                    "-I",
+                    "-B",
+                    "-c",
+                    _SANDBOX_RUNNER,
+                    str(int(timeout_seconds) + 2),
+                    str(_SANDBOX_MEMORY_BYTES),
+                    "1" if require_assertion else "0",
+                ]
+                if profile_arg:
+                    sub_argv.append(profile_arg)
                 proc = bounded_runner(
-                    [
-                        python_exe,
-                        "-I",
-                        "-B",
-                        "-c",
-                        _SANDBOX_RUNNER,
-                        str(int(timeout_seconds) + 2),
-                        str(_SANDBOX_MEMORY_BYTES),
-                        "1" if require_assertion else "0",
-                    ],
+                    sub_argv,
                     input_text=code,
                     timeout_seconds=timeout_seconds,
                     cwd=scratch,

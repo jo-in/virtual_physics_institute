@@ -828,6 +828,7 @@ async function startNewSession() {
 function resetSessionUI(budgetPerAgent) {
   const agentCount = state.rosterList.length || 6;
   state.eventCount = 0;
+  state.safetyBlocked = false;
   state.papers = [];
   state.arxivFetchError = null;
   state.proposals = {};
@@ -908,11 +909,36 @@ async function stepNextPhase() {
     if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
+      let errorCode = null;
       try {
         const err = await resp.json();
         if (typeof err.detail === "string") detail = err.detail;
+        if (typeof err.error_code === "string") errorCode = err.error_code;
       } catch (_) {}
       if (state.sessionId !== targetSessionId) return;
+      if (resp.status === 403 && errorCode === "safety_blocked") {
+        state.safetyBlocked = true;
+        state.failureReason = detail;
+        state.report = null;
+        const reportEl = document.getElementById("report-container");
+        if (reportEl) {
+          reportEl.innerHTML =
+            '<div class="empty-state">Report suppressed: session blocked by safety policy gate.</div>';
+        }
+        const tickerReportBtn = document.getElementById("ticker-report-btn");
+        if (tickerReportBtn) tickerReportBtn.classList.add("hidden");
+        renderReportPreview();
+        appendFeedItem("🛑 Blocked by Safety Policy Gate", detail, true);
+        setLaunchError(detail);
+        updateLiveTicker(`Safety gate blocked: ${detail}`);
+        updatePhaseStepper(state.phase, { running: false, failedPhase: state.phase });
+        updateRecoveryControls(false);
+        document.getElementById("directive-input").disabled = true;
+        document.getElementById("directive-btn").disabled = true;
+        setMctsControlsEnabled(false);
+        markTileUnread("seminar");
+        return;
+      }
       appendFeedItem("Cannot advance phase manually", detail, false);
       setLaunchError(`Phase advance failed: ${detail}`);
       updateLiveTicker(`Phase advance failed: ${detail}`);
@@ -1092,14 +1118,26 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
     }
   }
 
+  state.safetyBlocked = Boolean(snap.safety_blocked);
   const done = snap.phase === "completed";
-  document.getElementById("step-btn").disabled = autoRun || done;
-  setCancelButtonState(Boolean(autoRun && !done && !snap.failure_reason));
+  const blocked = state.safetyBlocked;
+  if (blocked) {
+    state.report = null;
+    const reportEl = document.getElementById("report-container");
+    if (reportEl) {
+      reportEl.innerHTML =
+        '<div class="empty-state">Report suppressed: session blocked by safety policy gate.</div>';
+    }
+    const tickerReportBtn = document.getElementById("ticker-report-btn");
+    if (tickerReportBtn) tickerReportBtn.classList.add("hidden");
+  }
+  document.getElementById("step-btn").disabled = autoRun || done || blocked;
+  setCancelButtonState(Boolean(autoRun && !done && !blocked && !snap.failure_reason));
   setLaunchError(snap.failure_reason || null);
-  updateRecoveryControls(Boolean(autoRun && !done && !snap.failure_reason));
-  document.getElementById("directive-input").disabled = false;
-  document.getElementById("directive-btn").disabled = false;
-  setMctsControlsEnabled(true);
+  updateRecoveryControls(Boolean(autoRun && !done && !blocked && !snap.failure_reason));
+  document.getElementById("directive-input").disabled = blocked;
+  document.getElementById("directive-btn").disabled = blocked;
+  setMctsControlsEnabled(!blocked);
   updateAllTilePreviews();
 }
 
@@ -1168,30 +1206,34 @@ async function compilePartialReport() {
 
 async function resumeSessionById(sid) {
   if (!sid) return;
+  const seq = switchSeq;
   const autorunEl = document.getElementById("autorun-toggle");
   const autoRun = autorunEl ? autorunEl.checked : false;
   try {
     const resp = await fetch(`/api/sessions/${encodeURIComponent(sid)}/resume?auto_run=${autoRun}`, {
       method: "POST",
     });
+    if (seq !== switchSeq) return;
     if (!resp.ok) {
       let detail = `Resume failed (HTTP ${resp.status})`;
       try {
         const err = await resp.json();
         if (err && typeof err.detail === "string") detail = err.detail;
       } catch (_) {}
+      if (seq !== switchSeq) return;
       setLaunchError(detail);
       appendFeedItem("Resume session failed", detail, false);
       return;
     }
     const snap = await resp.json();
+    if (seq !== switchSeq) return;
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
     }
     resetSessionUI(snap.budget_per_agent);
     hydrateUIFromSnapshot(snap, autoRun);
-    if (snap.phase !== "completed" && !snap.failure_reason) {
+    if (snap.phase !== "completed" && !snap.failure_reason && !snap.safety_blocked) {
       connectSSE(sid, snap.last_event_seq || 0);
     }
     closeModal();
@@ -1353,7 +1395,7 @@ async function switchProject(id) {
   selectProject(id);
   clearSessionContext();
   if (state.activeModal === "projects") closeModal();
-  await Promise.all([refreshSavedSessionsList(), loadProjectReferences(id, seq)]);
+  await Promise.all([refreshSavedSessionsList(id), loadProjectReferences(id, seq)]);
   if (seq !== switchSeq) return;
   await loadLatestSessionForActiveProject(seq);
 }
@@ -1361,6 +1403,8 @@ async function switchProject(id) {
 function clearSessionContext() {
   const budget = parseInt(document.getElementById("budget-input")?.value || "25", 10) || 25;
   state.sessionId = null;
+  state.savedSessions = [];
+  state.safetyBlocked = false;
   state.phase = "idle";
   state.generation = 1;
   state.budgetPerAgent = budget;
@@ -1411,7 +1455,7 @@ async function loadLatestSessionForActiveProject(seq) {
   if (seq !== switchSeq) return;
   resetSessionUI(snap.budget_per_agent);
   hydrateUIFromSnapshot(snap, false);
-  if (snap.phase !== "completed" && !snap.failure_reason) {
+  if (snap.phase !== "completed" && !snap.failure_reason && !snap.safety_blocked) {
     connectSSE(latest.session_id, snap.last_event_seq || 0);
   }
 }
