@@ -119,6 +119,8 @@ def test_sse_client_dedupes_by_seq_and_stops_reconnecting_after_terminal_event()
     assert "if (ev.seq <= state.lastEventSeq) return;" in js
     assert "state.lastEventSeq = ev.seq;" in js
     assert 'ev.event_type === "session_failed"' in js and "es.close();" in js
+    assert 'ev.event_type === "safety_gate_blocked"' in js
+    assert 'case "safety_gate_blocked":' in js
 
 
 @pytest.mark.static

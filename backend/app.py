@@ -29,6 +29,7 @@ from .budget import QuotaExhaustedError
 from .core.contracts import DomainPlugin
 from .core.env import get_env
 from .core.registry import load_domain_plugin
+from .core.safety import SafetyGateBlockedError
 from .latex_extractor import LatexExtractionError, fetch_and_extract_arxiv_source
 from .llm_provider import (
     DECORRELATION_PRESET_SPECS,
@@ -494,13 +495,18 @@ def _on_run_task_done(session_id: str, session: DeliberationSession, task: async
         # Full detail stays in the server log; the client-visible event carries a generic reason.
         logger.error("Session run failed", extra={"session_id": session_id}, exc_info=exc)
         try:
-            if isinstance(exc, SandboxUnavailableError):
-                reason = "Verification sandbox unavailable; resume this session when it is restored."
-            elif isinstance(exc, PhaseExecutionError):
-                reason = str(exc)
+            if isinstance(exc, SafetyGateBlockedError):
+                # Safety gate already recorded safety_blocked=True and emitted safety_gate_blocked;
+                # never call mark_failed() or compile an incomplete report.
+                session.report = None
             else:
-                reason = "An internal error stopped this session. See server logs."
-            session.mark_failed(reason, flush=False)
+                if isinstance(exc, SandboxUnavailableError):
+                    reason = "Verification sandbox unavailable; resume this session when it is restored."
+                elif isinstance(exc, PhaseExecutionError):
+                    reason = str(exc)
+                else:
+                    reason = "An internal error stopped this session. See server logs."
+                session.mark_failed(reason, flush=False)
             if session.store is not None and not session._suppress_persistence:
                 flush_task = asyncio.create_task(session._flush_persistence())
                 _BACKGROUND_FLUSH_TASKS.add(flush_task)
@@ -546,6 +552,7 @@ def _get_or_restore_session(
         session_id=session_id,
         store=STORE,
         event_publisher=publisher,
+        domain_plugin=ACTIVE_DOMAIN_PLUGIN,
     )
     if restored is None:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
@@ -1509,6 +1516,7 @@ async def create_session(
         owner_id=principal.user_id,
         project_id=req.project_id,
         event_publisher=publisher,
+        domain_plugin=ACTIVE_DOMAIN_PLUGIN,
     )
     _cache_session(session.session_id, session)
 
@@ -1553,16 +1561,38 @@ async def get_session(
     return _snapshot_for_principal(session, principal)
 
 
+def _safety_blocked_response(
+    *,
+    reason: str,
+    rule_id: str = "",
+    phase: str = "",
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={
+            "detail": reason or "Session blocked by domain safety policy gate.",
+            "error_code": "safety_blocked",
+            "rule_id": rule_id,
+            "phase": phase,
+        },
+    )
+
+
 @api.post("/api/sessions/{session_id}/advance")
 async def advance_session(
     session_id: SessionIdPath,
     principal: CurrentPrincipal,
-) -> dict[str, Any]:
+) -> Any:
     await _get_or_restore_session_async(session_id, principal)
     async with _session_mutation_lock(session_id):
         session = await _get_or_restore_session_async(session_id, principal, fresh=_is_distributed_mode())
         try:
             await session.advance_one_phase()
+        except SafetyGateBlockedError as exc:
+            await session._flush_persistence()
+            return _safety_blocked_response(
+                reason=exc.reason, rule_id=exc.rule_id, phase=exc.phase
+            )
         except SandboxUnavailableError as exc:
             raise HTTPException(
                 status_code=503,
@@ -1720,11 +1750,18 @@ async def resume_persisted_session(
 async def compile_partial_report(
     session_id: SessionIdPath,
     principal: CurrentPrincipal,
-) -> dict[str, Any]:
+) -> Any:
     """Compile a zero-LLM-cost incomplete report from preserved work without completing the session."""
     await _get_or_restore_session_async(session_id, principal)
     async with _session_mutation_lock(session_id):
         session = await _get_or_restore_session_async(session_id, principal, fresh=_is_distributed_mode())
+        if session.safety_blocked:
+            return _safety_blocked_response(
+                reason=session.safety_block_reason
+                or "Partial report suppressed: session blocked by safety policy gate.",
+                rule_id=session.safety_block_rule_id,
+                phase=session.phase.value,
+            )
         if session.phase == PhaseId.COMPLETED or (
             session.report is not None and not session.report.is_incomplete
         ):
@@ -1859,8 +1896,15 @@ async def approve_session_constraint_spec(
 async def download_report_markdown(
     session_id: SessionIdPath,
     principal: CurrentPrincipal,
-) -> PlainTextResponse:
+) -> Any:
     session = await _get_or_restore_session_async(session_id, principal)
+    if session.safety_blocked:
+        return _safety_blocked_response(
+            reason=session.safety_block_reason
+            or "Report download suppressed: session blocked by safety policy gate.",
+            rule_id=session.safety_block_rule_id,
+            phase=session.phase.value,
+        )
     if session.report is None:
         raise HTTPException(status_code=409, detail="Final report is not generated yet")
     headers = {
@@ -1904,7 +1948,12 @@ async def stream_session_events(
             sent_seq = last_event_id
             pending_gap_seq: int | None = None
             buffered_events: dict[int, WorldEvent] = {}
-            terminal_types = ("session_completed", "session_failed", "session_cancelled")
+            terminal_types = (
+                "session_completed",
+                "session_failed",
+                "session_cancelled",
+                "safety_gate_blocked",
+            )
 
             async def _load_db_gap(
                 *, wait_for_target: int | None = None, max_wait_s: float = 0.05
@@ -2105,7 +2154,12 @@ async def stream_session_events(
                         continue
                     sent_seq = ev.seq
                     yield _format_sse(ev)
-                    if ev.event_type in ("session_completed", "session_failed", "session_cancelled"):
+                    if ev.event_type in (
+                        "session_completed",
+                        "session_failed",
+                        "session_cancelled",
+                        "safety_gate_blocked",
+                    ):
                         break
                 except TimeoutError:
                     if await request.is_disconnected():

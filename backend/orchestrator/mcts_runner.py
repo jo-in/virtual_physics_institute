@@ -14,7 +14,6 @@ from ..payloads import (
     MCTSScorePayload,
     coerce_payload,
 )
-from ..provers.coupling import apply_verification_strength
 from ..schemas import MCTSNodeCheckpoint, PhaseId, VerificationArtifact, ZoneId
 from .prompts import build_mcts_expansion_prompt, build_mcts_fork_prompt
 
@@ -308,7 +307,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         0,
         None,
     )
-    child_prop.verification = apply_verification_strength(verif, child_prop.core_ansatz_latex)
+    child_prop.verification = session.apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
     verif = child_prop.verification
     session.mcts_rollouts_completed += 1
@@ -500,7 +499,7 @@ async def fork_from_checkpoint(
                     0,
                     None,
                 )
-                fork_prop.verification = apply_verification_strength(
+                fork_prop.verification = session.apply_verification_strength(
                     verif, fork_prop.core_ansatz_latex
                 )
                 await session._apply_constraint_spec_check(fork_prop)
@@ -666,7 +665,7 @@ async def _execute_lemma_repair_rollout(
     if all_verified:
         composed_code = graph.compose_final_proposal_code(require_all_verified=True)
         verif = await session._run_verification(composed_code, "", "", None, 0, None)
-        verif = apply_verification_strength(verif, core_ansatz_latex)
+        verif = session.apply_verification_strength(verif, core_ansatz_latex)
     else:
         verif = VerificationArtifact(
             code="",

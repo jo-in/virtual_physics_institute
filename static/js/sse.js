@@ -69,7 +69,8 @@ export function connectSSE(sessionId, afterSeq = 0) {
     if (
       ev.event_type === "session_completed" ||
       ev.event_type === "session_failed" ||
-      ev.event_type === "session_cancelled"
+      ev.event_type === "session_cancelled" ||
+      ev.event_type === "safety_gate_blocked"
     ) {
       es.close();
     }
@@ -412,6 +413,31 @@ export async function handleWorldEvent(ev) {
       );
       markTileUnread("seminar");
       updateLiveTicker(`Live LLM failed (${p.agent_name}): ${p.reason || "provider error"}`);
+      break;
+
+    case "safety_gate_warning":
+      appendFeedItem(
+        "⚠ Safety Policy Warning",
+        `${p.reason || "Safety warning recorded"} (rule: ${p.rule_id || "policy"}, phase: ${p.phase || state.phase}).`,
+        false
+      );
+      markTileUnread("seminar");
+      break;
+
+    case "safety_gate_blocked":
+      state.failureReason = p.reason || "Session blocked by domain safety policy gate";
+      state.report = null;
+      setCancelButtonState(false);
+      updatePhaseStepper(p.phase || state.phase, { running: false, failedPhase: p.phase || state.phase });
+      updateRecoveryControls(false);
+      setLaunchError(state.failureReason);
+      appendFeedItem(
+        "🛑 Blocked by Safety Policy Gate",
+        `${state.failureReason} (rule: ${p.rule_id || "policy"}, phase: ${p.phase || state.phase}). Partial report suppressed.`,
+        true
+      );
+      markTileUnread("seminar");
+      updateLiveTicker(`Safety gate blocked: ${p.rule_id || "policy"}`);
       break;
 
     case "session_failed":

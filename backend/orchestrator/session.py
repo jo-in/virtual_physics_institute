@@ -7,12 +7,14 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from ..budget import BudgetGuard, BudgetRecord, compute_budget_allocation
+from ..core.contracts import DomainPlugin, SafetyDecision, SafetyVerdict
 from ..core.env import get_env
-from ..domains.physics.scoring import compute_physics_proposal_reward
+from ..core.registry import load_domain_plugin
+from ..core.safety import SafetyAuditRecord, SafetyGateBlockedError
 from ..latex_extractor import PaperExtraction
 from ..lemma_graph import LemmaGraph
 from ..llm_provider import (
@@ -22,7 +24,7 @@ from ..llm_provider import (
     LLMCallResult,
 )
 from ..logging_config import bind_session_id
-from ..mcts import MCTSDerivationTree
+from ..mcts import MCTSDerivationTree, compute_proposal_reward
 from ..payloads import (
     PROPOSAL_JSON_SCHEMA,
     PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
@@ -36,11 +38,6 @@ from ..provers.scratchpad import (
     format_scratchpad_transcript,
     is_compute_action,
     run_compute_step_async,
-)
-from ..scenarios import (
-    get_benchmark_blueprint,
-    get_custom_problem_scaffold,
-    is_preset_scenario,
 )
 from ..schemas import (
     DEFAULT_AI_DISCLAIMER,
@@ -96,6 +93,7 @@ from .roles import role_candidates
 from .search_runners import run_beam_search_batch, run_sequential_halving_batch
 
 logger = logging.getLogger("backend.orchestrator")
+_DEFAULT_RUN_VERIFICATION_SUITE_ASYNC = run_verification_suite_async
 
 
 class SandboxUnavailableError(RuntimeError):
@@ -161,7 +159,9 @@ class DeliberationSession:
         arxiv_fetcher: Callable[[str, int], Awaitable[list[ArxivPaper]]] | None = None,
         paper_extractions: list[PaperExtraction] | None = None,
         verification_timeout_seconds: float | None = None,
+        domain_plugin: DomainPlugin | None = None,
     ) -> None:
+        self.plugin: DomainPlugin = domain_plugin or load_domain_plugin()
         self.session_id = session_id or uuid.uuid4().hex[:10]
         self.verification_timeout_seconds: float | None = verification_timeout_seconds
         self.owner_id = owner_id
@@ -212,10 +212,10 @@ class DeliberationSession:
         active_roster = roster or (
             self.store.list_researchers(include_inactive=False)
             if self.store
-            else DEFAULT_ROSTER
+            else self.plugin.default_roster()
         )
         if not active_roster:
-            active_roster = DEFAULT_ROSTER
+            active_roster = self.plugin.default_roster() or DEFAULT_ROSTER
 
         role_map = {prof.agent_id: prof.role for prof in active_roster}
         per_agent_caps = compute_budget_allocation(
@@ -272,10 +272,11 @@ class DeliberationSession:
             ag_state.assigned_model = acfg.effective_model()
             ag_state.model_family = acfg.model_family()
 
+        reward_scorer = getattr(self.plugin, "score_proposal_reward", compute_proposal_reward)
         self.mcts = MCTSDerivationTree(
             session_id=self.session_id,
             exploration_c=exploration_c,
-            reward_scorer=compute_physics_proposal_reward,
+            reward_scorer=reward_scorer,
         )
 
         self.directives: list[str] = []
@@ -289,6 +290,11 @@ class DeliberationSession:
         self.votes: list[RubricVote] = []
         self.winning_proposal_id: str | None = None
         self.failure_reason: str | None = None
+        self.safety_blocked: bool = False
+        self.safety_block_rule_id: str = ""
+        self.safety_block_reason: str = ""
+        self._intake_safety_checked: bool = False
+        self.safety_audit_log: list[SafetyAuditRecord] = []
         self._last_failed_phase: PhaseId | None = None
         self.active_node_id: str = "root"
         self.report: DualFormatReport | None = None
@@ -299,26 +305,75 @@ class DeliberationSession:
         self._consecutive_fatal_live_failures: int = 0
 
         all_live = all(self.llm.is_live_for_agent(aid) for aid in self.agents)
-        self.is_preset_scenario: bool = (not all_live) and is_preset_scenario(
-            self.scenario_key
+        is_preset_fn = getattr(self.plugin, "is_preset_scenario", None)
+        self.is_preset_scenario: bool = (not all_live) and (
+            bool(is_preset_fn(self.scenario_key))
+            if callable(is_preset_fn)
+            else self.scenario_key in self.plugin.preset_scenarios()
         )
         self.benchmark_only_notice: str = ""
+        get_scaffold_fn = getattr(self.plugin, "get_custom_scaffold", None)
+        get_blueprint_fn = getattr(self.plugin, "get_blueprint", None)
         if all_live:
-            self._blueprint = get_custom_problem_scaffold(self.problem)
-        elif self.is_preset_scenario:
-            self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
-        else:
-            self._blueprint = get_benchmark_blueprint(self.scenario_key, self.problem)
+            self._blueprint = (
+                get_scaffold_fn(self.problem)
+                if callable(get_scaffold_fn)
+                else self._generic_problem_scaffold()
+            )
+        elif self.is_preset_scenario and callable(get_blueprint_fn):
+            self._blueprint = get_blueprint_fn(self.scenario_key, self.problem)
+        elif callable(get_blueprint_fn):
+            self._blueprint = get_blueprint_fn(self.scenario_key, self.problem)
             if not self.llm.is_live_provider:
                 self.benchmark_only_notice = (
                     f"Benchmark-only demonstration: scenario_key '{self.scenario_key}' is a custom problem "
                     "with no live LLM configured, so this run replays a reference preset blueprint rather "
                     "than solving the custom prompt."
                 )
+        else:
+            self._blueprint = self._generic_problem_scaffold()
 
         if persist_initial:
             self.mcts.ensure_root(self.problem, self._blackboard_dict())
             self._flush_persistence_sync()
+
+    def _generic_problem_scaffold(self) -> dict[str, Any]:
+        """Minimal domain-agnostic scaffold used when a DomainPlugin omits physics blueprints."""
+        author_ids = [aid for aid, ag in self.agents.items() if ag.profile.role != "referee"]
+        if not author_ids:
+            author_ids = list(self.agents.keys()) or ["proposer_1"]
+        first_aid = author_ids[0]
+        first_name = self.agents[first_aid].profile.name if first_aid in self.agents else "Lead Researcher"
+        title = self.problem.strip()[:120] or "Domain Research Problem"
+        base_prop = {
+            "proposal_id": "P1",
+            "author_id": first_aid,
+            "author_name": first_name,
+            "is_wildcard_scholar": False,
+            "title": f"Candidate Solution: {title[:64]}",
+            "physical_regime": self.plugin.manifest.display_name,
+            "assumptions": ["Standard domain conventions apply."],
+            "core_ansatz_latex": "f(x) = x",
+            "steps": [{"step_number": 1, "statement": f"Analyze {title}", "latex": "f(x) = x"}],
+            "limiting_cases": ["Baseline limit satisfied."],
+            "falsifiable_prediction": "Directly testable against domain benchmark.",
+            "sympy_code": "RESULT_EXPR = 1\nassert RESULT_EXPR == 1\n",
+            "cadabra_code": "",
+            "lean4_code": "",
+        }
+        return {
+            "arxiv_query": title[:80],
+            "fallback_papers": [],
+            "proposals_gen1": [base_prop],
+            "gen2_refined_proposal": {**base_prop, "proposal_id": "P2", "title": f"Refined Solution: {title[:60]}"},
+            "critiques": [],
+            "rebuttal": {"response": "Addressed reviewer points.", "resolution_note": "Resolved."},
+            "audit_flags": [],
+            "votes": [],
+            "report_title": f"Technical Report: {title[:80]}",
+            "ste100_report": "",
+            "technical_paper": "",
+        }
 
     @classmethod
     def restore_from_store(
@@ -327,6 +382,7 @@ class DeliberationSession:
         store: PersistenceStore,
         pace_seconds: float = 0.12,
         event_publisher: Callable[[str, WorldEvent], None] | None = None,
+        domain_plugin: DomainPlugin | None = None,
     ) -> DeliberationSession | None:
         """Rehydrate a complete session, event log, equal budget ledger, and MCTS tree across server restarts."""
         rec = store.load_session_record(session_id)
@@ -387,6 +443,7 @@ class DeliberationSession:
             project_id=str(rec.get("project_id") or ""),
             requires_client_api_key=bool(cfg_blob.get("requires_client_api_key", False)),
             event_publisher=event_publisher,
+            domain_plugin=domain_plugin,
         )
         session._suppress_persistence = True
         session._created_at = rec["created_at"]
@@ -423,6 +480,10 @@ class DeliberationSession:
         session.votes = [RubricVote(**v) for v in st.get("votes", [])]
         session.winning_proposal_id = st.get("winning_proposal_id")
         session.failure_reason = st.get("failure_reason")
+        session.safety_blocked = bool(st.get("safety_blocked", False))
+        session.safety_block_rule_id = str(st.get("safety_block_rule_id", ""))
+        session.safety_block_reason = str(st.get("safety_block_reason", ""))
+        session._intake_safety_checked = bool(st.get("intake_safety_checked", False))
         session.live_llm_failures = list(st.get("live_llm_failures", []))
         session.active_node_id = str(st.get("active_node_id", "root"))
         session._backpropagated_proposals = set(st.get("backpropagated_proposals", []))
@@ -606,6 +667,9 @@ class DeliberationSession:
             "votes": [v.model_dump() for v in self.votes],
             "winning_proposal_id": self.winning_proposal_id,
             "failure_reason": self.failure_reason,
+            "safety_blocked": self.safety_blocked,
+            "safety_block_rule_id": self.safety_block_rule_id,
+            "safety_block_reason": self.safety_block_reason,
             "live_llm_failures_count": len(self.live_llm_failures),
             "last_event_seq": self.events[-1].seq if self.events else 0,
             "compressed_blackboard": self._blackboard_dict(),
@@ -639,6 +703,16 @@ class DeliberationSession:
         flush: bool = True,
     ) -> DualFormatReport:
         """Assemble a zero-LLM-cost partial report from preserved work without completing the session."""
+        if self.safety_blocked:
+            raise SafetyGateBlockedError(
+                SafetyDecision(
+                    verdict=SafetyVerdict.BLOCK,
+                    rule_id=self.safety_block_rule_id or "safety_blocked",
+                    reason=self.safety_block_reason or "Session blocked by safety policy gate.",
+                ),
+                session_id=self.session_id,
+                phase=failed_phase or self.phase.value,
+            )
         if not self.proposals:
             raise ValueError("No proposals available to compile an incomplete report.")
         winner = self._select_winner()
@@ -684,7 +758,8 @@ class DeliberationSession:
             incomplete_notice=incomplete_notice,
             is_simulated=not self.llm.is_live_provider,
             simulated_notice=self.simulated_notice(),
-            ai_disclaimer=DEFAULT_AI_DISCLAIMER,
+            ai_disclaimer=self.plugin.manifest.ai_disclaimer or DEFAULT_AI_DISCLAIMER,
+            report_section_headers=dict(self.plugin.manifest.report_section_headers),
             decorrelation=self.llm.decorrelation_summary,
         )
         self.report = report
@@ -693,11 +768,100 @@ class DeliberationSession:
             self._flush_persistence_sync()
         return report
 
+    def mark_safety_blocked(
+        self,
+        decision: SafetyDecision,
+        *,
+        phase: str,
+        flush: bool = False,
+    ) -> None:
+        """Record a fail-closed SafetyPolicyGate block without compiling or exposing partial reports."""
+        self.safety_blocked = True
+        self.safety_block_rule_id = decision.rule_id
+        self.safety_block_reason = decision.reason or "Blocked by domain safety policy gate."
+        self.failure_reason = (
+            f"Safety policy gate blocked session in phase '{phase}' "
+            f"(rule={self.safety_block_rule_id or 'policy'}): {self.safety_block_reason}"
+        )
+        self.report = None
+        self._emit(
+            "safety_gate_blocked",
+            {
+                "phase": phase,
+                "verdict": SafetyVerdict.BLOCK.value,
+                "rule_id": self.safety_block_rule_id,
+                "reason": self.safety_block_reason,
+            },
+        )
+        if flush:
+            self._flush_persistence_sync()
+
+    def evaluate_safety_gate(
+        self,
+        phase: str,
+        payload: Mapping[str, Any],
+    ) -> SafetyDecision:
+        """Evaluate ``self.plugin.safety_gate`` fail-closed and persist every verdict to audit log."""
+        try:
+            decision = self.plugin.safety_gate.evaluate(
+                session_id=self.session_id,
+                phase=phase,
+                payload=payload,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "SafetyPolicyGate raised %s in phase %s; failing closed",
+                type(exc).__name__,
+                phase,
+                extra={"session_id": self.session_id},
+                exc_info=True,
+            )
+            decision = SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="gate_error",
+                reason=f"Safety policy gate unavailable ({type(exc).__name__}); failed closed.",
+            )
+
+        record = SafetyAuditRecord(
+            session_id=self.session_id,
+            phase=phase,
+            verdict=decision.verdict,
+            rule_id=decision.rule_id,
+            reason=decision.reason,
+        )
+        self.safety_audit_log.append(record)
+        if self.store is not None and not self._suppress_persistence:
+            try:
+                self.store.save_safety_audit(record)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Failed to persist safety audit record",
+                    extra={"session_id": self.session_id},
+                    exc_info=True,
+                )
+
+        if decision.verdict == SafetyVerdict.WARN:
+            self._emit(
+                "safety_gate_warning",
+                {
+                    "phase": phase,
+                    "verdict": decision.verdict.value,
+                    "rule_id": decision.rule_id,
+                    "reason": decision.reason,
+                },
+            )
+        elif decision.verdict == SafetyVerdict.BLOCK:
+            self.mark_safety_blocked(decision, phase=phase, flush=False)
+            raise SafetyGateBlockedError(decision, session_id=self.session_id, phase=phase)
+        return decision
+
     def mark_failed(self, reason: str, *, flush: bool = True) -> None:
-        """Record that continuous execution aborted; preserves partial work via an incomplete report."""
+        """Record that continuous execution aborted; preserves partial work unless safety-blocked."""
         self.failure_reason = reason
         reported_phase = (self._last_failed_phase or self.phase).value
-        if self.proposals and (self.report is None or self.report.is_incomplete):
+        if self.safety_blocked:
+            self.report = None
+        elif self.proposals and (self.report is None or self.report.is_incomplete):
             try:
                 self.compile_incomplete_report(
                     reason=reason, failed_phase=reported_phase, flush=False
@@ -732,6 +896,17 @@ class DeliberationSession:
         """Deterministically execute the next state-machine transition."""
         with bind_session_id(self.session_id):
             async with self._lock:
+                if self.safety_blocked:
+                    raise SafetyGateBlockedError(
+                        SafetyDecision(
+                            verdict=SafetyVerdict.BLOCK,
+                            rule_id=self.safety_block_rule_id or "safety_blocked",
+                            reason=self.safety_block_reason
+                            or "Session blocked by safety policy gate.",
+                        ),
+                        session_id=self.session_id,
+                        phase=self.phase.value,
+                    )
                 if self.phase == PhaseId.COMPLETED:
                     return self.phase
 
@@ -811,8 +986,12 @@ class DeliberationSession:
         spendable: bool = False,
         allow_reserve: bool = False,
     ) -> str | None:
-        """Resolve the active researcher filling `role` (with fallbacks), or None if nobody can."""
-        for aid in role_candidates((a.profile for a in self.agents.values()), role):
+        """Resolve the active researcher filling `role` (with domain fallbacks), or None if nobody can."""
+        for aid in role_candidates(
+            (a.profile for a in self.agents.values()),
+            role,
+            fallbacks=self.plugin.role_fallbacks(),
+        ):
             if not spendable or self.budget.can_spend(aid, allow_reserve=allow_reserve):
                 return aid
         return None
@@ -1363,6 +1542,17 @@ class DeliberationSession:
         )
         return self.constraint_spec
 
+    def apply_verification_strength(
+        self,
+        artifact: VerificationArtifact,
+        latex: str = "",
+    ) -> VerificationArtifact:
+        """Apply domain-specific verification strength/provenance analysis if provided by the plugin."""
+        hook = getattr(self.plugin, "apply_verification_strength", None)
+        if callable(hook):
+            return hook(artifact, latex)
+        return artifact
+
     async def _run_verification(
         self,
         sympy_code: str,
@@ -1372,23 +1562,46 @@ class DeliberationSession:
         repair_attempts: int = 0,
         patched_by: str | None = None,
     ) -> VerificationArtifact:
-        """Dispatch multi-prover verification through semaphore, preserving test monkeypatching."""
-        import backend.orchestrator as orch_pkg
-
+        """Dispatch verification through the active DomainPlugin, preserving circuit-breaker semantics."""
         eff_timeout = (
             timeout_seconds
             if timeout_seconds is not None
             else self.verification_timeout_seconds
         )
-        artifact = await run_verification_suite_async(
-            sympy_code,
-            cadabra_code,
-            lean4_code,
-            eff_timeout,
-            repair_attempts,
-            patched_by,
-            runner=orch_pkg.run_verification_suite,
-        )
+        verify_fn = getattr(self.plugin, "verify_proposal", None)
+        if run_verification_suite_async is not _DEFAULT_RUN_VERIFICATION_SUITE_ASYNC:
+            import backend.orchestrator as orch_pkg
+
+            artifact = await run_verification_suite_async(
+                sympy_code,
+                cadabra_code,
+                lean4_code,
+                eff_timeout,
+                repair_attempts,
+                patched_by,
+                runner=orch_pkg.run_verification_suite,
+            )
+        elif callable(verify_fn):
+            artifact = await verify_fn(
+                sympy_code,
+                cadabra_code=cadabra_code,
+                lean4_code=lean4_code,
+                timeout_seconds=eff_timeout,
+                repair_attempts=repair_attempts,
+                patched_by=patched_by,
+            )
+        else:
+            import backend.orchestrator as orch_pkg
+
+            artifact = await run_verification_suite_async(
+                sympy_code,
+                cadabra_code,
+                lean4_code,
+                eff_timeout,
+                repair_attempts,
+                patched_by,
+                runner=orch_pkg.run_verification_suite,
+            )
         if artifact.status == "UNAVAILABLE":
             self._consecutive_sandbox_unavailable_count += 1
             threshold = int(get_env("SANDBOX_BREAKER_THRESHOLD", "3"))
@@ -1449,6 +1662,10 @@ class DeliberationSession:
             "votes": [v.model_dump() for v in self.votes],
             "winning_proposal_id": self.winning_proposal_id,
             "failure_reason": self.failure_reason,
+            "safety_blocked": self.safety_blocked,
+            "safety_block_rule_id": self.safety_block_rule_id,
+            "safety_block_reason": self.safety_block_reason,
+            "intake_safety_checked": self._intake_safety_checked,
             "live_llm_failures": list(self.live_llm_failures[-50:]),
             "backpropagated_proposals": sorted(self._backpropagated_proposals),
             "agents": [a.model_dump() for a in self.agents.values()],
@@ -1738,7 +1955,11 @@ class DeliberationSession:
         speech: str = "",
     ) -> None:
         agent = self.agents[agent_id]
-        agent.current_zone = zone
+        zone_str = zone.value if isinstance(zone, ZoneId) else str(zone)
+        manifest_zones = {z.zone_id for z in self.plugin.manifest.zones}
+        if manifest_zones and zone_str not in manifest_zones:
+            zone_str = agent.profile.home_zone
+        agent.current_zone = zone_str
         agent.status_text = status_text
         if speech:
             agent.last_speech = speech
@@ -1748,7 +1969,7 @@ class DeliberationSession:
                 "agent_id": agent_id,
                 "agent_name": agent.profile.name,
                 "is_scholar": agent.profile.is_scholar,
-                "zone": zone.value if isinstance(zone, ZoneId) else str(zone),
+                "zone": zone_str,
                 "status_text": status_text,
                 "speech": speech,
             },

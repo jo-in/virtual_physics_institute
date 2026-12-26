@@ -6,7 +6,6 @@ import json
 from typing import TYPE_CHECKING
 
 from ..mcts import RewardScorer, compute_proposal_reward
-from ..provers.coupling import apply_verification_strength
 from ..schemas import ZoneId
 from .mcts_runner import _score_verified_branch, checkpoint_fallback_template
 from .phases import has_eligible_phase4_voters
@@ -141,7 +140,7 @@ async def _expand_and_verify_candidate(
         0,
         None,
     )
-    child_prop.verification = apply_verification_strength(verif, child_prop.core_ansatz_latex)
+    child_prop.verification = session.apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
     verif = child_prop.verification
 

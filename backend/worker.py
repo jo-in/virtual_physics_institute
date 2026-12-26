@@ -14,8 +14,10 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
+from .core.contracts import DomainPlugin
 from .core.env import get_env
 from .core.registry import load_domain_plugin
+from .core.safety import SafetyGateBlockedError
 from .llm_provider import close_shared_http_client
 from .orchestrator import DeliberationSession, PhaseExecutionError, SandboxUnavailableError
 from .persistence import PersistenceStore
@@ -514,6 +516,7 @@ class DeliberationWorker:
         *,
         lock_ttl_seconds: float = 300.0,
         pace_seconds: float = 0.05,
+        domain_plugin: DomainPlugin | None = None,
     ) -> None:
         self.store = store
         self.queue = queue
@@ -521,6 +524,7 @@ class DeliberationWorker:
         self.pubsub = pubsub
         self.lock_ttl_seconds = lock_ttl_seconds
         self.pace_seconds = pace_seconds
+        self.domain_plugin = domain_plugin or load_domain_plugin()
         self._locked_requeues: dict[str, int] = {}
 
     @staticmethod
@@ -617,6 +621,7 @@ class DeliberationWorker:
                 store=self.store,
                 pace_seconds=self.pace_seconds,
                 event_publisher=publisher,
+                domain_plugin=self.domain_plugin,
             )
             if session is None:
                 outcome = "not_found"
@@ -660,6 +665,17 @@ class DeliberationWorker:
                     if self.pace_seconds > 0:
                         await asyncio.sleep(self.pace_seconds)
                 outcome = "completed"
+                return outcome
+            except SafetyGateBlockedError as exc:
+                logger.warning(
+                    "Worker session job blocked by safety policy gate (rule=%s, phase=%s)",
+                    exc.rule_id,
+                    exc.phase,
+                    extra={"session_id": session_id},
+                )
+                session.report = None
+                await session._flush_persistence()
+                outcome = "failed"
                 return outcome
             except SandboxUnavailableError as exc:
                 logger.error(
@@ -814,7 +830,13 @@ async def run_session_job(ctx: dict[str, Any], session_id: str) -> str:
         queue = RedisJobQueue() if get_redis_url() else InMemoryJobQueue()
     lock = ctx.get("lock") or RedisSessionLock()
     pubsub = ctx.get("pubsub")
-    worker = DeliberationWorker(store=store, queue=queue, lock=lock, pubsub=pubsub)
+    worker = DeliberationWorker(
+        store=store,
+        queue=queue,
+        lock=lock,
+        pubsub=pubsub,
+        domain_plugin=plugin,
+    )
     return await worker.execute_session_job(session_id)
 
 
@@ -887,6 +909,7 @@ async def _run_cli_worker() -> None:  # pragma: no cover - CLI entrypoint
         queue=queue,
         lock=lock,
         pubsub=pubsub,
+        domain_plugin=plugin,
     )
     try:
         try:

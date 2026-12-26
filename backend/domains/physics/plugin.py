@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from backend import verifier as _verifier_mod
 from backend.arxiv_client import fetch_arxiv_papers
 from backend.core.contracts import (
     DomainManifest,
@@ -15,11 +16,16 @@ from backend.core.contracts import (
 )
 from backend.core.safety import NoOpSafetyPolicyGate
 from backend.domains.physics.payloads import PHYSICS_BLOCK_FIELDS, PHYSICS_JSON_SCHEMAS
+from backend.domains.physics.report_fallback import (
+    build_physics_paper_fallback,
+    build_physics_ste100_fallback,
+)
 from backend.domains.physics.roster import DEFAULT_PHYSICS_ROSTER
 from backend.domains.physics.router import build_physics_router
 from backend.domains.physics.scoring import compute_physics_proposal_reward
 from backend.domains.physics.seeds import seed_physics_defaults
 from backend.orchestrator.roles import ROLE_FALLBACKS
+from backend.provers.coupling import apply_verification_strength as _apply_physics_strength
 from backend.provers.remote_client import ALLOWED_ENGINES
 from backend.provers.sandbox import (
     ALLOWED_MODULES,
@@ -27,7 +33,12 @@ from backend.provers.sandbox import (
     FORBIDDEN_NAMES,
     FORBIDDEN_SUBMODULES,
 )
-from backend.scenarios import PRESET_SCENARIOS
+from backend.scenarios import (
+    PRESET_SCENARIOS,
+    get_benchmark_blueprint,
+    get_custom_problem_scaffold,
+    is_preset_scenario,
+)
 from backend.schemas import (
     DEFAULT_AI_DISCLAIMER,
     AgentProfile,
@@ -136,6 +147,9 @@ PHYSICS_RUBRIC_AXES: tuple[RubricAxisSpec, ...] = (
 class PhysicsDomainPlugin:
     """Transitional DomainPlugin implementation wrapping existing Virtual Physics Institute modules."""
 
+    # Optional test-session memoization hook installed by tests/conftest.py when VPI_TEST_REAL_VERIFY != 1.
+    _verification_runner_override: Callable[..., VerificationArtifact] | None = None
+
     def __init__(self) -> None:
         self._manifest = DomainManifest(
             domain_id="physics",
@@ -194,6 +208,38 @@ class PhysicsDomainPlugin:
     def preset_scenarios(self) -> Mapping[str, Any]:
         return {scenario["key"]: dict(scenario) for scenario in PRESET_SCENARIOS}
 
+    def is_preset_scenario(self, scenario_key: str) -> bool:
+        return is_preset_scenario(scenario_key)
+
+    def get_blueprint(self, scenario_key: str, problem: str) -> dict[str, Any]:
+        return get_benchmark_blueprint(scenario_key, problem)
+
+    def get_custom_scaffold(self, problem: str) -> dict[str, Any]:
+        return get_custom_problem_scaffold(problem)
+
+    def build_ste100_fallback(
+        self,
+        session: Any,
+        winner: Proposal,
+        final_verif: VerificationArtifact,
+    ) -> str:
+        return build_physics_ste100_fallback(session, winner, final_verif)
+
+    def build_paper_fallback(
+        self,
+        session: Any,
+        winner: Proposal,
+        final_verif: VerificationArtifact,
+    ) -> str:
+        return build_physics_paper_fallback(session, winner, final_verif)
+
+    def apply_verification_strength(
+        self,
+        artifact: VerificationArtifact,
+        latex: str = "",
+    ) -> VerificationArtifact:
+        return _apply_physics_strength(artifact, latex)
+
     def extra_migrations(self) -> list[tuple[str, str]]:
         return []
 
@@ -228,7 +274,17 @@ class PhysicsDomainPlugin:
         repair_attempts: int = 0,
         patched_by: str | None = None,
     ) -> VerificationArtifact:
-        """Transitional wrapper delegating to the existing VPI verification suite."""
+        """Delegate to the VPI verification suite, honoring test monkeypatches and conftest cache."""
+        import backend.orchestrator as orch_pkg
+
+        orch_runner = getattr(orch_pkg, "run_verification_suite", None)
+        if orch_runner is not None and orch_runner is not _verifier_mod.run_verification_suite:
+            runner = orch_runner
+        elif self._verification_runner_override is not None:
+            runner = self._verification_runner_override
+        else:
+            runner = _verifier_mod.run_verification_suite
+
         return await run_verification_suite_async(
             sympy_code,
             cadabra_code=cadabra_code,
@@ -236,6 +292,7 @@ class PhysicsDomainPlugin:
             timeout_seconds=timeout_seconds,
             repair_attempts=repair_attempts,
             patched_by=patched_by,
+            runner=runner,
         )
 
     async def fetch_literature(
