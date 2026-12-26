@@ -2050,8 +2050,15 @@ async def stream_session_events(
     request: Request,
     principal: CurrentPrincipal,
     after_seq: int = Query(default=0, ge=0),
-) -> StreamingResponse:
+) -> Any:
     session = await _get_or_restore_session_async(session_id, principal)
+    if session.safety_blocked:
+        return _safety_blocked_response(
+            reason=session.safety_block_reason
+            or "Event stream suppressed: session blocked by safety policy gate.",
+            rule_id=session.safety_block_rule_id,
+            phase=session.phase.value,
+        )
     last_event_id = max(_parse_last_event_id(request.headers.get("last-event-id")), after_seq)
     pubsub = EVENT_PUBSUB
     if pubsub is not None:

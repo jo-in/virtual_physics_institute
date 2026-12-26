@@ -174,6 +174,10 @@ async def test_safety_blocked_session_http_endpoints_return_403(tmp_path: Path) 
             assert dir_resp.status_code == 403
             assert dir_resp.json()["error_code"] == "safety_blocked"
 
+            events_resp = await client.get(f"/api/sessions/{sid}/events")
+            assert events_resp.status_code == 403
+            assert events_resp.json()["error_code"] == "safety_blocked"
+
             # Snapshot redacts generated proposals/critiques/report/tree when safety_blocked
             snap_resp = await client.get(f"/api/sessions/{sid}")
             assert snap_resp.status_code == 200

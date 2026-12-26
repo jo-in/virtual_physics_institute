@@ -202,6 +202,11 @@ def test_issue21_native_cadabra_rejects_assertionless_and_try_except_and_surface
     assert res_swallow.status == "FAILED"
     assert "try/except" in res_swallow.stderr.lower()
 
+    semicolon_swallow = "{\\mu, \\nu}::Indices.\nex := A_{\\mu}; canonicalise(ex); try: assert False\nexcept Exception: pass\n"
+    res_semi = cadabra_prover.run_cadabra_verification(semicolon_swallow, timeout_seconds=5.0)
+    assert res_semi.status == "FAILED"
+    assert "try/except" in res_semi.stderr.lower()
+
     def _fake_native(_cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(
             args=_cmd, returncode=0, stdout="WARNING: numeric fallback only", stderr=""

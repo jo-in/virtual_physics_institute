@@ -905,7 +905,7 @@ def _setup_sandbox():
         "scipy.io", "scipy.datasets", "numpy.f2py", "numpy.ctypeslib", "numpy.testing",
         "sympy.external", "sympy.external.importtools",
         "sympy.printing.preview", "sympy.utilities.runtests", "sympy.utilities.matchpy_connector",
-        "sympy.testing", "sympy.plotting.experimental_lambdify", "sympy.interactive",
+        "sympy.testing", "sympy.plotting", "sympy.interactive",
     })
     _always_blocked_submodules = frozenset({
         "scipy.io", "scipy.datasets", "sympy.utilities.runtests",
@@ -1201,7 +1201,11 @@ def _setup_sandbox():
                     def _guarded_getattr(_attr_name):
                         if _attr_name in _ba:
                             _frame = _sys._getframe(1)
-                            if _frame is not None and _frame.f_code.co_filename == "<verification>":
+                            if (
+                                _frame is not None
+                                and _is_untrusted_frame(_frame.f_code.co_filename)
+                                and not _is_scipy_clone_module_frame(_frame)
+                            ):
                                 raise PermissionError(
                                     f"sandbox: submodule '{_rn}.{_attr_name}' is blocked"
                                 )

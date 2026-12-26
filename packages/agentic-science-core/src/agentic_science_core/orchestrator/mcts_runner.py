@@ -693,6 +693,16 @@ async def _execute_lemma_repair_rollout(
     if res.data.get("sympy_code"):
         target_node.sympy_code = str(res.data["sympy_code"])
 
+    session.evaluate_safety_gate(
+        "formalize_and_verify",
+        {
+            "generation": session.generation,
+            "lemma_id": lid,
+            "sympy_code": target_node.sympy_code,
+            "latex": target_node.latex,
+        },
+    )
+
     await verify_node_fn(
         graph, lid, timeout_seconds=session.verification_timeout_seconds
     )
@@ -718,6 +728,15 @@ async def _execute_lemma_repair_rollout(
     core_ansatz_latex = verified_nodes[-1].latex if verified_nodes else target_node.latex
     if all_verified:
         composed_code = graph.compose_final_proposal_code(require_all_verified=True)
+        session.evaluate_safety_gate(
+            "formalize_and_verify",
+            {
+                "generation": session.generation,
+                "lemma_id": lid,
+                "composed_code": composed_code,
+                "latex": core_ansatz_latex,
+            },
+        )
         verif = await session._run_verification(composed_code, "", "", None, 0, None)
         verif = session.apply_verification_strength(verif, core_ansatz_latex)
     else:

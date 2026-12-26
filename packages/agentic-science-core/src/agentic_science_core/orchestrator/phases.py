@@ -607,6 +607,14 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         context=f"repair:{prop.proposal_id}:attempt{attempt}",
                     )
                     prop.core_ansatz_latex = str(patch_data["new_ansatz_latex"])
+                    session.evaluate_safety_gate(
+                        "formalize_and_verify",
+                        {
+                            "generation": session.generation,
+                            "proposal_id": prop.proposal_id,
+                            "patch": dict(patch_data),
+                        },
+                    )
                     repaired = await session._run_verification(
                         str(patch_data["patched_sympy_code"]),
                         str(patch_data.get("patched_cadabra_code", prop.verification.cadabra_code)),

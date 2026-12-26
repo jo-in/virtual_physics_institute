@@ -501,7 +501,7 @@ def run_cadabra_verification(
     uncommented = _strip_cadabra_comments_and_strings(cdb_code)
     has_bridge_directives = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
     if cdb_bin and not has_bridge_directives:
-        if re.search(r"(?m)^\s*(?:try\s*:|except\b)", uncommented):
+        if re.search(r"(?<![A-Za-z0-9_])(?:try\s*:|except\b)", uncommented):
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             return ProverCheckResult(
                 prover="cadabra2",
