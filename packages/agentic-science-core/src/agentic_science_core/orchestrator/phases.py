@@ -177,12 +177,18 @@ async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
             parse_spec_fn = getattr(session.plugin, "parse_constraint_spec", None)
             if not callable(build_spec_prompt) or not callable(parse_spec_fn):
                 return
-            spec_res = await session.llm.call_agent_json_ex(
-                agent_id=spec_author_id,
-                agent_Role_prompt=(
+            build_spec_sys = getattr(session.plugin, "build_phase0_spec_system_prompt", None)
+            spec_role_prompt = (
+                build_spec_sys(spec_author.profile.name, spec_author.profile.role_title)
+                if callable(build_spec_sys)
+                else (
                     f"You are {spec_author.profile.name}, {spec_author.profile.role_title}. "
                     "Formalize an independent, executable Constraint Spec."
-                ),
+                )
+            )
+            spec_res = await session.llm.call_agent_json_ex(
+                agent_id=spec_author_id,
+                agent_Role_prompt=spec_role_prompt,
                 phase=session.phase.value,
                 generation=session.generation,
                 purpose="Phase-0 Frozen Constraint Spec",
