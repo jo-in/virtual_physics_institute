@@ -20,7 +20,7 @@ openssl rand -hex 32 > secrets/sandbox_token && chmod 640 secrets/sandbox_token
 docker compose up -d --build
 ```
 
-`docker compose` refuses to start while `POSTGRES_PASSWORD` is empty. Real environment variables always override `.env`; use `VPI_ENV_FILE=/path/to/file` to load a different file, or `VPI_DISABLE_DOTENV=1` to disable loading.
+`docker compose` refuses to start while `POSTGRES_PASSWORD` is empty. Real environment variables always override `.env`; use `ASC_ENV_FILE` / `VPI_ENV_FILE` to load a different file, or `ASC_DISABLE_DOTENV=1` / `VPI_DISABLE_DOTENV=1` to disable loading. Every `VPI_*` variable in this guide also accepts a canonical `ASC_*` equivalent (which takes precedence over `VPI_*`).
 
 Verify health:
 - `GET /healthz` -> `{"status": "ok"}` (unauthenticated liveness check)
@@ -136,16 +136,17 @@ When `VPI_REDIS_URL` is set, rate limits are shared across replicas through Redi
 
 ## 5. Database, Retention & Observability
 
-- **PostgreSQL Pool:** `DATABASE_URL=postgresql://...` enables `psycopg_pool.ConnectionPool` (`VPI_DB_POOL_MIN=2`, `VPI_DB_POOL_MAX=10`). Versioned SQL migrations under `migrations/` run automatically on startup and are recorded in `vpi_schema_migrations`.
+- **PostgreSQL Pool:** `DATABASE_URL=postgresql://...` enables `psycopg_pool.ConnectionPool` (`VPI_DB_POOL_MIN=2`, `VPI_DB_POOL_MAX=10`). Versioned SQL migrations (`001`–`017`, bundled inside `agentic-science-core` and synced with root `migrations/`) run automatically on startup and are recorded in `<prefix>schema_migrations` (`vpi_schema_migrations` for `vpi-physics`, domain-prefixed for new domains), followed by idempotent `domain_plugin.seed_defaults(store)` and `domain_plugin.extra_migrations()`.
 - **SQLite file permissions:** a new SQLite database directory is created `0700` and the database file is forced to `0600` on startup (SQLite gives `-wal`/`-shm` the same mode). Use PostgreSQL in production.
 - **Retention Pruning:** Configure `VPI_SESSION_RETENTION_DAYS` and invoke `PersistenceStore.prune_expired_sessions()` on a cron/maintenance schedule.
 - **Metrics & Logging:** `GET /metrics` (gated by `VPI_ENABLE_METRICS=1`, protected by admin auth `_require_admin`) serves Prometheus text exposition; storage locations are redacted on non-admin routes. `VPI_LOG_FORMAT=json` emits redacted single-line JSON logs with `request_id` (`X-Request-ID`) and `session_id`.
 
 ---
 
-## 6. CI Workflow
+## 6. CI & Release Workflows
 
-The CI workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) at the repository root.
+- **CI:** [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs lint (`ruff`), type-check (`mypy`), SAST (`bandit`), `pip-audit`, Python 3.11/3.13 tests, PostgreSQL integration tests, and `VPI_TEST_REAL_VERIFY=1` runs.
+- **Release:** [`.github/workflows/release.yml`](../.github/workflows/release.yml) automates ordered PyPI Trusted Publishing (OIDC: `agentic-science-sandbox` → `agentic-science-core` → `vpi-physics` / `vibe-bio` / `vci-chemistry`) and GHCR OCI sandbox image builds (`asc-sandbox-base`, `vpi-sandbox`, `vibe-sandbox`, `vci-sandbox`).
 
 ---
 
@@ -153,10 +154,11 @@ The CI workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/
 
 See [`KUBERNETES.md`](KUBERNETES.md) for reference manifests and the constraints that differ from Compose (PostgreSQL required, TLS-enabled `vpi-sandbox` remote verifier service in `deploy/k8s/vpi-sandbox.yaml`, single replica unless Redis and workers are added).
 
+---
 
-
-## Multi-Package Workspace & Sandbox Image Layering
+## 8. Multi-Package Workspace & Sandbox Image Layering
 
 - Install all workspace packages locally with `uv sync --all-packages --extra dev`.
-- Set `ASC_DOMAIN=physics` (or `vibe` / `chemistry`) for the API server and `ASC_SANDBOX_PLUGIN=physics` for the remote verifier sandbox.
-- Build the minimal base sandbox image from `docker/Dockerfile.sandbox-base` (`asc-sandbox-base`, installing only `agentic-science-sandbox` with build-time checks verifying `httpx`, `fastapi`, and `python-dotenv` are absent) and layer domain verifiers in `Dockerfile.sandbox` (`vpi-sandbox`) or `packages/{vibe-bio,vci-chemistry}/Dockerfile.sandbox`.
+- Set `ASC_DOMAIN=physics` (or `vibe` / `chemistry`) for the API server (`asc-server` / `vpi-server`) and `ASC_SANDBOX_PLUGIN=physics` for the remote verifier sandbox (`asc-sandbox`).
+- **Docker Compose (`Dockerfile.sandbox`):** Self-contained multi-stage UBI9 build installing the `sandbox` dependency group (`agentic-science-sandbox` + `sympy`/`numpy`/`scipy`/`mpmath`) and `packages/vpi-physics` with `--no-deps` so `httpx`, `fastapi`, `python-dotenv`, and `agentic_science_core` stay absent.
+- **Layered OCI Releases (`docker/Dockerfile.sandbox-base` + `packages/*/Dockerfile.sandbox`):** Build the minimal base image from `docker/Dockerfile.sandbox-base` (`asc-sandbox-base`, installing only `agentic-science-sandbox`), then layer domain verifiers in `packages/{vpi-physics,vibe-bio,vci-chemistry}/Dockerfile.sandbox` (`FROM asc-sandbox-base:latest`, installing domain compute libraries + `--no-deps` plugin package with build-time checks verifying `httpx`, `fastapi`, `python-dotenv`, and `agentic_science_core` are absent).

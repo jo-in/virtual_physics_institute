@@ -103,15 +103,17 @@ def _cache_orchestrator_verification(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _reset_in_memory_rate_limiters() -> None:
     """Prevent in-memory per-IP rate-limiter buckets from leaking across tests in a worker."""
-    sec = sys.modules.get("backend.security")
-    if sec is not None:
-        for attr in ("SESSION_CREATION_LIMITER", "BEARER_AUTH_FAILURE_LIMITER"):
-            limiter = getattr(sec, attr, None)
-            if limiter is not None:
-                limiter._events.clear()
-    app_mod = sys.modules.get("backend.app")
-    if app_mod is not None:
-        for attr in ("_LOGIN_LIMITER", "_OIDC_LIMITER"):
-            limiter = getattr(app_mod, attr, None)
-            if limiter is not None:
-                limiter._events.clear()
+    for mod_name in ("backend.security", "agentic_science_core.security"):
+        sec = sys.modules.get(mod_name)
+        if sec is not None:
+            for attr in ("SESSION_CREATION_LIMITER", "BEARER_AUTH_FAILURE_LIMITER"):
+                limiter = getattr(sec, attr, None)
+                if limiter is not None:
+                    limiter._events.clear()
+    for mod_name in ("backend.app", "agentic_science_core.app"):
+        app_mod = sys.modules.get(mod_name)
+        if app_mod is not None:
+            for attr in ("_LOGIN_LIMITER", "_OIDC_LIMITER", "_LLM_TEST_LIMITER"):
+                limiter = getattr(app_mod, attr, None)
+                if limiter is not None:
+                    limiter._events.clear()

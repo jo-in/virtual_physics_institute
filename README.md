@@ -22,7 +22,9 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 7. **Dual-Format Final Deliverable & Partial-Work Recovery:**
    - **Part I:** Plain Simplified Technical English Report (**ASD-STE100** style).
    - **Part II:** Full Technical Physics Paper with complete LaTeX derivations and multi-prover verification appendix.
-   - Aborted runs preserve partial work via an auto-compiled (or on-demand `POST /api/sessions/{id}/partial-report`) **`[INCOMPLETE]`** downloadable report alongside visible **↻ Resume Run** controls.
+   - Aborted runs preserve partial work via an auto-compiled (or on-demand `POST /api/sessions/{id}/partial-report`) **`[INCOMPLETE]`** downloadable report alongside visible **↻ Resume Run** controls (suppressed when a session is blocked by a domain fail-closed `SafetyPolicyGate`, which emits terminal `safety_gate_blocked`).
+8. **Modular 5-Package `uv` Workspace (`agentic-science-*`):**
+   - Organized into `packages/agentic-science-sandbox/` (minimal zero-egress sandbox runtime, `asc-sandbox`), `packages/agentic-science-core/` (domain-agnostic engine, manifest-driven UI via `GET /api/domain/manifest`, `SafetyPolicyGate`, `asc-server`), `packages/vpi-physics/` (physics plugin, `vpi-server`), plus `packages/vibe-bio/` (`vibe-server`) and `packages/vci-chemistry/` (`vci-server`) scaffolds. All `VPI_*` environment variables support canonical `ASC_*` equivalents (with `ASC_*` taking precedence).
 
 ## Documentation
 
@@ -34,18 +36,21 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 | [`docs/KUBERNETES.md`](docs/KUBERNETES.md) | Reference manifests for Kubernetes / OpenShift (untested on a live cluster; read the constraints first) |
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Using the UI and running a research session |
 | [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) | Tracked code quality and architecture review items |
+| [`docs/AGENTIC_SCIENCE_CORE_SPLIT_TASKS.md`](docs/AGENTIC_SCIENCE_CORE_SPLIT_TASKS.md) | Core/domain `uv` workspace split task tracker |
+| [`docs/AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md`](docs/AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md) | Pre-split baseline & env/API contract snapshot |
+| [`docs/requirements_specification.md`](docs/requirements_specification.md) | Functional & non-functional requirements reference |
 | [`benchmarks/README.md`](benchmarks/README.md) | Standalone opt-in paid LLM ablation harness (outside `pytest`, cost-/call-matched against a single model) |
 
 ## Quickstart
 
 ```bash
-uv sync                                  # creates .venv from the locked versions in uv.lock
-.venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8090
+uv sync --all-packages                   # creates .venv with all workspace packages from uv.lock
+.venv/bin/vpi-server                     # or: .venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8090
 ```
 
-Then open `http://127.0.0.1:8090` in your browser. The default benchmark LLM engine needs no API keys. For a production-style stack (PostgreSQL, nginx with TLS, and the isolated `vpi-sandbox` service) see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+Then open `http://127.0.0.1:8090` in your browser. The default benchmark LLM engine needs no API keys. When running via `asc-server` with multiple domain plugins installed, set `ASC_DOMAIN=physics` (or `vibe` / `chemistry`); for the remote verifier sandbox (`asc-sandbox`), set `ASC_SANDBOX_PLUGIN=physics`. For a production-style stack (PostgreSQL, nginx with TLS, and the isolated `vpi-sandbox` service) see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
-**Configuration and secrets** are read from a `.env` file in the project root (copy `.env.example`, `chmod 600 .env`). The file is gitignored and loaded at startup by `backend/__init__.py`; variables already set in the real environment always win. Set `VPI_ENV_FILE` to load another file or `VPI_DISABLE_DOTENV=1` to skip loading (the test suite does). Note that setting `VPI_API_TOKEN`, `VPI_API_TOKENS` or OIDC turns off the loopback-only development mode, so the UI will ask you to sign in.
+**Configuration and secrets** are read from a `.env` file in the project root (copy `.env.example`, `chmod 600 .env`). The file is gitignored and loaded at startup by `agentic_science_core/__init__.py` (re-exported via `backend/__init__.py`); variables already set in the real environment always win. Set `ASC_ENV_FILE` / `VPI_ENV_FILE` to load another file or `ASC_DISABLE_DOTENV=1` / `VPI_DISABLE_DOTENV=1` to skip loading (the test suite does). Every `VPI_*` variable below also accepts a canonical `ASC_*` name (which takes precedence). Note that setting `VPI_API_TOKEN`, `VPI_API_TOKENS` or OIDC turns off the loopback-only development mode, so the UI will ask you to sign in.
 
 ## Security & Runtime Configuration
 
@@ -81,21 +86,21 @@ By default a single process runs everything: auto-runs are asyncio tasks in the 
 | `VPI_WORKER_MODE=external` | Together with `VPI_REDIS_URL`: `POST /api/sessions` (with `auto_run`) enqueues a job in a Redis queue instead of running in the API process, and per-session locks (`advance`, `mcts-rollout`, `fork`) become Redis locks shared with the workers. Start workers with `python -m backend.worker` (requires `VPI_REDIS_URL` and the same database; use PostgreSQL). Client-supplied API keys are never persisted, so such sessions need server-side provider keys (otherwise `409`). |
 | `VPI_MAX_CACHED_SESSIONS` | LRU cap on sessions kept in memory per API process (default 64); evicted sessions are rehydrated from the store. |
 
-The Docker image installs the `postgres` and `metrics` extras only; add `--extra scale` to its `uv sync` line to run Redis-backed replicas or workers, and see the notes in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) on per-replica run caps.
+The Docker image (`Dockerfile`) already installs the `postgres`, `metrics`, and `scale` extras (the bundled `docker-compose.yml` does not include Redis or a separate worker service by default); see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for per-replica run caps.
 
 ## Development Checks
 
 ```bash
-uv sync --extra dev                      # installs the locked versions from uv.lock (add `--extra postgres` for PostgreSQL)
+uv sync --all-packages --extra dev       # installs all workspace packages + locked dev deps from uv.lock (add `--extra postgres` for PostgreSQL)
 .venv/bin/ruff check .                   # lint (config in pyproject.toml; `--fix` applies safe fixes)
-.venv/bin/mypy                           # type-check backend/ and sandbox_service/
-.venv/bin/bandit -q -r backend sandbox_service -c pyproject.toml   # SAST; silent when clean
+.venv/bin/mypy                           # type-check packages/*, backend/, and sandbox_service/
+.venv/bin/bandit -q -r packages backend sandbox_service -c pyproject.toml   # SAST; silent when clean
 .venv/bin/pip-audit --local              # known-vulnerability scan of the installed dependencies
 ```
 
-The same checks run in CI (`.github/workflows/ci.yml`) on every push and pull request, plus a weekly scheduled run so new advisories are caught without a code change. CI has separate jobs for lint/types (`ruff`, `mypy`), SAST and dependency audit (`bandit`, `pip-audit`), the test suite on Python 3.11 and 3.13, the PostgreSQL integration tests, and a full run with `VPI_TEST_REAL_VERIFY=1`. A Bandit finding that is a reviewed false positive carries an inline `# nosec Bxxx` with the reason on the line above.
+The same checks run in CI (`.github/workflows/ci.yml`) on every push and pull request, plus a weekly scheduled run so new advisories are caught without a code change. Tagged releases are automated via `.github/workflows/release.yml` (ordered PyPI Trusted Publishing OIDC + GHCR OCI sandbox images). CI has separate jobs for lint/types (`ruff`, `mypy`), SAST and dependency audit (`bandit`, `pip-audit`), the test suite on Python 3.11 and 3.13, the PostgreSQL integration tests, and a full run with `VPI_TEST_REAL_VERIFY=1`. A Bandit finding that is a reviewed false positive carries an inline `# nosec Bxxx` with the reason on the line above.
 
-**PostgreSQL:** SQLite is the default and needs nothing extra. To persist to PostgreSQL set `DATABASE_URL=postgresql://…` (or `VPI_DATABASE_URL`) and install the optional driver: `uv sync --extra postgres` (or `pip install "virtual-physics-institute[postgres]"`). Versioned migrations in `migrations/` run automatically at startup.
+**PostgreSQL:** SQLite is the default and needs nothing extra. To persist to PostgreSQL set `DATABASE_URL=postgresql://…` (or `VPI_DATABASE_URL`) and install the optional driver: `uv sync --all-packages --extra postgres` (or `pip install "agentic-science-core[postgres]"`). Versioned migrations (`001`–`017`, bundled in `agentic-science-core` and synced with root `migrations/`) run automatically at startup.
 
 ## Running Tests
 
@@ -105,8 +110,7 @@ The same checks run in CI (`.github/workflows/ci.yml`) on every push and pull re
 VPI_TEST_REAL_VERIFY=1 .venv/bin/pytest   # everything, with every verification hitting the real sandbox
 ```
 
-Tests live in two folders: `tests/unit/` (markers `unit`, `static`) and `tests/integration/` (markers `integration`, `e2e`).
-Run just one folder, e.g. `.venv/bin/pytest tests/unit` (~0.1 s).
+Tests live across `tests/unit/`, `tests/integration/`, `packages/agentic-science-core/tests/unit/`, and `packages/vpi-physics/tests/unit/` (configured in `pyproject.toml` `testpaths`). Run just unit/static tests with `.venv/bin/pytest tests/unit packages/agentic-science-core/tests/unit packages/vpi-physics/tests/unit`.
 Every test carries exactly one category marker, and its folder must match; both are enforced at collection time in `tests/conftest.py`:
 
 | Marker | Meaning |

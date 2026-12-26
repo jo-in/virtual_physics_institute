@@ -87,7 +87,15 @@ from .roles import role_candidates
 from .search_runners import run_beam_search_batch, run_sequential_halving_batch
 
 logger = logging.getLogger("agentic_science_core.orchestrator")
-run_verification_suite_async: Callable[..., Awaitable[VerificationArtifact]] | None = None
+
+
+async def _default_run_verification_suite_async(*_args: Any, **_kwargs: Any) -> VerificationArtifact:
+    raise RuntimeError("No default verification runner configured.")
+
+
+run_verification_suite_async: Callable[..., Awaitable[VerificationArtifact]] | None = (
+    _default_run_verification_suite_async
+)
 _DEFAULT_RUN_VERIFICATION_SUITE_ASYNC = run_verification_suite_async
 
 
@@ -392,6 +400,8 @@ class DeliberationSession:
         }
 
         st = rec["state"]
+        resolved_plugin = domain_plugin or load_domain_plugin()
+        plugin_default_roster = list(resolved_plugin.default_roster()) or DEFAULT_ROSTER
         saved_agents = st.get("agents", [])
         restored_roster: list[AgentProfile] = []
         for saved_ag in saved_agents:
@@ -400,11 +410,10 @@ class DeliberationSession:
             if "role" not in prof_data:
                 # Sessions persisted before roles existed: inherit the default role.
                 prof_data["role"] = next(
-                    (p.role for p in DEFAULT_ROSTER if p.agent_id == aid), "proposer"
+                    (p.role for p in plugin_default_roster if p.agent_id == aid), "proposer"
                 )
             restored_roster.append(AgentProfile(**prof_data))
 
-        resolved_plugin = domain_plugin or load_domain_plugin()
         deser_spec = getattr(resolved_plugin, "deserialize_constraint_spec", None)
         restored_spec = (
             deser_spec(st["constraint_spec"])
@@ -503,7 +512,7 @@ class DeliberationSession:
                 saved_ag["profile"]["role"] = (
                     known.profile.role
                     if known is not None
-                    else next((p.role for p in DEFAULT_ROSTER if p.agent_id == aid), "proposer")
+                    else next((p.role for p in plugin_default_roster if p.agent_id == aid), "proposer")
                 )
             session.agents[aid] = AgentRuntimeState(**saved_ag)
 

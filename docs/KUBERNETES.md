@@ -36,9 +36,9 @@ What replaces the Compose services:
 |---|---|
 | `nginx` (TLS, redirect, SSE settings) | Route or Ingress controller (TLS termination, HTTP→HTTPS redirect, long timeouts) |
 | `postgres` container | PostgreSQL operator or managed service (not a hand-written StatefulSet) |
-| `vpi_net` + fixed nginx IP | `NetworkPolicy` + `VPI_FORWARDED_ALLOW_IPS` set to the router/ingress address range |
-| `.env` file | `Secret` (credentials) and `ConfigMap` (everything else), injected as environment variables |
-| `vpi-verifier` image + docker/podman | Not available in a pod; see section 3 |
+| `vpi_net` + fixed nginx IP | `NetworkPolicy` + both `VPI_TRUSTED_PROXIES` and `VPI_FORWARDED_ALLOW_IPS` set to the router/ingress address range |
+| `.env` file | `Secret` (credentials) and `ConfigMap` (everything else), injected as environment variables (`ASC_*` canonical prefix takes precedence over `VPI_*`) |
+| `vpi-sandbox` container (`Dockerfile.sandbox` over internal `vpi_sandbox_net`) | Dedicated `vpi-sandbox` Deployment + Service + zero-egress `NetworkPolicy` (`deploy/k8s/vpi-sandbox.yaml`); see section 3 |
 
 ---
 
@@ -69,12 +69,13 @@ tested here.
 In Kubernetes and OpenShift environments, verification isolation is achieved by deploying the dedicated `vpi-sandbox`
 service (`deploy/k8s/vpi-sandbox.yaml`) and configuring `VPI_VERIFIER_MODE=remote` and `VPI_VERIFIER_URL=https://vpi-sandbox.vpi.svc.cluster.local:8091`.
 
-The `vpi-sandbox` pod runs with minimal privileges:
+The `vpi-sandbox` pod (`deploy/k8s/vpi-sandbox.yaml`) runs with minimal privileges:
 * Non-root UID/GID `65532:65532`, `allowPrivilegeEscalation: false`, all capabilities dropped, `seccompProfile: RuntimeDefault`, read-only root filesystem;
 * `automountServiceAccountToken: false`, zero access to cluster API credentials or application secrets;
+* `ASC_SANDBOX_PLUGIN: "physics"`, `terminationGracePeriodSeconds: 195`, split `--liveness` (`startupProbe`/`livenessProbe`) and `--readiness` (`readinessProbe`) exec probes, and a `PodDisruptionBudget` (`minAvailable: 1`);
 * Dedicated Secret `vpi-sandbox-token` for `X-Sandbox-Token` authentication;
 * `NetworkPolicy` enforcing strict ingress from `vpi-app` / `vpi-worker` on TCP 8091 and total denial of egress (`egress: []`);
-* Optional sandboxed runtime (`runtimeClassName: gvisor`).
+* Optional cluster-specific sandboxed runtime (e.g., adding `runtimeClassName: gvisor` if your cluster provides one — not set in the stock manifest).
 
 ---
 
@@ -110,6 +111,9 @@ metadata:
   name: vpi-config
   namespace: vpi
 data:
+  # Domain plugin selector (Dockerfile defaults to physics; set vibe/chemistry for other domains).
+  # Every VPI_* setting below also accepts a canonical ASC_* equivalent (which takes precedence).
+  ASC_DOMAIN: "physics"
   VPI_ENV: "production"
   VPI_LOG_FORMAT: "json"
   VPI_ENABLE_DOCS: "0"
@@ -228,8 +232,13 @@ spec:
             defaultMode: 0440
         - name: sandbox-tls
           secret:
+            # Project ONLY ca.crt (never mount the sandbox's tls.key into vpi-app);
+            # alternatively mount a dedicated CA ConfigMap/Secret.
             secretName: vpi-sandbox-tls
             defaultMode: 0440
+            items:
+              - key: ca.crt
+                path: ca.crt
 ---
 apiVersion: v1
 kind: Service
@@ -245,9 +254,9 @@ spec:
 
 Notes:
 
-* Resource figures are a starting point. Each verification subprocess may use up to 2 GiB of address space and up to
-  `VPI_MAX_CONCURRENT_VERIFICATIONS` (default 4) run at once, so memory, not CPU, is the usual limit. Tune from
-  observed usage.
+* Resource figures are a starting point. With `VPI_VERIFIER_MODE: "remote"`, verification subprocesses run inside the
+  `vpi-sandbox` pods (3 GiB memory limit in `deploy/k8s/vpi-sandbox.yaml`), not inside `vpi-app`; tune `vpi-app`
+  memory for FastAPI/SSE/session-cache overhead from observed usage.
 * On shutdown the application cancels running auto-run tasks and waits about 5 seconds. Sessions are persisted at phase
   boundaries; after a restart resume an interrupted run with `POST /api/sessions/{id}/resume?auto_run=true`. Runs that
   were started with client-supplied API keys cannot be resumed unless the same provider keys exist in `vpi-secrets`
@@ -324,8 +333,9 @@ one rate-limit bucket. Fix the address preservation rather than widening trust.
 ### Network policies
 
 The bundled nginx also rate-limits `/api/auth/*` and `POST /api/sessions` per path; a Route or Ingress cannot do that per
-path, so only the application's own limiters (login 10/min, OIDC 30/min, session creation `VPI_SESSIONS_PER_MINUTE`)
-apply. Add edge rate limiting through your controller if you need it.
+path, so only the application's own limiters (login 10/min, OIDC 30/min, invalid Bearer auth
+`VPI_BEARER_AUTH_FAILURES_PER_MINUTE` default 20/min fail-closed, `/api/llm/test` 20/min, and session creation
+`VPI_SESSIONS_PER_MINUTE`) apply. Add edge rate limiting through your controller if you need it.
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -376,7 +386,7 @@ spec:
 Adjust the PostgreSQL rule to your database, and add rules for an internal LLM gateway or Ollama if you use one (and
 list its host in `VPI_ALLOWED_LLM_HOSTS`). Standard `NetworkPolicy` cannot filter by hostname; use your CNI's FQDN
 policy or an OpenShift `EgressFirewall` to allow only the specific provider hostnames. For the Route to reach the
-pods, `VPI_FORWARDED_ALLOW_IPS` must match where router traffic originates: the pod network CIDR when routers run on the
+pods, both `VPI_TRUSTED_PROXIES` and `VPI_FORWARDED_ALLOW_IPS` must match where router traffic originates: the pod network CIDR when routers run on the
 pod network (`oc get network.config cluster -o jsonpath='{.spec.clusterNetwork[*].cidr}'`), or the node/machine network
 when the router uses host networking.
 
@@ -406,7 +416,8 @@ when the router uses host networking.
             automountServiceAccountToken: false
             securityContext:
               runAsNonRoot: true
-              runAsUser: 10001          # Kubernetes only; delete on OpenShift
+              runAsUser: 65532          # Matches Dockerfile UID/GID 65532; delete on OpenShift
+              runAsGroup: 65532
               seccompProfile: {type: RuntimeDefault}
             containers:
               - name: prune
@@ -511,8 +522,12 @@ image built with the `scale` extra (included by default in the stock `Dockerfile
                defaultMode: 0440
            - name: sandbox-tls
              secret:
+               # Project ONLY ca.crt (never mount the sandbox's tls.key into vpi-worker).
                secretName: vpi-sandbox-tls
                defaultMode: 0440
+               items:
+                 - key: ca.crt
+                   path: ca.crt
    ```
 
    The worker exposes no port and has no health endpoint, so the manifest has no probes or Service. Give it the same
@@ -524,7 +539,7 @@ image built with the `scale` extra (included by default in the stock `Dockerfile
 Operational notes for this mode:
 
 * A job is moved to a Redis "processing" list while it runs and removed when the worker finishes it. On startup the worker
-  calls `requeue_inflight(lock=lock)` to re-enqueue orphaned (unlocked) jobs from `vpi:jobs:deliberation:processing`, and handles `SIGTERM`
+  calls `requeue_inflight(lock=lock)` to re-enqueue orphaned (unlocked) jobs from `{prefix}:jobs:deliberation:processing` (`vpi:jobs:deliberation:processing` for Physics), and handles `SIGTERM`
   gracefully to finish or release its active job cleanly. If a pod is hard-killed (`SIGKILL`), its session lock expires
   after its TTL (300 s) and you can also recover via `POST /api/sessions/{id}/resume?auto_run=true`.
 * Cancelling a session sets a Redis flag that the worker checks between phases, so cancellation takes effect at the next

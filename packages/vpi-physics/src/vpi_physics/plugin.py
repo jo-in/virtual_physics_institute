@@ -323,6 +323,12 @@ class PhysicsDomainPlugin:
     def deserialize_constraint_spec(self, raw: dict[str, Any]) -> PhysicsConstraintSpec:
         return PhysicsConstraintSpec.model_validate(raw)
 
+    def build_phase0_spec_system_prompt(self, author_name: str, role_title: str) -> str:
+        return (
+            f"You are {author_name}, {role_title}. "
+            "Formalize an independent, executable Physics Constraint Spec."
+        )
+
     def build_phase0_spec_prompt(self, *args: Any, **kwargs: Any) -> str:
         return build_phase0_spec_prompt(*args, **kwargs)
 

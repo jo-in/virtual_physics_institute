@@ -8,10 +8,25 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agentic_science_core.metrics import record_prover_run
-from agentic_science_core.schemas import ProverCheckResult, VerificationArtifact, VerificationStatus
+from agentic_science_sandbox.models import ProverCheckResult, VerificationStatus
+
+if TYPE_CHECKING:
+    from agentic_science_core.metrics import record_prover_run
+    from agentic_science_core.schemas import VerificationArtifact
+else:
+    try:
+        from agentic_science_core.metrics import record_prover_run
+    except ImportError:
+        def record_prover_run(prover: str, status: str, duration_seconds: float) -> None:
+            del prover, status, duration_seconds
+            return None
+
+    try:
+        from agentic_science_core.schemas import VerificationArtifact
+    except ImportError:
+        from agentic_science_sandbox.models import VerificationArtifact
 from agentic_science_sandbox.sandbox import (
     DEFAULT_MAX_CONCURRENT_VERIFICATIONS as DEFAULT_MAX_CONCURRENT_VERIFICATIONS,
 )
@@ -152,10 +167,20 @@ def run_verification_suite(
         if c.stderr
     ]
 
+    code_artifacts: dict[str, str] = {}
+    if cadabra_code:
+        code_artifacts["cadabra2"] = cadabra_code
+    if lean4_code:
+        code_artifacts["lean4"] = lean4_code
+    extra_artifact_fields: dict[str, Any] = {}
+    if "cadabra_code" in VerificationArtifact.model_fields:
+        extra_artifact_fields["cadabra_code"] = cadabra_code
+    if "lean4_code" in VerificationArtifact.model_fields:
+        extra_artifact_fields["lean4_code"] = lean4_code
+
     artifact = VerificationArtifact(
         code=sympy_code,
-        cadabra_code=cadabra_code,
-        lean4_code=lean4_code,
+        code_artifacts=code_artifacts,
         status=overall,
         stdout="\n".join(stdout_parts)[:4000],
         stderr="\n".join(stderr_parts)[:4000],
@@ -164,6 +189,7 @@ def run_verification_suite(
         patched_by=patched_by,
         checks=checks,
         verification_warnings=extra_warnings,
+        **extra_artifact_fields,
     )
     return apply_verification_strength(artifact)
 

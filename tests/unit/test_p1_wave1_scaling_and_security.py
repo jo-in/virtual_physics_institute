@@ -191,7 +191,14 @@ async def test_p1_7_redis_job_queue_discards_poison_json_and_acks_exact_raw() ->
 def test_p1_25_postgres_advisory_lock_casts_oid_parameters() -> None:
     from pathlib import Path
 
-    src = (Path(__file__).resolve().parents[2] / "backend" / "worker.py").read_text(encoding="utf-8")
+    src = (
+        Path(__file__).resolve().parents[2]
+        / "packages"
+        / "agentic-science-core"
+        / "src"
+        / "agentic_science_core"
+        / "worker.py"
+    ).read_text(encoding="utf-8")
     assert "classid = %s::oid AND objid = %s::oid" in src
     assert "granted = true" in src
     assert "current_database()" in src

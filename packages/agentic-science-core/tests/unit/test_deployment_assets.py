@@ -75,3 +75,66 @@ def test_release_workflow_enforces_ordered_oidc_pypi_and_oci_publishing() -> Non
     # OCI sandbox image targets
     for image_name in ("asc-sandbox-base", "vpi-sandbox", "vibe-sandbox", "vci-sandbox"):
         assert image_name in text, f"Missing OCI target {image_name} in release.yml"
+
+
+@pytest.mark.static
+def test_root_static_and_migrations_stay_synced_with_packages() -> None:
+    """Prevent drift between canonical package assets and root compatibility copies (no symlinks on Windows)."""
+    root_mig = ROOT / "migrations"
+    core_mig = CORE_SRC / "migrations"
+    root_sql = {p.name: p.read_bytes() for p in root_mig.glob("*.sql")}
+    core_sql = {p.name: p.read_bytes() for p in core_mig.glob("*.sql")}
+    assert set(root_sql) == set(core_sql), (
+        f"Migration file set mismatch: root-only={set(root_sql) - set(core_sql)}, "
+        f"core-only={set(core_sql) - set(root_sql)}"
+    )
+    for name, core_bytes in core_sql.items():
+        assert root_sql[name] == core_bytes, f"Root migrations/{name} drifted from core package copy"
+
+    root_static = ROOT / "static"
+    core_static = CORE_SRC / "static"
+    for core_file in sorted(core_static.rglob("*")):
+        if not core_file.is_file():
+            continue
+        rel = core_file.relative_to(core_static)
+        if "vendor" in rel.parts:
+            continue
+        root_file = root_static / rel
+        assert root_file.is_file(), f"Missing root static/{rel.as_posix()}"
+        assert root_file.read_bytes() == core_file.read_bytes(), (
+            f"Root static/{rel.as_posix()} drifted from core package copy"
+        )
+
+    vpi_domain_js = (
+        ROOT / "packages" / "vpi-physics" / "src" / "vpi_physics" / "static" / "domain_physics.js"
+    )
+    root_domain_js = root_static / "js" / "domain_physics.js"
+    assert vpi_domain_js.is_file() and root_domain_js.is_file()
+    assert root_domain_js.read_bytes() == vpi_domain_js.read_bytes(), (
+        "Root static/js/domain_physics.js drifted from packages/vpi-physics copy"
+    )
+    domain_js_text = vpi_domain_js.read_text(encoding="utf-8")
+    assert '"/static/js/state.js"' in domain_js_text
+    assert '"./state.js"' not in domain_js_text
+
+
+@pytest.mark.static
+def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> None:
+    root_df = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    for stub in (
+        "packages/agentic-science-core/pyproject.toml",
+        "packages/vibe-bio/pyproject.toml",
+        "packages/vci-chemistry/pyproject.toml",
+    ):
+        assert stub in root_df, f"Dockerfile.sandbox missing workspace manifest {stub}"
+    assert "--no-editable" in root_df
+    assert "uv sync --frozen --no-default-groups --no-install-project --only-group sandbox --no-editable" in root_df
+    assert "--no-deps --no-cache ./packages/vpi-physics" in root_df
+
+    layered_df = (ROOT / "packages" / "vpi-physics" / "Dockerfile.sandbox").read_text(
+        encoding="utf-8"
+    )
+    assert "uv export --frozen --no-default-groups --only-group sandbox --no-emit-workspace" in layered_df
+    assert '"sympy>=1.12"' not in layered_df
+    assert layered_df.count('CMD ["asc-sandbox"]') == 2
+    assert 'CMD ["python", "-m", "sandbox_service"]' not in layered_df

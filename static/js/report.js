@@ -144,7 +144,7 @@ export function renderFinalReport() {
       <h3 style="margin-top:16px;margin-bottom:6px;font-size:14px;">Appendix: ${
         isSpecVerified
           ? "Spec-Verified Multi-Prover Verification"
-          : "Automated Script Checks (SymPy + Cadabra2 + Lean 4 / PhysLean)"
+          : "Automated Verification Checks"
       }</h3>
       ${scopeNote}
       ${

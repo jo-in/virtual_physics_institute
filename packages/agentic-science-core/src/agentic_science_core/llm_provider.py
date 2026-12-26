@@ -469,7 +469,7 @@ def resolve_agent_llm_configs(
     Precedence: explicit override > preset assignment > preset pool (for researchers
     the preset does not name, e.g. newly added ones) > session default.
     """
-    ids = agent_ids or [a.agent_id for a in DEFAULT_ROSTER]
+    ids = agent_ids or [a.agent_id for a in DEFAULT_ROSTER] or list((agent_overrides or {}).keys())
     roles = agent_roles or {}
     preset_map: dict[str, LLMConfig] = DECORRELATION_PRESET_SPECS.get(
         decorrelation_preset, {}
@@ -936,11 +936,12 @@ class BudgetedLLMClient:
         self.budget = budget_guard
         self.decorrelation_preset = decorrelation_preset
         self._http_client = http_client
+        effective_agent_ids = agent_ids or list(budget_guard._agent_max_calls.keys())
         self.agent_configs = resolve_agent_llm_configs(
             default_config=config,
             decorrelation_preset=decorrelation_preset,
             agent_overrides=agent_overrides,
-            agent_ids=agent_ids,
+            agent_ids=effective_agent_ids,
             agent_roles=agent_roles,
         )
         self.decorrelation_summary = compute_decorrelation_summary(

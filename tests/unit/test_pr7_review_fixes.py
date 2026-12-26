@@ -786,7 +786,14 @@ def test_pr7_followup_7_and_17_llm_nested_block_and_gpt5_and_delimited_retry() -
         lp.parse_delimited_response(bad_nested, ("sympy_code",))
 
     # #7: Check gpt-5 handling and delimited truncation hint in source
-    src = (ROOT / "backend" / "llm_provider.py").read_text(encoding="utf-8")
+    src = (
+        ROOT
+        / "packages"
+        / "agentic-science-core"
+        / "src"
+        / "agentic_science_core"
+        / "llm_provider.py"
+    ).read_text(encoding="utf-8")
     assert 'r"^gpt-5(?:$|[.-])"' in src
     assert "truncated at the token limit before finishing" in src
     assert "max(env_base, prof_base)" in src

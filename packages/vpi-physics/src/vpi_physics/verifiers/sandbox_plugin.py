@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from agentic_science_core.schemas import ProverCheckResult
+from agentic_science_sandbox.models import ProverCheckResult
 from agentic_science_sandbox.sandbox import resolve_verifier_hook
 
 from vpi_physics.verifiers.cadabra_prover import (

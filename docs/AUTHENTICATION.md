@@ -3,10 +3,12 @@
 The institute has three ways to identify a caller. They share one authorization model: a `Principal`
 (`user_id`, `role`) owns sessions (`owner_id`); admins see everything, users see their own.
 
+> **Environment & Cookie Namespacing:** Every `VPI_*` environment variable below also accepts a canonical `ASC_*` name (which takes precedence over `VPI_*`). Session and OIDC cookies are namespaced by the active `DomainManifest.namespace_prefix` (`{prefix}_session`, `{prefix}_oidc_bind`, `{prefix}_token` — i.e., `vpi_*` for `physics`, `vibe_*` for `vibe`, `vci_*` for `chemistry`).
+
 | Caller | Credential | Intended use |
 |---|---|---|
-| Browser user | **OIDC login** → opaque server-side session cookie (`vpi_session`) | Production, multi-user |
-| Script / worker / CI | `Authorization: Bearer <service token>` (`VPI_API_TOKEN`, `VPI_API_TOKENS`) | Service accounts |
+| Browser user | **OIDC login** → opaque server-side session cookie (`{prefix}_session`, `vpi_session` for Physics) | Production, multi-user |
+| Script / worker / CI | `Authorization: Bearer <service token>` (`ASC_API_TOKEN`/`VPI_API_TOKEN`, `ASC_API_TOKENS`/`VPI_API_TOKENS`) | Service accounts |
 | Developer on localhost | *Nothing* (loopback only) | **Local-development exception** — see below |
 
 ## 1. OIDC login with opaque sessions
@@ -106,7 +108,7 @@ When **neither** a service token **nor** `VPI_OIDC_ISSUER` is configured:
 
 * only **direct loopback** peers (`127.0.0.1`, `::1`) are served, as `local` / `admin`;
 * `TrustedHostGuardMiddleware` enforces a loopback-only `Host` header allowlist (`localhost`, `127.0.0.1`, `::1`, any port) and rejects any other `Host` header with HTTP `400 Invalid host header` to block DNS-rebinding attacks from malicious web pages (set `VPI_ALLOWED_HOSTS` to explicitly allowlist hostnames in any deployment mode);
-* any request carrying `X-Forwarded-For` or `Forwarded` is refused (`403`), so a reverse proxy in front of a
+* any request carrying any proxy forwarding header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, or `CF-Connecting-IP`) is refused (`403`), so a reverse proxy in front of a
   forgotten configuration cannot expose the API;
 * every remote peer is refused (`403`).
 
@@ -118,7 +120,7 @@ be configured with OIDC and/or a token.
 
 ## 4. Authorization
 
-Every `/api/*` route except the `/api/auth/*` endpoints requires a `Principal`; `/healthz` and `/readyz` are public.
+Every `/api/*` route except the `/api/auth/*` endpoints and `GET /api/domain/manifest` requires a `Principal`; `/healthz` and `/readyz` are public.
 
 * **Sessions:** each session records its `owner_id`. Users can list and access only their own sessions; admins can
   access all of them (`403` otherwise).
@@ -129,7 +131,7 @@ Every `/api/*` route except the `/api/auth/*` endpoints requires a `Principal`; 
 
 ### Rate limiting
 
-Limiters key on the client address (`X-Forwarded-For` only from peers matching `VPI_TRUSTED_PROXIES`, or when `VPI_TRUST_PROXY_HEADERS=1`, using its right-most entry). Invalid `Authorization: Bearer` attempts are throttled per IP via `VPI_BEARER_AUTH_FAILURES_PER_MINUTE` (default `20`), and lockout is checked *before* token validation (`ensure_not_limited_async`) so locked-out IPs receive `429` before candidate tokens are tested while clean IPs presenting valid tokens are never penalized. Without `VPI_REDIS_URL` counters are per process; with it they are shared across replicas. If the shared
+Limiters key on the client address (`X-Forwarded-For` — falling back to `X-Real-IP` when `X-Forwarded-For` is absent — only from peers matching `VPI_TRUSTED_PROXIES`, or when `VPI_TRUST_PROXY_HEADERS=1`, using the right-most `X-Forwarded-For` entry). Invalid `Authorization: Bearer` attempts are throttled per IP via `VPI_BEARER_AUTH_FAILURES_PER_MINUTE` (default `20`), and lockout is checked *before* token validation (`ensure_not_limited_async`) so locked-out IPs receive `429` before candidate tokens are tested while clean IPs presenting valid tokens are never penalized. Without `VPI_REDIS_URL` counters are per process; with it they are shared across replicas. If the shared
 backend fails, the login and OIDC limiters answer `503` instead of falling back to per-process counters, while others
 (for example session creation) fall back and log a warning. `VPI_RATE_LIMIT_FAIL_MODE=closed|open` applies one
 behaviour to every limiter. The bundled nginx additionally limits `/api/auth/*` to 30 requests/min per address.

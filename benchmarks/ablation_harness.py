@@ -56,10 +56,13 @@ from agentic_science_core.evals.runner import (  # noqa: E402
     summarize_arm,
 )
 from agentic_science_core.evals.schemas import EvalArm, EvalCase, EvalReport, EvalRunResult  # noqa: E402
+from agentic_science_core.schemas import LLMConfig, LLMProviderName  # noqa: E402
 from vpi_physics.evals.arms import PHYSICS_EVAL_ARMS as DEFAULT_ARMS  # noqa: E402
 from vpi_physics.evals.cases import list_eval_cases  # noqa: E402
-
-from backend.schemas import LLMConfig, LLMProviderName  # noqa: E402
+from vpi_physics.evals.grader import grade_submission_async  # noqa: E402
+from vpi_physics.plugin import PhysicsDomainPlugin  # noqa: E402
+from vpi_physics.verifiers.coupling import apply_verification_strength  # noqa: E402
+from vpi_physics.verifiers.suite import run_verification_suite_async  # noqa: E402
 
 DEFAULT_TIER2_CASES: tuple[str, ...] = (
     "qcd_beta_2loop_caswell",
@@ -257,6 +260,7 @@ async def run_budgeted_ablation(
     cumulative_usd = 0.0
     budget_halted = False
     is_live = llm_config.provider != "benchmark"
+    physics_plugin = PhysicsDomainPlugin()
 
     pair_idx = 0
     for arm in arms:
@@ -296,6 +300,9 @@ async def run_budgeted_ablation(
                         llm_config=llm_config,
                         max_usd_budget=run_cap,
                         timeout_seconds=timeout_seconds,
+                        verifier=run_verification_suite_async,
+                        grader=grade_submission_async,
+                        strength_checker=apply_verification_strength,
                     )
                 else:
                     result = await run_vpi_arm(
@@ -305,6 +312,8 @@ async def run_budgeted_ablation(
                         max_usd_budget=run_cap,
                         allow_arxiv=False,
                         timeout_seconds=timeout_seconds,
+                        domain_plugin=physics_plugin,
+                        grader=grade_submission_async,
                     )
                 cumulative_usd += result.estimated_cost_usd
             runs.append(result)
@@ -359,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cases = list_eval_cases(_split_csv(args.cases))
-        arms = list_eval_arms(_split_csv(args.arms))
+        arms = list_eval_arms(_split_csv(args.arms), arms=DEFAULT_ARMS)
     except KeyError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

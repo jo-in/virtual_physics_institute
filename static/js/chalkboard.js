@@ -519,7 +519,7 @@ export function renderProverToolchains(provers) {
   const labels = {
     sympy: "SymPy CAS",
     cadabra2: "Cadabra2 Tensor",
-    lean4: "Lean 4 / PhysLean",
+    lean4: "Lean 4",
   };
   el.innerHTML = Object.entries(provers)
     .map(
