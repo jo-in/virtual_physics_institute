@@ -916,20 +916,37 @@ class PersistenceStore:
         kwargs.setdefault("domain_id", self._domain_id)
         self.write_rows(session_row=self.session_row(**kwargs))
 
-    def load_session_record(self, session_id: str) -> dict[str, Any] | None:
-        sql = self._q(
-            """
-            SELECT session_id, problem, scenario_key, phase, generation, max_generations,
-                   budget_per_agent, search_mode, mcts_rollouts, exploration_c,
-                   decorrelation_preset, config_json, state_json, created_at, updated_at,
-                   owner_id, project_id, domain_id
-            FROM vpi_sessions
-            WHERE session_id = ?
-            """
-        )
+    def load_session_record(
+        self, session_id: str, *, domain_id: str | None = None
+    ) -> dict[str, Any] | None:
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        if eff_domain and eff_domain != "*":
+            sql = self._q(
+                """
+                SELECT session_id, problem, scenario_key, phase, generation, max_generations,
+                       budget_per_agent, search_mode, mcts_rollouts, exploration_c,
+                       decorrelation_preset, config_json, state_json, created_at, updated_at,
+                       owner_id, project_id, domain_id
+                FROM vpi_sessions
+                WHERE session_id = ? AND domain_id = ?
+                """
+            )
+            params: tuple[Any, ...] = (session_id, eff_domain)
+        else:
+            sql = self._q(
+                """
+                SELECT session_id, problem, scenario_key, phase, generation, max_generations,
+                       budget_per_agent, search_mode, mcts_rollouts, exploration_c,
+                       decorrelation_preset, config_json, state_json, created_at, updated_at,
+                       owner_id, project_id, domain_id
+                FROM vpi_sessions
+                WHERE session_id = ?
+                """
+            )
+            params = (session_id,)
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql, (session_id,))
+            cur.execute(sql, params)
             row = cur.fetchone()
             if row is None:
                 return None
@@ -1413,11 +1430,22 @@ class PersistenceStore:
             cur.execute(sql, params)
             return [self._row_to_project(r) for r in cur.fetchall()]
 
-    def get_project(self, project_id: str) -> Project | None:
-        sql = self._q(f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects WHERE project_id = ?")  # nosec B608
+    def get_project(self, project_id: str, *, domain_id: str | None = None) -> Project | None:
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        if eff_domain and eff_domain != "*":
+            # Only fixed column list is interpolated; project_id and domain_id are bound parameters.
+            sql = self._q(
+                f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects WHERE project_id = ? AND domain_id = ?"  # nosec B608
+            )
+            params: tuple[Any, ...] = (project_id, eff_domain)
+        else:
+            sql = self._q(
+                f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects WHERE project_id = ?"  # nosec B608
+            )
+            params = (project_id,)
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql, (project_id,))
+            cur.execute(sql, params)
             row = cur.fetchone()
             return self._row_to_project(row) if row is not None else None
 
@@ -1459,7 +1487,7 @@ class PersistenceStore:
                     resolved_domain,
                 ),
             )
-        created = self.get_project(project_id)
+        created = self.get_project(project_id, domain_id=resolved_domain)
         if created is None:
             raise RuntimeError("Project was not persisted")
         return created
@@ -1469,16 +1497,27 @@ class PersistenceStore:
     ) -> Project | None:
         """Update the default search_mode for an existing project and return it."""
         now = datetime.now(UTC).isoformat()
-        sql = self._q(
-            """
-            UPDATE vpi_projects
-            SET search_mode = ?, updated_at = ?
-            WHERE project_id = ?
-            """
-        )
+        if self._domain_id and self._domain_id != "*":
+            sql = self._q(
+                """
+                UPDATE vpi_projects
+                SET search_mode = ?, updated_at = ?
+                WHERE project_id = ? AND domain_id = ?
+                """
+            )
+            params: tuple[Any, ...] = (search_mode, now, project_id, self._domain_id)
+        else:
+            sql = self._q(
+                """
+                UPDATE vpi_projects
+                SET search_mode = ?, updated_at = ?
+                WHERE project_id = ?
+                """
+            )
+            params = (search_mode, now, project_id)
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql, (search_mode, now, project_id))
+            cur.execute(sql, params)
             if cur.rowcount == 0:
                 return None
         return self.get_project(project_id)

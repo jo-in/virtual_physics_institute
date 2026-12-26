@@ -2350,6 +2350,13 @@ def create_app(
     if store is not None:
         set_persistence_store(store)
     elif (
+        STORE.table_prefix == plugin.manifest.table_prefix
+        and STORE._domain_plugin is not None
+        and type(STORE._domain_plugin) is type(plugin)
+    ):
+        STORE._domain_plugin = plugin
+        STORE._domain_id = plugin.manifest.domain_id
+    elif (
         STORE.table_prefix != plugin.manifest.table_prefix
         or STORE._domain_plugin is not plugin
     ):

@@ -422,6 +422,15 @@ def test_issue29_create_app_rebinds_store_and_isolates_domain_id(tmp_path: Path)
             assert rec is not None and rec["domain_id"] == "vibe"
             assert [s["session_id"] for s in shared_vibe.list_sessions()] == [sess_vibe.session_id]
             assert shared_phys.list_sessions() == []
+            # Direct-by-ID reads and deletes are also domain-scoped on shared tables.
+            assert shared_phys.get_project(proj_vibe.project_id) is None
+            assert shared_phys.delete_project(proj_vibe.project_id)["status"] == "not_found"
+            assert shared_vibe.get_project(proj_vibe.project_id) is not None
+            assert shared_phys.load_session_record(sess_vibe.session_id) is None
+            # Repeated create_app(SamePluginClass()) reuses STORE in place without leaking pools.
+            store_before = app_mod.STORE
+            app_mod.create_app(VibeDomainPlugin())
+            assert app_mod.STORE is store_before
         finally:
             shared_phys.close()
             shared_vibe.close()
@@ -430,3 +439,26 @@ def test_issue29_create_app_rebinds_store_and_isolates_domain_id(tmp_path: Path)
         app_mod.set_persistence_store(orig_store)
         if orig_plugin is not None:
             app_mod.create_app(orig_plugin, store=orig_store)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bypass_snippet",
+    [
+        "@ [init]\ntheorem t : 1 = 1 := rfl",
+        "@\n[tactic myTac]\ntheorem t : 1 = 1 := rfl",
+        "@[simp [x], init]\ntheorem t : 1 = 1 := rfl",
+        "@[aesop [safe], tactic myTac]\ntheorem t : 1 = 1 := rfl",
+        "@[local scoped init]\ntheorem t : 1 = 1 := rfl",
+        "@[scoped local tactic foo]\ntheorem t : 1 = 1 := rfl",
+        "@[local]\ntheorem t : 1 = 1 := rfl",
+    ],
+)
+def test_issue27_lean4_blocks_attribute_whitespace_nested_bracket_and_stacked_scope_bypasses(
+    bypass_snippet: str,
+) -> None:
+    from agentic_science_sandbox.sandbox import UnsafeVerificationCodeError
+    from vpi_physics.verifiers import lean4_prover
+
+    with pytest.raises(UnsafeVerificationCodeError):
+        lean4_prover.validate_lean4_code(bypass_snippet)
