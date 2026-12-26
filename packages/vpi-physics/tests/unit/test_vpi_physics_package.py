@@ -94,6 +94,7 @@ def test_backend_worker_module_cli_sets_physics_domain_and_runs_worker(
     monkeypatch.delenv("ASC_DOMAIN", raising=False)
     monkeypatch.delenv("VPI_DOMAIN", raising=False)
     monkeypatch.setattr(core_worker, "_run_cli_worker", _fake_cli_worker)
+    monkeypatch.delitem(sys.modules, "backend.worker", raising=False)
 
     runpy.run_module("backend.worker", run_name="__main__")
     assert called == ["physics"]
