@@ -366,6 +366,9 @@ class PersistenceStore:
         ).strip()
         self.database_url = raw_url
         self._domain_plugin = domain_plugin
+        self._domain_id: str = (
+            domain_plugin.manifest.domain_id if domain_plugin is not None else "physics"
+        )
         self._seed_defaults = seed_defaults
         resolved_prefix = (
             table_prefix
@@ -725,15 +728,16 @@ class PersistenceStore:
             session_id, problem, scenario_key, phase, generation, max_generations,
             budget_per_agent, search_mode, mcts_rollouts, exploration_c,
             decorrelation_preset, config_json, state_json, created_at, updated_at, owner_id,
-            project_id, agent_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            project_id, agent_count, domain_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (session_id) DO UPDATE SET
             phase = EXCLUDED.phase,
             generation = EXCLUDED.generation,
             state_json = EXCLUDED.state_json,
             updated_at = EXCLUDED.updated_at,
             owner_id = EXCLUDED.owner_id,
-            agent_count = EXCLUDED.agent_count
+            agent_count = EXCLUDED.agent_count,
+            domain_id = EXCLUDED.domain_id
     """
     _SQL_INSERT_EVENT = """
         INSERT INTO vpi_world_events (
@@ -793,6 +797,7 @@ class PersistenceStore:
         owner_id: str = "local",
         project_id: str = "",
         agent_count: int | None = None,
+        domain_id: str = "physics",
     ) -> Row:
         now = datetime.now(UTC).isoformat()
         agents_obj = runtime_state.get("agents") if isinstance(runtime_state, dict) else None
@@ -824,6 +829,7 @@ class PersistenceStore:
             owner_id,
             project_id,
             resolved_agent_count,
+            domain_id or "physics",
         )
 
     @staticmethod
@@ -907,6 +913,7 @@ class PersistenceStore:
                 cur.executemany(self._q(self._SQL_UPSERT_NODE), list(node_rows))
 
     def upsert_session(self, **kwargs: Any) -> None:
+        kwargs.setdefault("domain_id", self._domain_id)
         self.write_rows(session_row=self.session_row(**kwargs))
 
     def load_session_record(self, session_id: str) -> dict[str, Any] | None:
@@ -915,7 +922,7 @@ class PersistenceStore:
             SELECT session_id, problem, scenario_key, phase, generation, max_generations,
                    budget_per_agent, search_mode, mcts_rollouts, exploration_c,
                    decorrelation_preset, config_json, state_json, created_at, updated_at,
-                   owner_id, project_id
+                   owner_id, project_id, domain_id
             FROM vpi_sessions
             WHERE session_id = ?
             """
@@ -933,10 +940,15 @@ class PersistenceStore:
         *,
         owner_id: str | None = None,
         project_id: str | None = None,
+        domain_id: str | None = None,
     ) -> int:
         # Only fixed clause fragments are concatenated; every value is a bound parameter.
         clauses: list[str] = []
         params: list[Any] = []
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        if eff_domain and eff_domain != "*":
+            clauses.append("domain_id = ?")
+            params.append(eff_domain)
         if owner_id is not None:
             clauses.append("owner_id = ?")
             params.append(owner_id)
@@ -958,10 +970,15 @@ class PersistenceStore:
         *,
         owner_id: str | None = None,
         project_id: str | None = None,
+        domain_id: str | None = None,
     ) -> list[dict[str, Any]]:
         # Only fixed clause fragments are concatenated; every value is a bound parameter.
         clauses: list[str] = []
         params: list[Any] = []
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        if eff_domain and eff_domain != "*":
+            clauses.append("s.domain_id = ?")
+            params.append(eff_domain)
         if owner_id is not None:
             clauses.append("s.owner_id = ?")
             params.append(owner_id)
@@ -977,7 +994,7 @@ class PersistenceStore:
                    (SELECT COUNT(*) FROM vpi_budget_ledger b WHERE b.session_id = s.session_id) AS calls_used,
                    (SELECT COUNT(*) FROM vpi_mcts_checkpoints m WHERE m.session_id = s.session_id) AS mcts_nodes,
                    (SELECT COUNT(*) FROM vpi_world_events e WHERE e.session_id = s.session_id) AS event_count,
-                   s.owner_id, s.project_id, s.agent_count
+                   s.owner_id, s.project_id, s.agent_count, s.domain_id
             FROM vpi_sessions s
             {where}
             ORDER BY s.updated_at DESC
@@ -1011,6 +1028,7 @@ class PersistenceStore:
                         "events_count": int(r[14]),
                         "owner_id": str(r[15] or "local"),
                         "project_id": str(r[16] or ""),
+                        "domain_id": str(r[18] or "physics") if len(r) > 18 else "physics",
                     }
                 )
             return out
@@ -1035,6 +1053,7 @@ class PersistenceStore:
             "updated_at": row[14],
             "owner_id": str(row[15] or "local") if len(row) > 15 else "local",
             "project_id": str(row[16] or "") if len(row) > 16 else "",
+            "domain_id": str(row[17] or "physics") if len(row) > 17 else "physics",
         }
 
     # -----------------------------------------------------------------------
@@ -1342,7 +1361,7 @@ class PersistenceStore:
 
     _PROJECT_COLUMNS = (
         "project_id, title, core_question, boundary_conditions, symmetries, "
-        "known_constraints, search_mode, is_default, requires_live_llm, created_at, updated_at"
+        "known_constraints, search_mode, is_default, requires_live_llm, created_at, updated_at, domain_id"
     )
 
     @staticmethod
@@ -1366,6 +1385,7 @@ class PersistenceStore:
             requires_live_llm=bool(r[8]),
             created_at=str(r[9]),
             updated_at=str(r[10]),
+            domain_id=str(r[11] or "physics") if len(r) > 11 else "physics",
         )
 
     @staticmethod
@@ -1374,14 +1394,23 @@ class PersistenceStore:
         slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "project"
         return f"{slug}-{secrets.token_hex(4)}"
 
-    def list_projects(self) -> list[Project]:
-        """All projects, oldest first (the seeded defaults come first)."""
-        sql = self._q(
-            f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects ORDER BY created_at ASC, project_id ASC"  # nosec B608
-        )
+    def list_projects(self, *, domain_id: str | None = None) -> list[Project]:
+        """All projects for the active domain, oldest first (the seeded defaults come first)."""
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        if eff_domain and eff_domain != "*":
+            # Only fixed column list is interpolated; domain_id is a bound parameter.
+            sql = self._q(
+                f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects WHERE domain_id = ? ORDER BY created_at ASC, project_id ASC"  # nosec B608
+            )
+            params: tuple[Any, ...] = (eff_domain,)
+        else:
+            sql = self._q(
+                f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects ORDER BY created_at ASC, project_id ASC"  # nosec B608
+            )
+            params = ()
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql)
+            cur.execute(sql, params)
             return [self._row_to_project(r) for r in cur.fetchall()]
 
     def get_project(self, project_id: str) -> Project | None:
@@ -1401,14 +1430,16 @@ class PersistenceStore:
         symmetries: str = "",
         known_constraints: str = "",
         search_mode: SearchMode = "mcts",
+        domain_id: str | None = None,
     ) -> Project:
         now = datetime.now(UTC).isoformat()
+        resolved_domain = domain_id or self._domain_id
         sql = self._q(
             """
             INSERT INTO vpi_projects (
                 project_id, title, core_question, boundary_conditions, symmetries,
-                known_constraints, search_mode, is_default, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                known_constraints, search_mode, is_default, created_at, updated_at, domain_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
             """
         )
         project_id = self._new_project_id(title)
@@ -1425,6 +1456,7 @@ class PersistenceStore:
                     search_mode,
                     now,
                     now,
+                    resolved_domain,
                 ),
             )
         created = self.get_project(project_id)

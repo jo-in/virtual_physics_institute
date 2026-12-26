@@ -148,8 +148,22 @@ def build_rebuttal_prompt(
 def build_rubric_ballot_prompt(
     compressed_blackboard: str,
     eligible_targets: list[Proposal],
+    *,
+    rubric_axes: list[Any] | None = None,
 ) -> str:
     """Build user prompt for Phase-4 multi-axis rubric scoring."""
+    if rubric_axes:
+        axis_ids = [str(ax.axis_id) for ax in rubric_axes]
+        axis_lines = "\n".join(
+            f"- {ax.axis_id} ({ax.label}): {ax.description}" for ax in rubric_axes
+        )
+        keys_str = ", ".join(axis_ids)
+        return (
+            f"Compressed Blackboard: {compressed_blackboard}\n"
+            f"Score ONLY these non-self proposals: {[p.proposal_id for p in eligible_targets]}.\n"
+            f"Rubric Axes (score each 0..10):\n{axis_lines}\n"
+            f"Return JSON: {{ballots: [{{target_proposal_id, {keys_str}, rationale}}]}}"
+        )
     return (
         f"Compressed Blackboard: {compressed_blackboard}\n"
         f"Score ONLY these non-self proposals: {[p.proposal_id for p in eligible_targets]}.\n"

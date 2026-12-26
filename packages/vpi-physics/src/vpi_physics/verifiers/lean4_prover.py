@@ -27,15 +27,65 @@ from agentic_science_sandbox.sandbox import (
 _LEAN_CHEAT_TOKENS = re.compile(
     r"\b(sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
     r"ofReduceBool|ofReduceNat|trustCompiler|set_option|"
-    r"include_str|include_bin|"
+    r"include_str|include_bin|register_deriving_handler|"
     r"elab|elab_rules|by_elab|command_elab|term_elab|tactic_elab|"
     r"run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
     r"macro|macro_rules|notation|syntax|declare_syntax_cat)\b"
-    r"|@\[[^\]]*\b(?:builtin_)?init\b|\battribute\s+\[[^\]]*\b(?:builtin_)?init\b"
-    r"|#eval|#exec|#print\s+axioms\b"
+    r"|#eval|#exec|#guard_msgs|#print\s+axioms\b"
     r"|«|»"
-    r"|\b(?:_root_\s*\.\s*)?(?:IO|System|Lean)\s*\.|\bopen\s+(?:_root_\s*\.\s*)?(?:IO|System|Lean)\b"
+    r"|\b(?:IO|System|Lean)\b"
 )
+_LEAN_ATTR_BLOCK_RE = re.compile(r"(?:@|\battribute\s*)\[([^\]]*)\]")
+_LEAN_ALLOWED_ATTRIBUTES = frozenset(
+    {
+        "simp",
+        "ext",
+        "reducible",
+        "irreducible",
+        "semireducible",
+        "instance",
+        "norm_num",
+        "ring",
+        "aesop",
+        "positivity",
+        "gcongr",
+        "continuity",
+        "measurability",
+        "fun_prop",
+        "coe",
+        "inline",
+        "specialize",
+        "deprecated",
+        "nolint",
+        "scoped",
+        "local",
+        "global",
+        "match_pattern",
+        "refl",
+        "symm",
+        "trans",
+    }
+)
+
+
+def _validate_lean_attributes(stripped: str) -> None:
+    """Reject Lean 4 metaprogramming/elaboration attributes via a strict benign allowlist."""
+    for match in _LEAN_ATTR_BLOCK_RE.finditer(stripped):
+        raw_block = match.group(1).strip()
+        if not raw_block:
+            continue
+        for entry in raw_block.split(","):
+            tokens = [tok for tok in entry.strip().split() if tok and not tok.startswith("-")]
+            if not tokens:
+                continue
+            head = tokens[0].lstrip("+-")
+            if head in ("local", "scoped", "global") and len(tokens) > 1:
+                head = tokens[1].lstrip("+-")
+            if head not in _LEAN_ALLOWED_ATTRIBUTES:
+                raise UnsafeVerificationCodeError(
+                    f"Forbidden Lean 4 attribute '{head}' in '{match.group(0)}' "
+                    "(only benign proof attributes such as simp/ext/reducible are allowed)."
+                )
 _LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_.']*)")
 _LEAN_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.']*)")
@@ -172,6 +222,7 @@ def validate_lean4_code(lean_code: str) -> str:
             f"Unsound or forbidden Lean 4 token '{cheat.group(0)}' detected "
             "(no sorry/admit/axiom/native_decide and no metaprogramming or IO)."
         )
+    _validate_lean_attributes(stripped)
     for line in stripped.splitlines():
         if re.match(r"^\s*import\b", line) and not _LEAN_ALLOWED_IMPORT.match(line):
             raise UnsafeVerificationCodeError(

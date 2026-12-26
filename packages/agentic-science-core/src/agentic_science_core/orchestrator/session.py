@@ -624,6 +624,7 @@ class DeliberationSession:
     def snapshot(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
+            "domain_id": self.plugin.manifest.domain_id,
             "owner_id": self.owner_id,
             "project_id": self.project_id,
             "problem": self.problem,
@@ -1206,6 +1207,34 @@ class DeliberationSession:
         return max(pool, key=lambda p: (p.average_score, p.generation))
 
     def _default_rubric_scores(self, prop: Proposal) -> dict[str, Any]:
+        manifest_axes = self.plugin.manifest.rubric_axes
+        default_physics_axis_ids = {
+            "mathematical_consistency",
+            "limiting_case_recovery",
+            "empirical_compatibility",
+            "falsifiability",
+        }
+        custom_axes_enabled = bool(manifest_axes) and (
+            {ax.axis_id for ax in manifest_axes} != default_physics_axis_ids
+        )
+        if custom_axes_enabled:
+            if prop.verification.status == "FAILED":
+                base_score = 3.5
+                rationale = "Fails automated verification check."
+            elif prop.verification.status == "UNAVAILABLE":
+                base_score = 6.0
+                rationale = "Verification sandbox unavailable; evaluation based on analytical structure."
+            elif prop.generation >= 2 or prop.proposal_id.startswith(("P-MCTS-", "P-FORK-")):
+                base_score = 9.2
+                rationale = "Refined synthesis passes domain verification checks."
+            else:
+                base_score = 8.0
+                rationale = "Evaluated against domain rubric axes."
+            return {
+                "target_proposal_id": prop.proposal_id,
+                **{ax.axis_id: base_score for ax in manifest_axes},
+                "rationale": rationale,
+            }
         if prop.verification.status == "FAILED":
             return {
                 "target_proposal_id": prop.proposal_id,
@@ -1723,6 +1752,7 @@ class DeliberationSession:
             created_at=self._created_at,
             owner_id=self.owner_id,
             project_id=self.project_id,
+            domain_id=self.plugin.manifest.domain_id,
         )
 
     def missing_live_credentials(self) -> list[str]:

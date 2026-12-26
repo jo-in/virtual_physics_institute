@@ -493,36 +493,41 @@ REBUTTAL_JSON_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-BALLOTS_JSON_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "ballots": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "target_proposal_id": {"type": "string"},
-                    "mathematical_consistency": {"type": "number"},
-                    "limiting_case_recovery": {"type": "number"},
-                    "empirical_compatibility": {"type": "number"},
-                    "falsifiability": {"type": "number"},
-                    "rationale": {"type": "string"},
+def build_ballots_json_schema(axis_ids: Sequence[str]) -> dict[str, Any]:
+    """Build a strict JSON Schema for Phase-4 rubric ballots keyed by domain axis IDs."""
+    item_props: dict[str, Any] = {"target_proposal_id": {"type": "string"}}
+    required_fields: list[str] = ["target_proposal_id"]
+    for axis_id in axis_ids:
+        item_props[axis_id] = {"type": "number"}
+        required_fields.append(axis_id)
+    item_props["rationale"] = {"type": "string"}
+    required_fields.append("rationale")
+    return {
+        "type": "object",
+        "properties": {
+            "ballots": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": item_props,
+                    "required": required_fields,
+                    "additionalProperties": False,
                 },
-                "required": [
-                    "target_proposal_id",
-                    "mathematical_consistency",
-                    "limiting_case_recovery",
-                    "empirical_compatibility",
-                    "falsifiability",
-                    "rationale",
-                ],
-                "additionalProperties": False,
-            },
-        }
-    },
-    "required": ["ballots"],
-    "additionalProperties": False,
-}
+            }
+        },
+        "required": ["ballots"],
+        "additionalProperties": False,
+    }
+
+
+BALLOTS_JSON_SCHEMA: dict[str, Any] = build_ballots_json_schema(
+    (
+        "mathematical_consistency",
+        "limiting_case_recovery",
+        "empirical_compatibility",
+        "falsifiability",
+    )
+)
 
 MCTS_SCORE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
