@@ -144,10 +144,17 @@ async def _read_response_bounded(
     if enc in {"gzip", "x-gzip", "deflate"}:
         wbits = (zlib.MAX_WBITS | 32) if "gzip" in enc else zlib.MAX_WBITS
         decompressor = zlib.decompressobj(wbits)
+        raw_bytes_read = 0
+        max_raw_bytes = max_bytes + 1024
         try:
             async for chunk in resp.aiter_raw():
                 if not chunk:
                     continue
+                raw_bytes_read += len(chunk)
+                if raw_bytes_read > max_raw_bytes:
+                    raise PaperResolutionError(
+                        "Compressed response body exceeds maximum allowed wire size."
+                    )
                 remaining = max_bytes - len(buf)
                 limit = remaining if truncate else remaining + 1
                 if limit <= 0:
@@ -205,26 +212,29 @@ async def _safe_fetch(
         if pinned_ips and isinstance(client, httpx.AsyncClient):
             req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
         try:
-            async with client.stream("GET", current, **req_kwargs) as resp:
-                if resp.status_code in {301, 302, 303, 307, 308}:
-                    location = resp.headers.get("location", "").strip()
-                    if not location:
-                        raise PaperResolutionError("Redirect response lacked a Location header.")
-                    current = validate_public_reference_url(urljoin(current, location))
-                    continue
+            async with asyncio.timeout(timeout):
+                async with client.stream("GET", current, **req_kwargs) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("location", "").strip()
+                        if not location:
+                            raise PaperResolutionError("Redirect response lacked a Location header.")
+                        current = validate_public_reference_url(urljoin(current, location))
+                        continue
 
-                if resp.status_code >= 400:
-                    raise PaperResolutionError(f"Remote server returned HTTP {resp.status_code}.")
+                    if resp.status_code >= 400:
+                        raise PaperResolutionError(f"Remote server returned HTTP {resp.status_code}.")
 
-                raw_bytes = await _read_response_bounded(resp, max_bytes, truncate=True)
-                encoding = resp.encoding or "utf-8"
-                try:
-                    decoded = raw_bytes.decode(encoding, errors="replace")
-                except LookupError:
-                    decoded = raw_bytes.decode("utf-8", errors="replace")
-                return decoded, current
+                    raw_bytes = await _read_response_bounded(resp, max_bytes, truncate=True)
+                    encoding = resp.encoding or "utf-8"
+                    try:
+                        decoded = raw_bytes.decode(encoding, errors="replace")
+                    except LookupError:
+                        decoded = raw_bytes.decode("utf-8", errors="replace")
+                    return decoded, current
         except PaperResolutionError:
             raise
+        except TimeoutError as exc:
+            raise PaperResolutionError("Timed out while fetching URL.") from exc
         except httpx.HTTPError as exc:
             raise PaperResolutionError(f"Failed to fetch URL: {type(exc).__name__}.") from exc
 

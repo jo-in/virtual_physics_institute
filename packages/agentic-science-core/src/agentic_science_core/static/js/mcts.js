@@ -109,43 +109,50 @@ export function renderMctsTree() {
 }
 
 export async function runOneMctsRollout() {
-  if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
+  if (!targetSessionId || state.safetyBlocked) return;
   const btn = document.getElementById("mcts-rollout-btn");
   btn.disabled = true;
   try {
-    const resp = await fetch(`/api/sessions/${state.sessionId}/mcts-rollout`, {
+    const resp = await fetch(`/api/sessions/${targetSessionId}/mcts-rollout`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ rollouts: 1 }),
     });
+    if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `Rollout blocked (HTTP ${resp.status})`;
       try {
         const err = await resp.json();
         if (err?.detail) detail = err.detail;
       } catch (_) {}
+      if (state.sessionId !== targetSessionId) return;
       const prefix = resp.status === 429 || /quota|budget/i.test(detail) ? "Quota Guard" : "Error";
       document.getElementById("mcts-status-note").textContent = `${prefix}: ${detail}`;
     } else {
       const data = await resp.json();
+      if (state.sessionId !== targetSessionId) return;
       state.mctsTree = data.mcts_tree;
       renderMctsTree();
       renderMctsPreview();
     }
   } finally {
-    btn.disabled = false;
+    if (state.sessionId === targetSessionId && !state.safetyBlocked) {
+      btn.disabled = false;
+    }
   }
 }
 
 export async function forkSelectedCheckpoint() {
-  if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
+  if (!targetSessionId || state.safetyBlocked) return;
   const parentId = document.getElementById("fork-parent-select").value || "root";
   const authorId = document.getElementById("fork-author-select").value || null;
   const directive = document.getElementById("fork-directive-input").value.trim();
   const btn = document.getElementById("fork-branch-btn");
   btn.disabled = true;
   try {
-    const resp = await fetch(`/api/sessions/${state.sessionId}/fork`, {
+    const resp = await fetch(`/api/sessions/${targetSessionId}/fork`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -154,16 +161,19 @@ export async function forkSelectedCheckpoint() {
         author_id: authorId,
       }),
     });
+    if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `Fork blocked (HTTP ${resp.status})`;
       try {
         const err = await resp.json();
         if (err?.detail) detail = err.detail;
       } catch (_) {}
+      if (state.sessionId !== targetSessionId) return;
       const prefix = resp.status === 429 || /quota|budget/i.test(detail) ? "Quota Guard" : "Error";
       document.getElementById("mcts-status-note").textContent = `${prefix}: ${detail}`;
     } else {
       const data = await resp.json();
+      if (state.sessionId !== targetSessionId) return;
       state.mctsTree = data.mcts_tree;
       document.getElementById("fork-directive-input").value = "";
       const forkTrust =
@@ -179,6 +189,8 @@ export async function forkSelectedCheckpoint() {
       renderMctsPreview();
     }
   } finally {
-    btn.disabled = false;
+    if (state.sessionId === targetSessionId && !state.safetyBlocked) {
+      btn.disabled = false;
+    }
   }
 }

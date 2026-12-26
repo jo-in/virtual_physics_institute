@@ -88,6 +88,7 @@ export const state = {
   winningProposalId: null,
   convergenceStatus: "NOT_CONVERGED",
   failureReason: null,
+  safetyBlocked: false,
   enablePhase0Spec: false,
   constraintSpec: null,
   triangulationSummary: null,
@@ -470,9 +471,10 @@ export function setCancelButtonState(activeRunning) {
 export function updateRecoveryControls(activeRunning = false) {
   const hasSession = Boolean(state.sessionId);
   const notCompleted = Boolean(state.phase && state.phase !== "completed");
-  const canResume = hasSession && notCompleted && !activeRunning;
+  const notBlocked = !state.safetyBlocked;
+  const canResume = hasSession && notCompleted && notBlocked && !activeRunning;
   const hasProposals = Object.keys(state.proposals || {}).length > 0;
-  const canCompilePartial = hasSession && notCompleted && !activeRunning && hasProposals;
+  const canCompilePartial = hasSession && notCompleted && notBlocked && !activeRunning && hasProposals;
 
   const resumeBtn = document.getElementById("resume-btn");
   if (resumeBtn) {

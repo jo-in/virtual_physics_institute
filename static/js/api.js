@@ -178,11 +178,13 @@ export async function initAuthControls() {
 }
 
 export async function refreshCompressedBlackboard() {
-  if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
+  if (!targetSessionId) return;
   try {
-    const resp = await apiFetch(`/api/sessions/${state.sessionId}`);
-    if (!resp.ok) return;
+    const resp = await apiFetch(`/api/sessions/${targetSessionId}`);
+    if (!resp.ok || state.sessionId !== targetSessionId) return;
     const snap = await resp.json();
+    if (state.sessionId !== targetSessionId) return;
     const el = document.getElementById("compressed-preview");
     if (el) {
       el.textContent = JSON.stringify(snap.compressed_blackboard, null, 2);
@@ -190,13 +192,15 @@ export async function refreshCompressedBlackboard() {
   } catch (_) {}
 }
 
-export async function refreshSavedSessionsList() {
+export async function refreshSavedSessionsList(expectedProjectId = state.activeProjectId) {
+  const targetProjectId = expectedProjectId;
   try {
     const params = new URLSearchParams({ limit: "25" });
-    if (state.activeProjectId) params.set("project_id", state.activeProjectId);
+    if (targetProjectId) params.set("project_id", targetProjectId);
     const resp = await apiFetch(`/api/sessions?${params.toString()}`);
-    if (!resp.ok) return;
+    if (!resp.ok || state.activeProjectId !== targetProjectId) return;
     const data = await resp.json();
+    if (state.activeProjectId !== targetProjectId) return;
     const list = data.sessions || [];
     state.savedSessions = list;
     renderSavedSessionsList(list);
