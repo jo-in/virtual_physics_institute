@@ -13,6 +13,7 @@ JS_DIR = STATIC / "js"
 EXPECTED_JS_MODULES = {
     "api.js",
     "chalkboard.js",
+    "domain_physics.js",
     "main.js",
     "map.js",
     "mcts.js",
@@ -121,11 +122,12 @@ def test_sse_client_dedupes_by_seq_and_stops_reconnecting_after_terminal_event()
 
 
 @pytest.mark.static
-def test_phase_abc_ui_controls_sse_and_extraction_handlers_wired() -> None:
+def test_core_ui_controls_and_sse_handlers_wired() -> None:
     html = (STATIC / "index.html").read_text()
     main_js = (JS_DIR / "main.js").read_text()
     sse_js = (JS_DIR / "sse.js").read_text()
     chalkboard_js = (JS_DIR / "chalkboard.js").read_text()
+    state_js = (JS_DIR / "state.js").read_text()
 
     assert 'value="reasoning_tiered"' in html
     for elem_id in (
@@ -159,15 +161,13 @@ def test_phase_abc_ui_controls_sse_and_extraction_handlers_wired() -> None:
         "lemma_verified",
         "scratchpad_executed",
         "adversarial_verification_completed",
+        "constraint_spec_approved",
     ):
         assert f'case "{ev_name}"' in sse_js, f"missing SSE handler for {ev_name}"
 
-    assert "data-inspect-extraction=" in chalkboard_js
-    assert "data-extract-latex=" in chalkboard_js
-    assert 'closest("[data-inspect-extraction]")' in main_js
-    assert 'closest("[data-extract-latex]")' in main_js
+    assert '"/api/domain/manifest"' in main_js
+    assert "applyDomainManifest" in state_js
     assert 'data-phase="spec_formalization"' in html
-    state_js = (JS_DIR / "state.js").read_text()
     assert '"spec_formalization"' in state_js
     assert 'id="delete-project-dialog"' in html
     assert 'id="delete-project-cascade-toggle"' in html
@@ -177,9 +177,23 @@ def test_phase_abc_ui_controls_sse_and_extraction_handlers_wired() -> None:
     assert '"/api/llm/test"' in main_js
     assert 'data-approve-spec="1"' in chalkboard_js
     assert 'closest("[data-approve-spec]")' in main_js
-    assert 'case "constraint_spec_approved"' in sse_js
-    assert 'case "arxiv_fetch_failed"' in sse_js
     assert "SCRIPT PASSED" in chalkboard_js
     assert "SPEC_VERIFIED" in chalkboard_js
     assert "data-delete-project=" in state_js
     assert 'closest("[data-delete-project]")' in main_js
+
+
+@pytest.mark.static
+def test_physics_domain_ui_controls_and_module_wired() -> None:
+    main_js = (JS_DIR / "main.js").read_text()
+    sse_js = (JS_DIR / "sse.js").read_text()
+    chalkboard_js = (JS_DIR / "chalkboard.js").read_text()
+    physics_js = (JS_DIR / "domain_physics.js").read_text()
+
+    assert 'export const DOMAIN_ID = "physics";' in physics_js
+    assert "export function initDomainModule(" in physics_js
+    assert "data-inspect-extraction=" in chalkboard_js
+    assert "data-extract-latex=" in chalkboard_js
+    assert 'closest("[data-inspect-extraction]")' in main_js
+    assert 'closest("[data-extract-latex]")' in main_js
+    assert 'case "arxiv_fetch_failed"' in sse_js

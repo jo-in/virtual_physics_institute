@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from backend.arxiv_client import fetch_arxiv_papers
@@ -15,7 +16,9 @@ from backend.core.contracts import (
 from backend.core.safety import NoOpSafetyPolicyGate
 from backend.domains.physics.payloads import PHYSICS_BLOCK_FIELDS, PHYSICS_JSON_SCHEMAS
 from backend.domains.physics.roster import DEFAULT_PHYSICS_ROSTER
+from backend.domains.physics.router import build_physics_router
 from backend.domains.physics.scoring import compute_physics_proposal_reward
+from backend.domains.physics.seeds import seed_physics_defaults
 from backend.orchestrator.roles import ROLE_FALLBACKS
 from backend.provers.remote_client import ALLOWED_ENGINES
 from backend.provers.sandbox import (
@@ -142,7 +145,7 @@ class PhysicsDomainPlugin:
             namespace_prefix="vpi",
             zones=list(PHYSICS_ZONES),
             rubric_axes=list(PHYSICS_RUBRIC_AXES),
-            frontend_module_url=None,
+            frontend_module_url="/static/js/domain_physics.js",
             ai_disclaimer=DEFAULT_AI_DISCLAIMER,
             report_section_headers={
                 "spec": "Phase 0 Physics Constraint Spec",
@@ -190,6 +193,30 @@ class PhysicsDomainPlugin:
 
     def preset_scenarios(self) -> Mapping[str, Any]:
         return {scenario["key"]: dict(scenario) for scenario in PRESET_SCENARIOS}
+
+    def extra_migrations(self) -> list[tuple[str, str]]:
+        return []
+
+    def seed_defaults(self, store: Any) -> bool:
+        return seed_physics_defaults(store)
+
+    def static_dir(self) -> Path | None:
+        return None
+
+    def extra_routers(
+        self,
+        *,
+        get_store: Any,
+        require_admin: Any,
+        require_api_access: Any,
+    ) -> list[Any]:
+        return [
+            build_physics_router(
+                get_store=get_store,
+                require_admin=require_admin,
+                require_api_access=require_api_access,
+            )
+        ]
 
     async def verify_proposal(
         self,

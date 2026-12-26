@@ -23,6 +23,14 @@ export const ROOM_SLOTS = {
   ],
 };
 
+export const ZONE_LABELS = {
+  library: "arXiv Library",
+  chalkboard: "Chalkboard Hall",
+  compute_lab: "Compute Lab",
+  podium: "Seminar Podium",
+  scholars_commons: "Scholars' Commons",
+};
+
 export const PHASE_ORDER = [
   "spec_formalization",
   "grounding_and_brainstorm",
@@ -56,6 +64,8 @@ export const TILE_META = [
 ];
 
 export const state = {
+  domainManifest: null,
+  domainModule: null,
   projects: [],
   activeProjectId: null,
   isAdmin: true,
@@ -224,15 +234,27 @@ export function safeHttpUrl(val) {
   }
 }
 
+export function applyDomainManifest(manifest) {
+  if (!manifest || typeof manifest !== "object") return;
+  state.domainManifest = manifest;
+  if (Array.isArray(manifest.zones) && manifest.zones.length > 0) {
+    manifest.zones.forEach((z) => {
+      if (!z || typeof z.zone_id !== "string") return;
+      if (z.label) ZONE_LABELS[z.zone_id] = String(z.label);
+      if (Array.isArray(z.slots) && z.slots.length > 0) {
+        ROOM_SLOTS[z.zone_id] = z.slots
+          .filter((s) => s && typeof s.x === "number" && typeof s.y === "number")
+          .map((s) => ({ x: s.x, y: s.y }));
+      }
+    });
+  }
+  if (manifest.display_name && typeof document !== "undefined") {
+    document.title = String(manifest.display_name);
+  }
+}
+
 export function formatZoneName(z) {
-  const names = {
-    library: "arXiv Library",
-    chalkboard: "Chalkboard Hall",
-    compute_lab: "Compute Lab",
-    podium: "Seminar Podium",
-    scholars_commons: "Scholars' Commons",
-  };
-  return names[z] || z;
+  return ZONE_LABELS[z] || z;
 }
 
 export function formatPhaseName(p) {

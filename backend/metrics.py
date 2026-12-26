@@ -10,6 +10,19 @@ from .core.env import get_env
 
 _TEXT_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _DEFAULT_BUCKETS = (0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
+_METRICS_NAMESPACE = "vpi"
+
+
+def configure_metrics_prefix(prefix: str) -> None:
+    """Configure the Prometheus metric name prefix (default ``'vpi'``)."""
+    global _METRICS_NAMESPACE
+    clean = (prefix or "vpi").strip().rstrip("_:")
+    _METRICS_NAMESPACE = clean or "vpi"
+
+
+def get_metrics_prefix() -> str:
+    """Return the active Prometheus metric name prefix with trailing underscore."""
+    return f"{_METRICS_NAMESPACE}_"
 
 
 def metrics_enabled() -> bool:
@@ -323,7 +336,23 @@ def reset_sandbox_metrics_for_test() -> None:
 
 
 def render_metrics() -> tuple[bytes, str]:
-    """Serialize all VPI metrics in Prometheus exposition text format."""
+    """Serialize all metrics in Prometheus exposition text format under the active namespace prefix."""
     if _HAS_PROMETHEUS:
-        return generate_latest(_PROM_REGISTRY), str(_PROM_CONTENT_TYPE)
-    return _FB.render(), _TEXT_CONTENT_TYPE
+        raw, content_type = generate_latest(_PROM_REGISTRY), str(_PROM_CONTENT_TYPE)
+    else:
+        raw, content_type = _FB.render(), _TEXT_CONTENT_TYPE
+    if _METRICS_NAMESPACE == "vpi":
+        return raw, content_type
+    target = f"{_METRICS_NAMESPACE}_"
+    lines = raw.decode("utf-8").splitlines()
+    rewritten: list[str] = []
+    for line in lines:
+        if line.startswith("# HELP vpi_"):
+            rewritten.append("# HELP " + target + line[len("# HELP vpi_") :])
+        elif line.startswith("# TYPE vpi_"):
+            rewritten.append("# TYPE " + target + line[len("# TYPE vpi_") :])
+        elif line.startswith("vpi_"):
+            rewritten.append(target + line[len("vpi_") :])
+        else:
+            rewritten.append(line)
+    return ("\n".join(rewritten) + "\n").encode("utf-8"), content_type

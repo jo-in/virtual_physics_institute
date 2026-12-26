@@ -111,7 +111,7 @@ export function renderFinalReport() {
       )}</div>`
     : "";
   const aiDisclaimerBanner = `<div class="notice-banner notice-banner-ai" role="note"><strong>ℹ AI Can Make Mistakes:</strong> ${escapeHtml(
-    r.ai_disclaimer || DEFAULT_AI_DISCLAIMER
+    r.ai_disclaimer || state.domainManifest?.ai_disclaimer || DEFAULT_AI_DISCLAIMER
   )}</div>`;
 
   container.innerHTML = `

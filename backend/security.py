@@ -38,9 +38,23 @@ from .core.env import get_env
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "vpi_session"
+_COOKIE_NAMESPACE = "vpi"
 _LOOPBACK_NAMES = {"localhost"}
 _INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def configure_cookie_prefix(prefix: str) -> None:
+    """Configure runtime cookie and rate-limit namespace prefix (default ``'vpi'``)."""
+    global _COOKIE_NAMESPACE, SESSION_COOKIE_NAME
+    clean = (prefix or "vpi").strip().rstrip("_:")
+    _COOKIE_NAMESPACE = clean or "vpi"
+    SESSION_COOKIE_NAME = f"{_COOKIE_NAMESPACE}_session"
+
+
+def get_session_cookie_name() -> str:
+    """Return the active opaque session cookie name."""
+    return SESSION_COOKIE_NAME
 
 
 class UnsafeEndpointError(ValueError):
@@ -342,8 +356,8 @@ def set_session_lookup(lookup: SessionLookup | None) -> None:
 
 
 async def resolve_session_principal(request: Request) -> Principal | None:
-    """Resolve the `vpi_session` cookie to a `Principal` via the installed lookup, if any."""
-    raw = request.cookies.get(SESSION_COOKIE_NAME, "")
+    """Resolve the active session cookie to a `Principal` via the installed lookup, if any."""
+    raw = request.cookies.get(get_session_cookie_name(), "")
     if not raw or _session_lookup is None:
         return None
     return await _session_lookup(raw)
@@ -542,7 +556,7 @@ class RedisRateLimitBackend:
         window_seconds: float,
         max_events: int,
     ) -> bool:
-        redis_key = f"vpi:ratelimit:{namespace}:{key}"
+        redis_key = f"{_COOKIE_NAMESPACE}:ratelimit:{namespace}:{key}"
         script = self._get_check_script()
         allowed = script(
             keys=[redis_key],
@@ -561,7 +575,7 @@ class RedisRateLimitBackend:
         with self._lock:
             self._seq += 1
             seq = self._seq
-        redis_key = f"vpi:ratelimit:{namespace}:{key}"
+        redis_key = f"{_COOKIE_NAMESPACE}:ratelimit:{namespace}:{key}"
         member = f"{now:.6f}:{self._instance_id}:{seq}"
         script = self._get_script()
         allowed = script(

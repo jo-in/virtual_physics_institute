@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from .budget import BudgetRecord
+from .core.contracts import SafetyVerdict
 from .core.env import get_env
+from .core.safety import SafetyAuditRecord
 from .schemas import (
     DEFAULT_ROSTER,
     AgentProfile,
@@ -35,6 +37,9 @@ DEFAULT_SQLITE_PATH = BASE_DIR / "data" / "physics_institute.db"
 MIGRATIONS_DIR = BASE_DIR / "migrations"
 DEFAULT_DB_POOL_MIN = 2
 DEFAULT_DB_POOL_MAX = 10
+DEFAULT_TABLE_PREFIX = "vpi_"
+_TABLE_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}_$")
+_VPI_TABLE_RE = re.compile(r"\b(idx_)?vpi_")
 
 logger = logging.getLogger(__name__)
 
@@ -176,27 +181,9 @@ CREATE TABLE IF NOT EXISTS vpi_researchers (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vpi_researchers_active ON vpi_researchers (is_active);
-INSERT INTO vpi_researchers (
-    agent_id, name, role_title, specialty, home_zone,
-    is_scholar, avatar_color, initials, is_default, is_active, created_at, updated_at
-)
-VALUES
-    ('theorist', 'Dr. Emmy Noether', 'Formal Theorist', 'Symmetries, gauge/Lorentz invariance, unitarity, anomaly cancellation, asymptotic limits', 'chalkboard', 0, '#60a5fa', 'EN', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-    ('computational', 'Dr. Lev Landau', 'Computational & Lattice Specialist', 'SymPy symbolic proofs, natural-unit dimensional checks, non-perturbative & lattice scaling', 'compute_lab', 0, '#34d399', 'LL', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-    ('phenomenologist', 'Dr. Vera Rubin', 'Phenomenologist & Observationalist', 'arXiv literature grounding, PDG/collider/cosmological bounds, falsifiable observables', 'library', 0, '#f59e0b', 'VR', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-    ('referee', 'Dr. Wolfgang Pauli', 'Adversarial Referee', 'Counterexamples, hidden assumptions, sign/prefactor errors, and no-go theorems', 'podium', 0, '#f87171', 'WP', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-    ('scholar_1', 'Maya Lin', 'PhD Scholar (Quantum Info & Geometry)', 'Cross-stage wildcard: holographic/entanglement dualities, geometric shortcuts, lateral ansätze', 'scholars_commons', 1, '#c084fc', 'ML', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-    ('scholar_2', 'Leo Alvarez', 'PhD Scholar (Emergent & Non-Perturbative)', 'Cross-stage wildcard: effective toy models, SymPy rescue patches, bridging deadlocked derivations', 'scholars_commons', 1, '#2dd4bf', 'LA', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-ON CONFLICT (agent_id) DO NOTHING;
 """
 _FALLBACK_ROLES_DDL = """
 ALTER TABLE vpi_researchers ADD COLUMN role TEXT NOT NULL DEFAULT 'proposer';
-UPDATE vpi_researchers SET role = 'formal_theorist' WHERE agent_id = 'theorist' AND is_default = 1;
-UPDATE vpi_researchers SET role = 'computational' WHERE agent_id = 'computational' AND is_default = 1;
-UPDATE vpi_researchers SET role = 'phenomenologist' WHERE agent_id = 'phenomenologist' AND is_default = 1;
-UPDATE vpi_researchers SET role = 'referee' WHERE agent_id = 'referee' AND is_default = 1;
-UPDATE vpi_researchers SET role = 'scholar' WHERE agent_id = 'scholar_1' AND is_default = 1;
-UPDATE vpi_researchers SET role = 'repair_scholar' WHERE agent_id = 'scholar_2' AND is_default = 1;
 """
 _FALLBACK_PROJECTS_DDL = """
 CREATE TABLE IF NOT EXISTS vpi_projects (
@@ -212,41 +199,6 @@ CREATE TABLE IF NOT EXISTS vpi_projects (
 );
 ALTER TABLE vpi_sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_vpi_sessions_project_updated ON vpi_sessions (project_id, updated_at DESC);
-INSERT INTO vpi_projects (
-    project_id, title, core_question, boundary_conditions, symmetries, known_constraints,
-    is_default, created_at, updated_at
-)
-VALUES
-    (
-        'qcd_k_string',
-        'Large-Nc QCD Confining k-String Tension & Subleading 1/Nc Structure',
-        'Derive and verify a self-consistent effective scaling law for confining k-string tensions sigma_k / sigma_1 and finite-length static potential V_k(R) in 3+1D SU(N_c) pure Yang-Mills theory across intermediate and asymptotic separations, reconciling Casimir scaling, Douglas-Shenker sine scaling, N-ality center symmetry, and 1/N_c expansions.',
-        'Pure Yang-Mills in 3+1 dimensions with gauge group SU(N_c). Intermediate and asymptotic quark separations R. The limit N_c to infinity with fixed k, and finite N_c corrections at order 1/N_c.',
-        'Z(N_c) center symmetry and N-ality classification of k-strings. Charge conjugation symmetry k to N_c - k. Lorentz invariance of the confining flux tube.',
-        'The tension ratio sigma_k / sigma_1 must respect k to N_c - k symmetry. It must interpolate between Casimir scaling and sine scaling regimes. The static potential V_k(R) must reproduce the Luscher term at large R. Lattice data for N_c = 3 to 8 must be reproduced.',
-        1,
-        '2026-01-01T00:00:00+00:00',
-        '2026-01-01T00:00:00+00:00'
-    ),
-    (
-        'black_hole_page_curve',
-        'Evaporating Black Hole Page Curve & Quantum Extremal Island Transition',
-        'Formulate and verify the generalized entropy extremization condition for an evaporating Schwarzschild black hole in natural/Planck units, demonstrating how quantum extremal island saddles restore unitary Page-curve turnover and vanish at complete evaporation.',
-        'Evaporating Schwarzschild black hole in natural (Planck) units. Late-time regime after the Page time. Island saddles vanish when the black hole has completely evaporated.',
-        'Spherical symmetry of the Schwarzschild geometry. Time-translation symmetry of the quasi-static evaporation approximation. Unitarity of the total radiation plus black hole state.',
-        'The fine-grained radiation entropy must follow the Page curve and never exceed the coarse-grained Bekenstein-Hawking entropy. The generalized entropy must be extremal at the island boundary. The total entropy must return to zero at complete evaporation.',
-        1,
-        '2026-01-01T00:00:01+00:00',
-        '2026-01-01T00:00:01+00:00'
-    )
-ON CONFLICT (project_id) DO NOTHING;
-UPDATE vpi_sessions
-SET project_id = scenario_key
-WHERE project_id = ''
-  AND EXISTS (
-      SELECT 1 FROM vpi_projects p
-      WHERE p.project_id = vpi_sessions.scenario_key AND p.core_question = vpi_sessions.problem
-  );
 INSERT INTO vpi_projects (
     project_id, title, core_question, boundary_conditions, symmetries, known_constraints,
     is_default, created_at, updated_at
@@ -287,22 +239,7 @@ CREATE TABLE IF NOT EXISTS vpi_oidc_login_state (
 );
 """
 _FALLBACK_QCD_VACUUM_DE_DDL = """
-INSERT INTO vpi_projects (
-    project_id, title, core_question, boundary_conditions, symmetries, known_constraints,
-    is_default, created_at, updated_at
-)
-VALUES (
-    'qcd_vacuum_dark_energy',
-    'Dynamical Dark Energy from Non-Perturbative QCD Vacuum Topology',
-    'Derive and verify a self-consistent dynamical dark energy equation of state w_eff(z) and vacuum energy density rho_DE(H) arising from the non-perturbative topological response of the 3+1D QCD gluon vacuum in an expanding FLRW universe, reconciling the observed scale rho_DE ~ H Lambda_QCD^3, DESI-preferred phantom-divide crossing w(z) = -1, and freedom from propagating ghost instabilities.',
-    'Spatially flat 3+1D FLRW expanding spacetime with Hubble rate H(t) and redshift z, in natural units hbar = c = 1. Flat Minkowski limit H -> 0 where renormalized topological vacuum energy vanishes. Late-time asymptotic de Sitter limit H -> H_inf > 0 where w_eff -> -1. Early radiation/matter eras where rho_DE << rho_m.',
-    '3+1D FLRW spatial homogeneity and isotropy. SU(3)_c gauge invariance and covariant conservation of the total stress-energy tensor nabla_mu T^{mu nu} = 0. 2*pi periodicity of the QCD theta-vacuum and topological charge quantization across winding sectors.',
-    'In natural units, [rho_DE] = E^4 must match [H Lambda_QCD^3] = E * E^3 = E^4, reproducing rho_DE ~ (2.3 meV)^4 for Lambda_QCD ~ 100 MeV and H_0 ~ 1.5e-33 eV without 10^120 fine-tuning. Effective equation of state w_eff(z) = -1 - (1/3)(d ln rho_DE / d ln a) must allow phantom crossing (w < -1 to w > -1) near z ~ 0.67 with no propagating ghost instability and satisfy DESI/CMB/SNe bounds.',
-    1,
-    '2026-01-01T00:00:03+00:00',
-    '2026-01-01T00:00:03+00:00'
-)
-ON CONFLICT (project_id) DO NOTHING;
+-- 009: Physics default project seed moved to PhysicsDomainPlugin.seed_defaults().
 """
 _FALLBACK_PROJECT_SEARCH_MODE_DDL = """
 ALTER TABLE vpi_projects ADD COLUMN search_mode TEXT NOT NULL DEFAULT 'mcts';
@@ -367,46 +304,30 @@ _FALLBACK_SESSION_AGENT_COUNT_DDL = """
 ALTER TABLE vpi_sessions ADD COLUMN agent_count INTEGER NOT NULL DEFAULT 6;
 """
 _FALLBACK_TIER2_LIVE_PROJECTS_DDL = """
--- 015: Add requires_live_llm flag and seed two Tier 2 exact-solution live-LLM benchmark projects
--- (problem statements and qualitative constraints only — no solutions or canned blueprints).
+-- 015: Add requires_live_llm flag to projects (Tier 2 physics seeds live in PhysicsDomainPlugin.seed_defaults()).
 
 ALTER TABLE vpi_projects ADD COLUMN requires_live_llm INTEGER NOT NULL DEFAULT 0;
-
-INSERT INTO vpi_projects (
-    project_id, title, core_question, boundary_conditions, symmetries, known_constraints,
-    search_mode, is_default, requires_live_llm, created_at, updated_at
-)
-VALUES
-(
-    'qcd_beta_2loop_caswell',
-    '2-Loop SU(N_c) Yang-Mills Beta-Function (Tier 2 Live Benchmark)',
-    'Derive the exact 2-loop beta-function coefficient beta_1(N_c, N_f) in the renormalization-group equation mu * dg/dmu = -(beta_0 / (4 pi)^2) g^3 - (beta_1 / (4 pi)^4) g^5 for an SU(N_c) Yang-Mills gauge theory coupled to N_f Dirac fermions in the fundamental representation, and analyze both the pure SU(3) (N_f = 0) and Banks-Zaks infrared fixed-point (N_c = 3, N_f = 16) regimes.',
-    'Perturbative 3+1D SU(N_c) Yang-Mills theory coupled to N_f fundamental Dirac flavors at weak coupling g << 1. Check the pure Yang-Mills limit (N_f -> 0), the large-N_c / Veneziano scaling, and the Banks-Zaks window near loss of asymptotic freedom.',
-    'Local SU(N_c) gauge invariance with quadratic Casimirs C_A = N_c, C_F = (N_c^2 - 1)/(2 N_c), and fundamental Dynkin index T_F = 1/2. Mass-independent renormalization-scheme invariance of beta_0 and beta_1.',
-    'Express beta_1(N_c, N_f) symbolically in terms of N_c and N_f (and group Casimirs C_A, C_F, T_F). Verify asymptotic freedom (beta_0 > 0) and the sign change of beta_1 that enables a perturbative Banks-Zaks infrared fixed point.',
-    'mcts',
-    0,
-    1,
-    '2026-01-01T00:00:04+00:00',
-    '2026-01-01T00:00:04+00:00'
-),
-(
-    'holographic_rt_interval_cft2',
-    'Finite-Temperature 2D CFT Entanglement Entropy (Tier 2 Live Benchmark)',
-    'Derive the exact entanglement entropy S(ell, beta, c, eps) of a single spatial interval of length ell in a 1+1D conformal field theory of central charge c at inverse temperature beta with UV cutoff eps, using either the holographic Ryu-Takayanagi geodesic length in a planar BTZ black brane or the Calabrese-Cardy conformal map.',
-    '1+1D CFT on an infinite spatial line at thermal equilibrium (Euclidean cylinder of circumference beta = 1/T) with UV cutoff eps << ell, beta. Verify both the zero-temperature vacuum limit (beta -> infinity) and the high-temperature extensive limit (ell >> beta).',
-    '2D conformal invariance (Virasoro algebra with central charge c), spatial translation invariance, thermal periodicity tau ~ tau + beta, and the AdS_3/CFT_2 Brown-Henneaux relation c = 3 L_AdS / (2 G_N).',
-    'Must recover logarithmic vacuum entanglement scaling as beta -> infinity, cross over to an extensive thermal entropy density proportional to c / beta as ell -> infinity, and remain positive and UV-regulated for ell >> eps.',
-    'mcts',
-    0,
-    1,
-    '2026-01-01T00:00:05+00:00',
-    '2026-01-01T00:00:05+00:00'
-)
-ON CONFLICT (project_id) DO NOTHING;
 """
 _FALLBACK_MCTS_INTRINSIC_VALUE_DDL = """
 ALTER TABLE vpi_mcts_checkpoints ADD COLUMN intrinsic_value DOUBLE PRECISION;
+"""
+_FALLBACK_DOMAIN_ID_AND_SAFETY_AUDIT_DDL = """
+-- 017: Add domain_id scoping to sessions/projects and safety_audit table.
+
+ALTER TABLE vpi_sessions ADD COLUMN domain_id TEXT NOT NULL DEFAULT 'physics';
+ALTER TABLE vpi_projects ADD COLUMN domain_id TEXT NOT NULL DEFAULT 'physics';
+
+CREATE TABLE IF NOT EXISTS vpi_safety_audit (
+    audit_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    rule_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vpi_safety_audit_session ON vpi_safety_audit (session_id, created_at DESC);
 """
 _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_world_events WHERE session_id = ?",
@@ -414,6 +335,7 @@ _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_mcts_checkpoints WHERE session_id = ?",
     "DELETE FROM vpi_lemma_nodes WHERE session_id = ?",
     "DELETE FROM vpi_lemma_graphs WHERE session_id = ?",
+    "DELETE FROM vpi_safety_audit WHERE session_id = ?",
     "DELETE FROM vpi_sessions WHERE session_id = ?",
 )
 
@@ -427,7 +349,14 @@ class PersistenceStore:
     (WAL pragmas applied once), serialized by an internal lock.
     """
 
-    def __init__(self, database_url: str | None = None) -> None:
+    def __init__(
+        self,
+        database_url: str | None = None,
+        *,
+        table_prefix: str | None = None,
+        domain_plugin: Any | None = None,
+        seed_defaults: bool = True,
+    ) -> None:
         raw_url = (
             database_url
             or get_env("DATABASE_URL")
@@ -435,6 +364,22 @@ class PersistenceStore:
             or f"sqlite:///{DEFAULT_SQLITE_PATH}"
         ).strip()
         self.database_url = raw_url
+        self._domain_plugin = domain_plugin
+        self._seed_defaults = seed_defaults
+        resolved_prefix = (
+            table_prefix
+            if table_prefix is not None
+            else (
+                domain_plugin.manifest.table_prefix
+                if domain_plugin is not None
+                else DEFAULT_TABLE_PREFIX
+            )
+        )
+        if not _TABLE_PREFIX_RE.match(resolved_prefix):
+            raise ValueError(
+                f"Invalid table_prefix {resolved_prefix!r}; must match {_TABLE_PREFIX_RE.pattern}"
+            )
+        self.table_prefix = resolved_prefix
         self._lock = threading.RLock()
         self._pg_pool_lock = threading.Lock()
         self._pg_pool: Any = None
@@ -606,18 +551,34 @@ class PersistenceStore:
 
             return psycopg2.connect(self.database_url)
 
+    def table_name(self, base: str) -> str:
+        """Return a prefixed physical table name (e.g., ``table_name('sessions') -> 'vpi_sessions'``)."""
+        return f"{self.table_prefix}{base}"
+
+    def _rewrite_prefix(self, sql: str) -> str:
+        """Rewrite canonical ``vpi_`` / ``idx_vpi_`` identifiers to ``self.table_prefix`` when non-default."""
+        if self.table_prefix == DEFAULT_TABLE_PREFIX:
+            return sql
+        return _VPI_TABLE_RE.sub(
+            lambda m: f"{m.group(1) or ''}{self.table_prefix}",
+            sql,
+        )
+
     def _q(self, sql: str) -> str:
-        """Rewrite `?` placeholders to `%s` when running against PostgreSQL."""
+        """Rewrite table prefix and `?` placeholders to `%s` when running against PostgreSQL."""
+        rewritten = self._rewrite_prefix(sql)
         if self.backend == "postgresql":
-            return sql.replace("?", "%s")
-        return sql
+            return rewritten.replace("?", "%s")
+        return rewritten
 
     def _load_migration_files(self) -> list[tuple[str, str]]:
         if MIGRATIONS_DIR.is_dir():
             files = sorted(MIGRATIONS_DIR.glob("*.sql"))
             if files:
-                return [(p.stem, p.read_text(encoding="utf-8")) for p in files]
-        return [
+                base = [(p.stem, p.read_text(encoding="utf-8")) for p in files]
+                extra = self._domain_extra_migrations()
+                return base + extra
+        base = [
             ("001_initial_schema", _FALLBACK_INITIAL_DDL),
             ("002_indexes", _FALLBACK_INDEXES_DDL),
             ("003_budget_usage_columns", _FALLBACK_USAGE_DDL),
@@ -634,10 +595,19 @@ class PersistenceStore:
             ("014_session_agent_count", _FALLBACK_SESSION_AGENT_COUNT_DDL),
             ("015_tier2_live_projects", _FALLBACK_TIER2_LIVE_PROJECTS_DDL),
             ("016_mcts_intrinsic_value", _FALLBACK_MCTS_INTRINSIC_VALUE_DDL),
+            ("017_domain_id_and_safety_audit", _FALLBACK_DOMAIN_ID_AND_SAFETY_AUDIT_DDL),
         ]
+        return base + self._domain_extra_migrations()
+
+    def _domain_extra_migrations(self) -> list[tuple[str, str]]:
+        if self._domain_plugin is not None and hasattr(self._domain_plugin, "extra_migrations"):
+            extra = self._domain_plugin.extra_migrations()
+            if extra:
+                return [(str(v), str(s)) for v, s in extra]
+        return []
 
     def apply_migrations(self) -> list[str]:
-        """Apply ordered, idempotent `.sql` migrations tracked in `vpi_schema_migrations`."""
+        """Apply ordered, idempotent `.sql` migrations tracked in `<prefix>schema_migrations`."""
         applied_now: list[str] = []
         migrations = self._load_migration_files()
         with self._connect() as conn:
@@ -647,14 +617,16 @@ class PersistenceStore:
             elif self.backend == "sqlite" and not conn.in_transaction:
                 cur.execute("BEGIN IMMEDIATE")
             cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS vpi_schema_migrations (
-                    version TEXT PRIMARY KEY,
-                    applied_at TEXT NOT NULL
+                self._rewrite_prefix(
+                    """
+                    CREATE TABLE IF NOT EXISTS vpi_schema_migrations (
+                        version TEXT PRIMARY KEY,
+                        applied_at TEXT NOT NULL
+                    )
+                    """
                 )
-                """
             )
-            cur.execute("SELECT version FROM vpi_schema_migrations")
+            cur.execute(self._rewrite_prefix("SELECT version FROM vpi_schema_migrations"))
             existing = {str(r[0]) for r in cur.fetchall()}
             record_sql = self._q(
                 """
@@ -667,7 +639,7 @@ class PersistenceStore:
                 if version in existing:
                     continue
                 for stmt in _split_sql_statements(sql_text):
-                    cur.execute(stmt)
+                    cur.execute(self._rewrite_prefix(stmt))
                 cur.execute(record_sql, (version, datetime.now(UTC).isoformat()))
                 applied_now.append(version)
         return applied_now
@@ -676,11 +648,27 @@ class PersistenceStore:
         """Return applied migration versions in sorted order."""
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT version FROM vpi_schema_migrations ORDER BY version ASC")
+            cur.execute(
+                self._rewrite_prefix(
+                    "SELECT version FROM vpi_schema_migrations ORDER BY version ASC"
+                )
+            )
             return [str(r[0]) for r in cur.fetchall()]
 
     def init_db(self) -> None:
         self.apply_migrations()
+        if not self._seed_defaults:
+            return
+        if self._domain_plugin is not None:
+            if hasattr(self._domain_plugin, "seed_defaults"):
+                self._domain_plugin.seed_defaults(self)
+            return
+        if self.table_prefix == DEFAULT_TABLE_PREFIX:
+            from .core.registry import load_domain_plugin
+
+            plugin = load_domain_plugin()
+            if hasattr(plugin, "seed_defaults"):
+                plugin.seed_defaults(self)
 
     def prune_expired_sessions(
         self,
@@ -1179,8 +1167,8 @@ class PersistenceStore:
     """
 
     def list_researchers(self, include_inactive: bool = False) -> list[AgentProfile]:
-        """Fetch researchers from vpi_researchers. Defaults to active only."""
-        sql = (
+        """Fetch researchers from `<prefix>researchers`. Defaults to active only."""
+        sql = self._q(
             self._SQL_LIST_RESEARCHERS_ALL
             if include_inactive
             else self._SQL_LIST_RESEARCHERS_ACTIVE
@@ -1191,6 +1179,14 @@ class PersistenceStore:
                 cur.execute(sql)
                 rows = cur.fetchall()
                 if not rows:
+                    if not self._seed_defaults:
+                        return []
+                    if self._domain_plugin is not None:
+                        return [
+                            p
+                            for p in self._domain_plugin.default_roster()
+                            if include_inactive or p.is_active
+                        ]
                     return [p for p in DEFAULT_ROSTER if include_inactive or p.is_active]
                 return [
                     AgentProfile(
@@ -1366,7 +1362,9 @@ class PersistenceStore:
 
     def list_projects(self) -> list[Project]:
         """All projects, oldest first (the seeded defaults come first)."""
-        sql = f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects ORDER BY created_at ASC, project_id ASC"  # nosec B608
+        sql = self._q(
+            f"SELECT {self._PROJECT_COLUMNS} FROM vpi_projects ORDER BY created_at ASC, project_id ASC"  # nosec B608
+        )
         with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(sql)
@@ -1669,9 +1667,69 @@ class PersistenceStore:
                 cur.execute(ext_sql, (reference_id,))
             return deleted
 
-    def save_reference_extraction(self, extraction: Any) -> None:
-        """Upsert a PaperExtraction payload keyed by `reference_id`."""
-        if not extraction.reference_id:
+    def save_safety_audit(self, record: SafetyAuditRecord) -> str:
+        """Persist a SafetyPolicyGate audit record and return its generated audit_id."""
+        audit_id = f"sa-{secrets.token_hex(8)}"
+        sql = self._q(
+            """
+            INSERT INTO vpi_safety_audit (
+                audit_id, session_id, phase, verdict, rule_id, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        with self._connect() as conn:
+            conn.cursor().execute(
+                sql,
+                (
+                    audit_id,
+                    record.session_id,
+                    record.phase,
+                    record.verdict.value,
+                    record.rule_id,
+                    record.reason,
+                    record.created_at.isoformat(),
+                ),
+            )
+        return audit_id
+
+    def list_safety_audits(self, session_id: str) -> list[SafetyAuditRecord]:
+        """Return persisted safety audit records for ``session_id`` ordered oldest-first."""
+        sql = self._q(
+            """
+            SELECT session_id, phase, verdict, rule_id, reason, created_at
+            FROM vpi_safety_audit
+            WHERE session_id = ?
+            ORDER BY created_at ASC, audit_id ASC
+            """
+        )
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, (session_id,))
+            rows = cur.fetchall()
+        records: list[SafetyAuditRecord] = []
+        for r in rows:
+            records.append(
+                SafetyAuditRecord(
+                    session_id=str(r[0]),
+                    phase=str(r[1]),
+                    verdict=SafetyVerdict(str(r[2])),
+                    rule_id=str(r[3] or ""),
+                    reason=str(r[4] or ""),
+                    created_at=datetime.fromisoformat(str(r[5])),
+                )
+            )
+        return records
+
+    def save_reference_extraction_dict(
+        self,
+        *,
+        reference_id: str,
+        external_id: str,
+        source_format: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Domain-agnostic upsert of a reference extraction payload keyed by ``reference_id``."""
+        if not reference_id:
             return
         now = datetime.now(UTC).isoformat()
         sql = self._q(
@@ -1690,18 +1748,16 @@ class PersistenceStore:
             conn.cursor().execute(
                 sql,
                 (
-                    extraction.reference_id,
-                    extraction.arxiv_id,
-                    extraction.source_format,
-                    extraction.model_dump_json(),
+                    reference_id,
+                    external_id,
+                    source_format,
+                    json.dumps(payload, ensure_ascii=False),
                     now,
                 ),
             )
 
-    def load_reference_extraction(self, reference_id: str) -> Any | None:
-        """Load a persisted PaperExtraction by `reference_id`, or None if absent."""
-        from .latex_extractor import PaperExtraction
-
+    def load_reference_extraction_dict(self, reference_id: str) -> dict[str, Any] | None:
+        """Domain-agnostic loader for a persisted reference extraction payload."""
         sql = self._q(
             """
             SELECT reference_id, arxiv_id, source_format, extraction_json
@@ -1724,12 +1780,10 @@ class PersistenceStore:
         data.setdefault("reference_id", str(row[0]))
         data.setdefault("arxiv_id", str(row[1]))
         data.setdefault("source_format", str(row[2] or "plain_tex"))
-        return PaperExtraction.model_validate(data)
+        return data
 
-    def list_project_reference_extractions(self, project_id: str) -> list[Any]:
-        """List persisted PaperExtraction records for all pinned references in `project_id`."""
-        from .latex_extractor import PaperExtraction
-
+    def list_project_extraction_dicts(self, project_id: str) -> list[dict[str, Any]]:
+        """Domain-agnostic list of persisted reference extraction payloads for a project."""
         sql = self._q(
             """
             SELECT e.reference_id, e.arxiv_id, e.source_format, e.extraction_json
@@ -1743,7 +1797,7 @@ class PersistenceStore:
             cur = conn.cursor()
             cur.execute(sql, (project_id,))
             rows = cur.fetchall()
-        results: list[PaperExtraction] = []
+        results: list[dict[str, Any]] = []
         for row in rows:
             try:
                 data = json.loads(str(row[3] or "{}"))
@@ -1754,18 +1808,49 @@ class PersistenceStore:
             data.setdefault("reference_id", str(row[0]))
             data.setdefault("arxiv_id", str(row[1]))
             data.setdefault("source_format", str(row[2] or "plain_tex"))
-            results.append(PaperExtraction.model_validate(data))
+            results.append(data)
         return results
 
+    def save_reference_extraction(self, extraction: Any) -> None:
+        """Upsert a PaperExtraction payload keyed by `reference_id`."""
+        if not extraction.reference_id:
+            return
+        self.save_reference_extraction_dict(
+            reference_id=extraction.reference_id,
+            external_id=extraction.arxiv_id,
+            source_format=extraction.source_format,
+            payload=extraction.model_dump(mode="json"),
+        )
+
+    def load_reference_extraction(self, reference_id: str) -> Any | None:
+        """Load a persisted PaperExtraction by `reference_id`, or None if absent."""
+        from .latex_extractor import PaperExtraction
+
+        data = self.load_reference_extraction_dict(reference_id)
+        if data is None:
+            return None
+        return PaperExtraction.model_validate(data)
+
+    def list_project_reference_extractions(self, project_id: str) -> list[Any]:
+        """List persisted PaperExtraction records for all pinned references in `project_id`."""
+        from .latex_extractor import PaperExtraction
+
+        return [
+            PaperExtraction.model_validate(data)
+            for data in self.list_project_extraction_dicts(project_id)
+        ]
+
     # -----------------------------------------------------------------------
-    # Verified Lemma Graph Persistence (WS-4)
+    # Verified Lemma Graph / Evidence DAG Persistence (WS-4)
     # -----------------------------------------------------------------------
 
-    def save_lemma_graph(self, graph: Any) -> None:
-        """Upsert a session's ConventionRegistry and LemmaNode rows atomically."""
-        if not graph.session_id:
+    def save_evidence_dag_dict(self, session_id: str, dag_data: dict[str, Any]) -> None:
+        """Domain-agnostic upsert of a session's evidence DAG (conventions + nodes)."""
+        if not session_id:
             return
         now = datetime.now(UTC).isoformat()
+        conventions = dag_data.get("conventions", {})
+        nodes = dag_data.get("nodes", {})
         upsert_graph_sql = self._q(
             """
             INSERT INTO vpi_lemma_graphs (session_id, conventions_json, updated_at)
@@ -1803,35 +1888,34 @@ class PersistenceStore:
             cur = conn.cursor()
             cur.execute(
                 upsert_graph_sql,
-                (graph.session_id, graph.conventions.model_dump_json(), now),
+                (session_id, json.dumps(conventions, ensure_ascii=False), now),
             )
-            cur.execute(delete_nodes_sql, (graph.session_id,))
-            for node in graph.nodes.values():
+            cur.execute(delete_nodes_sql, (session_id,))
+            node_iterable = nodes.values() if isinstance(nodes, dict) else nodes
+            for node in node_iterable:
                 cur.execute(
                     upsert_node_sql,
                     (
-                        graph.session_id,
-                        node.lemma_id,
-                        node.title,
-                        node.statement,
-                        json.dumps(list(node.depends_on), ensure_ascii=False),
-                        node.exported_expr_name,
-                        node.latex,
-                        node.sympy_code,
-                        node.verification_status,
-                        node.trust_level,
-                        node.stdout,
-                        node.stderr,
-                        node.author_id,
-                        int(node.attempt_count),
+                        session_id,
+                        str(node.get("lemma_id", "")),
+                        str(node.get("title", "")),
+                        str(node.get("statement", "")),
+                        json.dumps(list(node.get("depends_on", [])), ensure_ascii=False),
+                        str(node.get("exported_expr_name", "")),
+                        str(node.get("latex", "")),
+                        str(node.get("sympy_code", "")),
+                        str(node.get("verification_status", "PENDING")),
+                        str(node.get("trust_level", "UNVERIFIED")),
+                        str(node.get("stdout", "")),
+                        str(node.get("stderr", "")),
+                        str(node.get("author_id", "")),
+                        int(node.get("attempt_count", 0)),
                         now,
                     ),
                 )
 
-    def load_lemma_graph(self, session_id: str) -> Any | None:
-        """Load a session's persisted LemmaGraph (or None if not present)."""
-        from .lemma_graph import ConventionRegistry, LemmaGraph, LemmaNode
-
+    def load_evidence_dag_dict(self, session_id: str) -> dict[str, Any] | None:
+        """Domain-agnostic loader for a session's persisted evidence DAG."""
         graph_sql = self._q(
             "SELECT conventions_json FROM vpi_lemma_graphs WHERE session_id = ?"
         )
@@ -1855,30 +1939,58 @@ class PersistenceStore:
                 conv_data = json.loads(str(grow[0])) if grow[0] else {}
             except json.JSONDecodeError:
                 conv_data = {}
-            conventions = ConventionRegistry.model_validate(conv_data)
             cur.execute(nodes_sql, (session_id,))
             node_rows = cur.fetchall()
 
-        nodes: dict[str, LemmaNode] = {}
+        nodes: dict[str, dict[str, Any]] = {}
         for r in node_rows:
             try:
                 deps = json.loads(str(r[3])) if r[3] else []
             except json.JSONDecodeError:
                 deps = []
-            node = LemmaNode(
-                lemma_id=str(r[0]),
-                title=str(r[1]),
-                statement=str(r[2]),
-                depends_on=[str(d) for d in deps] if isinstance(deps, list) else [],
-                exported_expr_name=str(r[4] or ""),
-                latex=str(r[5] or ""),
-                sympy_code=str(r[6] or ""),
-                verification_status=r[7],
-                trust_level=r[8],
-                stdout=str(r[9] or ""),
-                stderr=str(r[10] or ""),
-                author_id=str(r[11] or ""),
-                attempt_count=int(r[12] or 0),
-            )
-            nodes[node.lemma_id] = node
+            lemma_id = str(r[0])
+            nodes[lemma_id] = {
+                "lemma_id": lemma_id,
+                "title": str(r[1]),
+                "statement": str(r[2]),
+                "depends_on": [str(d) for d in deps] if isinstance(deps, list) else [],
+                "exported_expr_name": str(r[4] or ""),
+                "latex": str(r[5] or ""),
+                "sympy_code": str(r[6] or ""),
+                "verification_status": r[7],
+                "trust_level": r[8],
+                "stdout": str(r[9] or ""),
+                "stderr": str(r[10] or ""),
+                "author_id": str(r[11] or ""),
+                "attempt_count": int(r[12] or 0),
+            }
+        return {"session_id": session_id, "conventions": conv_data, "nodes": nodes}
+
+    def save_lemma_graph(self, graph: Any) -> None:
+        """Upsert a session's ConventionRegistry and LemmaNode rows atomically."""
+        if not graph.session_id:
+            return
+        self.save_evidence_dag_dict(
+            graph.session_id,
+            {
+                "conventions": graph.conventions.model_dump(mode="json"),
+                "nodes": {
+                    lemma_id: node.model_dump(mode="json")
+                    for lemma_id, node in graph.nodes.items()
+                },
+            },
+        )
+
+    def load_lemma_graph(self, session_id: str) -> Any | None:
+        """Load a session's persisted LemmaGraph (or None if not present)."""
+        from .lemma_graph import ConventionRegistry, LemmaGraph, LemmaNode
+
+        raw = self.load_evidence_dag_dict(session_id)
+        if raw is None:
+            return None
+        conventions = ConventionRegistry.model_validate(raw.get("conventions", {}))
+        nodes = {
+            lemma_id: LemmaNode.model_validate(node_dict)
+            for lemma_id, node_dict in raw.get("nodes", {}).items()
+        }
         return LemmaGraph(session_id=session_id, conventions=conventions, nodes=nodes)

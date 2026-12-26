@@ -43,6 +43,7 @@ import {
   ACTIVE_PROJECT_STORAGE_KEY,
   TILE_META,
   appendFeedItem,
+  applyDomainManifest,
   clearTileUnread,
   composeProblemStatement,
   escapeHtml,
@@ -63,9 +64,28 @@ import {
 
 installAuthFetch();
 
+async function loadDomainManifest() {
+  try {
+    const resp = await fetch("/api/domain/manifest");
+    if (!resp.ok) return;
+    const manifest = await resp.json();
+    applyDomainManifest(manifest);
+    const modUrl = manifest?.frontend_module_url;
+    if (typeof modUrl === "string" && /^\/static\/[a-zA-Z0-9_./-]+\.js$/.test(modUrl)) {
+      const mod = await import(modUrl);
+      if (typeof mod.initDomainModule === "function") {
+        mod.initDomainModule(manifest);
+      }
+    }
+  } catch (_) {
+    // Domain manifest loading is best-effort; fallback defaults remain active.
+  }
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   captureEmptyStates();
   initTheme();
+  await loadDomainManifest();
   await initAuthControls();
   bindModalNavigation();
   bindControls();

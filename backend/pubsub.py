@@ -14,18 +14,31 @@ from .schemas import WorldEvent
 logger = logging.getLogger(__name__)
 
 _SESSION_ID_RE = re.compile(r"^[a-f0-9]{10,32}$")
+_PUBSUB_NAMESPACE = "vpi"
+
+
+def configure_pubsub_prefix(prefix: str) -> None:
+    """Configure runtime pub/sub channel namespace prefix (default ``'vpi'``)."""
+    global _PUBSUB_NAMESPACE
+    clean = (prefix or "vpi").strip().rstrip("_:")
+    _PUBSUB_NAMESPACE = clean or "vpi"
+
+
+def get_pubsub_prefix() -> str:
+    """Return active PostgreSQL pub/sub channel prefix (e.g. ``'vpi_events_'``)."""
+    return f"{_PUBSUB_NAMESPACE}_events_"
 
 
 def session_channel(session_id: str) -> str:
     """Redis channel name for a session's event stream."""
-    return f"vpi:events:{session_id}"
+    return f"{_PUBSUB_NAMESPACE}:events:{session_id}"
 
 
 def postgres_channel(session_id: str) -> str:
     """PostgreSQL NOTIFY channel (identifier-safe) for a session's event stream."""
     if not _SESSION_ID_RE.match(session_id):
         raise ValueError("Invalid session id for pub/sub channel")
-    return f"vpi_events_{session_id}"
+    return f"{_PUBSUB_NAMESPACE}_events_{session_id}"
 
 
 class EventPubSub(Protocol):

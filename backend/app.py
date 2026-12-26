@@ -26,7 +26,9 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .auth_sessions import AuthSessionStore, hash_secret
 from .budget import QuotaExhaustedError
+from .core.contracts import DomainPlugin
 from .core.env import get_env
+from .core.registry import load_domain_plugin
 from .latex_extractor import LatexExtractionError, fetch_and_extract_arxiv_source
 from .llm_provider import (
     DECORRELATION_PRESET_SPECS,
@@ -36,6 +38,7 @@ from .llm_provider import (
 )
 from .logging_config import RequestCorrelationMiddleware, configure_logging
 from .metrics import (
+    configure_metrics_prefix,
     dec_sse_streams,
     inc_sse_streams,
     metrics_enabled,
@@ -63,7 +66,7 @@ from .orchestrator.roles import missing_required_roles
 from .paper_resolver import PaperResolutionError, extract_arxiv_id, resolve_paper_from_url
 from .persistence import PersistenceStore
 from .provers.sandbox import UnsafeVerificationCodeError
-from .pubsub import EventPubSub, build_pubsub_from_env, get_redis_url
+from .pubsub import EventPubSub, build_pubsub_from_env, configure_pubsub_prefix, get_redis_url
 from .run_limits import (
     effective_usd_budget,
     get_max_active_runs_global,
@@ -96,11 +99,13 @@ from .security import (
     assert_session_access,
     auth_is_configured,
     authenticate_token,
+    configure_cookie_prefix,
     cookie_secure_flag,
     docs_enabled,
     effective_request_scheme,
     enforce_same_origin_for_cookie_auth,
     extract_client_ip,
+    get_session_cookie_name,
     limit_session_creation,
     oidc_enabled,
     require_api_access,
@@ -123,6 +128,7 @@ from .worker import (
     RedisJobQueue,
     RedisSessionLock,
     SessionLockBackend,
+    configure_worker_prefix,
     get_worker_mode,
 )
 
@@ -224,7 +230,8 @@ OIDC_BINDING_COOKIE = "vpi_oidc_bind"
 OIDC_BINDING_PATH = "/api/auth/oidc"
 LEGACY_TOKEN_COOKIE = "vpi_token"  # nosec B105
 
-STORE = PersistenceStore()
+ACTIVE_DOMAIN_PLUGIN: DomainPlugin = load_domain_plugin()
+STORE = PersistenceStore(domain_plugin=ACTIVE_DOMAIN_PLUGIN)
 SESSIONS: OrderedDict[str, DeliberationSession] = OrderedDict()
 SESSION_TASKS: dict[str, asyncio.Task[None]] = {}
 SESSION_TASK_OWNERS: dict[str, str] = {}
@@ -1188,59 +1195,6 @@ async def add_project_reference(
     return {"ok": True, "paper": saved.model_dump(), "references": [p.model_dump() for p in refs]}
 
 
-@api.get("/api/projects/{project_id}/references/{reference_id}/extraction")
-async def get_project_reference_extraction(
-    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
-    reference_id: Annotated[str, FastAPIPath(pattern=r"^[a-f0-9]{10,32}$")],
-    principal: CurrentPrincipal,
-) -> dict[str, Any]:
-    if not STORE:
-        raise HTTPException(status_code=503, detail="Persistence store not available")
-    project = await asyncio.to_thread(STORE.get_project, project_id)
-    if project is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
-    if not any(r.reference_id == reference_id for r in refs):
-        raise HTTPException(status_code=404, detail="Reference not found")
-    extraction = await asyncio.to_thread(STORE.load_reference_extraction, reference_id)
-    if extraction is None:
-        raise HTTPException(status_code=404, detail="Reference extraction not found")
-    return {"ok": True, "extraction": extraction.model_dump()}
-
-
-@api.post("/api/projects/{project_id}/references/{reference_id}/extract")
-async def extract_project_reference_latex(
-    project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
-    reference_id: Annotated[str, FastAPIPath(pattern=r"^[a-f0-9]{10,32}$")],
-    principal: CurrentPrincipal,
-) -> dict[str, Any]:
-    _require_admin(principal)
-    if not STORE:
-        raise HTTPException(status_code=503, detail="Persistence store not available")
-    project = await asyncio.to_thread(STORE.get_project, project_id)
-    if project is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    refs = await asyncio.to_thread(STORE.list_project_references, project_id)
-    target = next((r for r in refs if r.reference_id == reference_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="Reference not found")
-    arxiv_id = extract_arxiv_id(target.url)
-    if not arxiv_id:
-        raise HTTPException(
-            status_code=422,
-            detail="On-demand LaTeX extraction is only supported for arXiv reference URLs.",
-        )
-    try:
-        extraction = await fetch_and_extract_arxiv_source(
-            target.arxiv_id or arxiv_id,
-            reference_id=target.reference_id,
-        )
-    except (LatexExtractionError, PaperResolutionError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    await asyncio.to_thread(STORE.save_reference_extraction, extraction)
-    return {"ok": True, "extraction": extraction.model_dump()}
-
-
 @api.delete("/api/projects/{project_id}/references/{reference_id}")
 async def delete_project_reference(
     project_id: Annotated[str, FastAPIPath(pattern=PROJECT_ID_PATTERN)],
@@ -2175,36 +2129,76 @@ async def stream_session_events(
     )
 
 
+@public_api.get("/api/domain/manifest")
+async def get_domain_manifest(request: Request) -> dict[str, Any]:
+    """Return the active domain plugin's public manifest for frontend configuration."""
+    plugin = getattr(request.app.state, "domain_plugin", None) or ACTIVE_DOMAIN_PLUGIN
+    return dict(plugin.manifest.model_dump())
+
+
 async def serve_index() -> FileResponse:
     return FileResponse(str(STATIC_DIR / "index.html"))
 
 
-def create_app() -> FastAPI:
-    """Build a configured FastAPI application instance with security middleware and routes."""
+def _apply_domain_namespace(plugin: DomainPlugin) -> None:
+    """Propagate ``plugin.manifest.namespace_prefix`` across cookies, metrics, pubsub, and worker."""
+    global OIDC_BINDING_COOKIE, LEGACY_TOKEN_COOKIE, SESSION_COOKIE_NAME
+    manifest = plugin.manifest
+    prefix = manifest.namespace_prefix
+    configure_cookie_prefix(prefix)
+    configure_metrics_prefix(prefix)
+    configure_pubsub_prefix(prefix)
+    configure_worker_prefix(prefix)
+    SESSION_COOKIE_NAME = get_session_cookie_name()
+    OIDC_BINDING_COOKIE = manifest.oidc_binding_cookie_name
+    LEGACY_TOKEN_COOKIE = manifest.legacy_token_cookie_name
+
+
+def create_app(domain_plugin: DomainPlugin | None = None) -> FastAPI:
+    """Build a configured FastAPI application instance wired to ``domain_plugin``."""
+    global ACTIVE_DOMAIN_PLUGIN
+    plugin = domain_plugin or load_domain_plugin()
+    ACTIVE_DOMAIN_PLUGIN = plugin
+    _apply_domain_namespace(plugin)
+
     enable_docs = docs_enabled()
     created = FastAPI(
-        title="Virtual Physics Institute",
-        description=(
-            "Multi-agent theoretical physics deliberation world with SymPy/Cadabra2/Lean 4 verification, "
-            "equal LLM call budgets, heterogeneous multi-model decorrelation, SQLite/PostgreSQL event persistence, "
-            "and UCT MCTS derivation branching."
-        ),
+        title=plugin.manifest.display_name or "Agentic Science",
+        description=plugin.manifest.description
+        or "Multi-agent scientific deliberation and formal verification platform.",
         version="0.2.0",
         lifespan=lifespan,
         docs_url="/docs" if enable_docs else None,
         redoc_url="/redoc" if enable_docs else None,
         openapi_url="/openapi.json" if enable_docs else None,
     )
+    created.state.domain_plugin = plugin
     created.add_middleware(BodySizeLimitMiddleware)
     created.add_middleware(SecurityHeadersMiddleware)
     created.add_middleware(RequestCorrelationMiddleware)
     created.add_middleware(TrustedHostGuardMiddleware)
     created.include_router(public_api)
     created.include_router(api)
+    if hasattr(plugin, "extra_routers"):
+        extra = plugin.extra_routers(
+            get_store=lambda: STORE,
+            require_admin=_require_admin,
+            require_api_access=require_api_access,
+        )
+        for router in extra or []:
+            created.include_router(router)
+    if hasattr(plugin, "static_dir"):
+        domain_static = plugin.static_dir()
+        if domain_static is not None and Path(domain_static).is_dir():
+            created.mount(
+                "/static/domain",
+                StaticFiles(directory=str(domain_static)),
+                name="domain_static",
+            )
     if STATIC_DIR.exists():
         created.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     created.add_api_route("/", serve_index, methods=["GET"])
     return created
 
 
-app = create_app()
+app = create_app(ACTIVE_DOMAIN_PLUGIN)

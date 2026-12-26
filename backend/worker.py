@@ -15,15 +15,32 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from .core.env import get_env
+from .core.registry import load_domain_plugin
 from .llm_provider import close_shared_http_client
 from .orchestrator import DeliberationSession, PhaseExecutionError, SandboxUnavailableError
 from .persistence import PersistenceStore
 from .provers.remote_client import close_remote_sandbox_client
 from .provers.sandbox import validate_verifier_settings
-from .pubsub import EventPubSub, build_pubsub_from_env, get_redis_url
+from .pubsub import EventPubSub, build_pubsub_from_env, configure_pubsub_prefix, get_redis_url
 from .schemas import PhaseId
 
 logger = logging.getLogger(__name__)
+_WORKER_NAMESPACE = "vpi"
+
+
+def configure_worker_prefix(prefix: str) -> None:
+    """Configure runtime worker Redis/PostgreSQL key namespace prefix (default ``'vpi'``)."""
+    global _WORKER_NAMESPACE
+    clean = (prefix or "vpi").strip().rstrip("_:")
+    _WORKER_NAMESPACE = clean or "vpi"
+    RedisJobQueue.QUEUE_KEY = f"{_WORKER_NAMESPACE}:jobs:deliberation"
+    RedisJobQueue.PROCESSING_KEY = f"{_WORKER_NAMESPACE}:jobs:deliberation:processing"
+    RedisJobQueue.QUEUED_SET_KEY = f"{_WORKER_NAMESPACE}:jobs:deliberation:queued"
+
+
+def get_worker_prefix() -> str:
+    """Return active worker key prefix (e.g. ``'vpi:'``)."""
+    return f"{_WORKER_NAMESPACE}:"
 
 _REDIS_UNLOCK_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -87,7 +104,7 @@ class DeliberationJob:
 
 def session_advisory_lock_key(session_id: str) -> int:
     """Deterministic signed 64-bit integer key for PostgreSQL `pg_advisory_lock`."""
-    digest = hashlib.blake2b(f"vpi:{session_id}".encode(), digest_size=8).digest()
+    digest = hashlib.blake2b(f"{_WORKER_NAMESPACE}:{session_id}".encode(), digest_size=8).digest()
     return int.from_bytes(digest, "big", signed=True)
 
 
@@ -194,7 +211,7 @@ class RedisSessionLock:
 
     async def acquire(self, session_id: str, owner: str, ttl_seconds: float = 300.0) -> bool:
         ok = await self._redis().set(
-            f"vpi:lock:{session_id}",
+            f"{_WORKER_NAMESPACE}:lock:{session_id}",
             owner,
             nx=True,
             ex=max(1, int(ttl_seconds)),
@@ -206,7 +223,7 @@ class RedisSessionLock:
         if self._renew_script is None:
             self._renew_script = client.register_script(_REDIS_RENEW_LUA)
         res = await self._renew_script(
-            keys=[f"vpi:lock:{session_id}"],
+            keys=[f"{_WORKER_NAMESPACE}:lock:{session_id}"],
             args=[owner, str(max(1, int(ttl_seconds)))],
         )
         return bool(res)
@@ -215,10 +232,10 @@ class RedisSessionLock:
         client = self._redis()
         if self._unlock_script is None:
             self._unlock_script = client.register_script(_REDIS_UNLOCK_LUA)
-        await self._unlock_script(keys=[f"vpi:lock:{session_id}"], args=[owner])
+        await self._unlock_script(keys=[f"{_WORKER_NAMESPACE}:lock:{session_id}"], args=[owner])
 
     async def is_locked(self, session_id: str) -> bool:
-        return bool(await self._redis().exists(f"vpi:lock:{session_id}"))
+        return bool(await self._redis().exists(f"{_WORKER_NAMESPACE}:lock:{session_id}"))
 
 
 class PostgresAdvisoryLock:
@@ -473,13 +490,13 @@ class RedisJobQueue:
         return count
 
     async def mark_cancelled(self, session_id: str) -> None:
-        await self._redis().set(f"vpi:cancel:{session_id}", "1", ex=3600)
+        await self._redis().set(f"{_WORKER_NAMESPACE}:cancel:{session_id}", "1", ex=3600)
 
     async def is_cancelled(self, session_id: str) -> bool:
-        return bool(await self._redis().exists(f"vpi:cancel:{session_id}"))
+        return bool(await self._redis().exists(f"{_WORKER_NAMESPACE}:cancel:{session_id}"))
 
     async def clear_cancelled(self, session_id: str) -> None:
-        await self._redis().delete(f"vpi:cancel:{session_id}")
+        await self._redis().delete(f"{_WORKER_NAMESPACE}:cancel:{session_id}")
 
     async def pending_count(self) -> int:
         return int(await self._redis().llen(self.QUEUE_KEY))
@@ -788,7 +805,10 @@ class DeliberationWorker:
 
 async def run_session_job(ctx: dict[str, Any], session_id: str) -> str:
     """ARQ-compatible task entrypoint delegating to `DeliberationWorker`."""
-    store = ctx.get("store") or PersistenceStore()
+    plugin = ctx.get("domain_plugin") or load_domain_plugin()
+    configure_worker_prefix(plugin.manifest.namespace_prefix)
+    configure_pubsub_prefix(plugin.manifest.namespace_prefix)
+    store = ctx.get("store") or PersistenceStore(domain_plugin=plugin)
     queue = ctx.get("queue")
     if queue is None:
         queue = RedisJobQueue() if get_redis_url() else InMemoryJobQueue()
@@ -800,8 +820,12 @@ async def run_session_job(ctx: dict[str, Any], session_id: str) -> str:
 
 async def _arq_on_startup(ctx: dict[str, Any]) -> None:
     validate_verifier_settings()
+    plugin = load_domain_plugin()
+    configure_worker_prefix(plugin.manifest.namespace_prefix)
+    configure_pubsub_prefix(plugin.manifest.namespace_prefix)
     redis_url = get_redis_url()
-    ctx["store"] = PersistenceStore()
+    ctx["domain_plugin"] = plugin
+    ctx["store"] = PersistenceStore(domain_plugin=plugin)
     ctx["queue"] = RedisJobQueue(redis_url=redis_url) if redis_url else InMemoryJobQueue()
     ctx["lock"] = RedisSessionLock(redis_url=redis_url) if redis_url else InMemorySessionLock()
     ctx["pubsub"] = build_pubsub_from_env()
@@ -841,7 +865,10 @@ class WorkerSettings:
 
 async def _run_cli_worker() -> None:  # pragma: no cover - CLI entrypoint
     validate_verifier_settings()
-    store = PersistenceStore()
+    plugin = load_domain_plugin()
+    configure_worker_prefix(plugin.manifest.namespace_prefix)
+    configure_pubsub_prefix(plugin.manifest.namespace_prefix)
+    store = PersistenceStore(domain_plugin=plugin)
     redis_url = get_redis_url()
     if not redis_url:
         raise RuntimeError("VPI_REDIS_URL must be set to run the standalone worker.")
