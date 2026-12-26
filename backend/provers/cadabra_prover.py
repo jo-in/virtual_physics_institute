@@ -5,10 +5,10 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING
 
-from backend.domains.physics.verifiers import cadabra_prover as _impl
+from vpi_physics.verifiers import cadabra_prover as _impl
 
 if TYPE_CHECKING:
-    from backend.domains.physics.verifiers.cadabra_prover import (  # noqa: F401
+    from vpi_physics.verifiers.cadabra_prover import (  # noqa: F401
         _BRIDGE_ONLY_DIRECTIVES,
         _FORBIDDEN_CDB_PATTERNS,
         _clean_idx_name,

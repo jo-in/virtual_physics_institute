@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentic-science-sandbox"
+version = "0.1.0"
+description = "Minimal zero-egress AST/subprocess/container verification sandbox runtime for Agentic Science"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pydantic>=2.6.0",
+    "starlette>=0.36.0",
+    "uvicorn>=0.27.0",
+]
+
+[project.scripts]
+asc-sandbox = "agentic_science_sandbox.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentic_science_sandbox"]

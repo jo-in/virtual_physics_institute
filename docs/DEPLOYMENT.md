@@ -153,3 +153,10 @@ The CI workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/
 
 See [`KUBERNETES.md`](KUBERNETES.md) for reference manifests and the constraints that differ from Compose (PostgreSQL required, TLS-enabled `vpi-sandbox` remote verifier service in `deploy/k8s/vpi-sandbox.yaml`, single replica unless Redis and workers are added).
 
+
+
+## Multi-Package Workspace & Sandbox Image Layering
+
+- Install all workspace packages locally with `uv sync --all-packages --extra dev`.
+- Set `ASC_DOMAIN=physics` (or `vibe` / `chemistry`) for the API server and `ASC_SANDBOX_PLUGIN=physics` for the remote verifier sandbox.
+- Build the minimal base sandbox image from `docker/Dockerfile.sandbox-base` (`asc-sandbox-base`, installing only `agentic-science-sandbox` with build-time checks verifying `httpx`, `fastapi`, and `python-dotenv` are absent) and layer domain verifiers in `Dockerfile.sandbox` (`vpi-sandbox`) or `packages/{vibe-bio,vci-chemistry}/Dockerfile.sandbox`.

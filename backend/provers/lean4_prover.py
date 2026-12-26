@@ -5,10 +5,10 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING
 
-from backend.domains.physics.verifiers import lean4_prover as _impl
+from vpi_physics.verifiers import lean4_prover as _impl
 
 if TYPE_CHECKING:
-    from backend.domains.physics.verifiers.lean4_prover import (  # noqa: F401
+    from vpi_physics.verifiers.lean4_prover import (  # noqa: F401
         _GREEK_TO_ASCII,
         _LEAN_ALLOWED_IMPORT,
         _LEAN_CHEAT_TOKENS,

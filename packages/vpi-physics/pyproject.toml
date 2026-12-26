@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vpi-physics"
+version = "0.1.0"
+description = "Theoretical and observational physics domain plugin for Agentic Science (Virtual Physics Institute)"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "agentic-science-core>=0.1.0,<0.2.0",
+    "agentic-science-sandbox>=0.1.0,<0.2.0",
+    "sympy>=1.12",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "mpmath>=1.3.0",
+]
+
+[project.entry-points."agentic_science.domains"]
+physics = "vpi_physics.plugin:PhysicsDomainPlugin"
+
+[project.entry-points."agentic_science.sandbox_verifiers"]
+physics = "vpi_physics.verifiers.sandbox_plugin:register_physics_verifiers"
+
+[project.scripts]
+vpi-server = "vpi_physics.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vpi_physics"]
+artifacts = [
+    "src/vpi_physics/static/**",
+]

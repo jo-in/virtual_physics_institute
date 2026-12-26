@@ -14,6 +14,7 @@ WORKDIR /app
 COPY --from=uv_bin /uv /usr/local/bin/uv
 
 COPY pyproject.toml uv.lock ./
+COPY packages/agentic-science-sandbox ./packages/agentic-science-sandbox
 RUN uv sync --frozen --no-default-groups --no-install-project --only-group sandbox
 
 
@@ -26,6 +27,8 @@ WORKDIR /app
 
 # Own /app as 0:0 (read-only to runtime UID 65532) so sandbox code cannot modify application files.
 COPY --from=builder --chown=0:0 /app/.venv /app/.venv
+COPY --chown=0:0 packages/agentic-science-sandbox/src/agentic_science_sandbox /app/agentic_science_sandbox
+COPY --chown=0:0 packages/vpi-physics/src/vpi_physics/verifiers /app/vpi_physics/verifiers
 COPY --chown=0:0 sandbox_service /app/sandbox_service
 COPY --chown=0:0 backend/core /app/backend/core
 COPY --chown=0:0 backend/domains /app/backend/domains

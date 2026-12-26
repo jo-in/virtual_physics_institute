@@ -26,6 +26,8 @@ import pytest
 
 # A developer's local .env must never influence test runs (set before `backend` is imported).
 os.environ["VPI_DISABLE_DOTENV"] = "1"
+os.environ.setdefault("ASC_DOMAIN", "physics")
+os.environ.setdefault("ASC_SANDBOX_PLUGIN", "physics")
 
 # Under pytest-xdist, give each worker its own isolated default SQLite database before `backend.app`
 # instantiates its module-level `PersistenceStore()`, preventing concurrent SQLite lock contention.

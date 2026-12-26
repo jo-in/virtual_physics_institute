@@ -80,7 +80,7 @@ async def test_default_app_serves_physics_domain_manifest() -> None:
         assert body["domain_id"] == "physics"
         assert body["display_name"] == "Virtual Physics Institute"
         assert body["namespace_prefix"] == "vpi"
-        assert body["frontend_module_url"] == "/static/js/domain_physics.js"
+        assert body["frontend_module_url"] == "/static/domain/domain_physics.js"
         assert len(body["zones"]) == 5
         assert len(body["rubric_axes"]) == 4
 

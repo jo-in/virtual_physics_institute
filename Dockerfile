@@ -11,13 +11,15 @@ WORKDIR /app
 COPY --from=uv_bin /uv /usr/local/bin/uv
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --extra postgres --extra metrics --extra scale
+COPY packages ./packages
+RUN uv sync --frozen --all-packages --no-dev --extra postgres --extra metrics --extra scale
 
 
 FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    ASC_DOMAIN=physics \
     VPI_ENV=production \
     VPI_LOG_FORMAT=json \
     PATH="/app/.venv/bin:$PATH"
@@ -28,6 +30,7 @@ RUN groupadd -r -g 65532 vpi && useradd -r -u 65532 -g 65532 -m vpi
 WORKDIR /app
 
 COPY --from=builder /app/.venv /app/.venv
+COPY packages ./packages
 COPY backend ./backend
 COPY static ./static
 COPY migrations ./migrations

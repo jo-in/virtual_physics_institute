@@ -11,9 +11,10 @@ WORKDIR /app
 
 COPY --from=uv_bin /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
-# Base sandbox installs minimal ASGI + validation dependencies only (no httpx, fastapi, or python-dotenv).
+COPY packages/agentic-science-sandbox ./packages/agentic-science-sandbox
+# Base sandbox installs ONLY minimal agentic-science-sandbox (pydantic, starlette, uvicorn; no httpx, fastapi, or dotenv).
 RUN uv venv /app/.venv && \
-    uv pip install --python /app/.venv/bin/python "pydantic>=2.6.0" "starlette>=0.36.0" "uvicorn>=0.27.0"
+    uv pip install --python /app/.venv/bin/python --no-cache ./packages/agentic-science-sandbox
 
 
 FROM ${BASE_IMAGE} AS asc-sandbox-base
@@ -26,9 +27,6 @@ WORKDIR /app
 # Own /app as 0:0 (read-only to runtime UID 65532) so untrusted code cannot modify application files.
 COPY --from=base_builder --chown=0:0 /app/.venv /app/.venv
 COPY --chown=0:0 sandbox_service /app/sandbox_service
-COPY --chown=0:0 backend/core /app/backend/core
-COPY --chown=0:0 backend/provers/__init__.py backend/provers/sandbox.py backend/provers/scratchpad.py /app/backend/provers/
-COPY --chown=0:0 backend/schemas.py backend/metrics.py /app/backend/
 COPY --chown=0:0 sandbox_service/backend_init_stub.py /app/backend/__init__.py
 
 RUN chmod -R a+rX /app
@@ -47,7 +45,7 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     NUMEXPR_NUM_THREADS=1
 
 # Build-time security assertion: zero HTTP clients, FastAPI, or dotenv in sandbox image.
-RUN python -c "import sandbox_service.registry, sandbox_service.server, backend.provers.sandbox"
+RUN python -c "import agentic_science_sandbox.registry, agentic_science_sandbox.server, agentic_science_sandbox.sandbox"
 RUN python -c "import importlib.util as u, sys; sys.exit(1 if u.find_spec('httpx') or u.find_spec('fastapi') or u.find_spec('dotenv') else 0)"
 RUN python3 --version
 
@@ -56,6 +54,6 @@ WORKDIR /tmp
 EXPOSE 8091
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-    CMD ["python", "-m", "sandbox_service", "--healthcheck"]
+    CMD ["python", "-m", "agentic_science_sandbox", "--healthcheck"]
 
-CMD ["python", "-m", "sandbox_service"]
+CMD ["asc-sandbox"]

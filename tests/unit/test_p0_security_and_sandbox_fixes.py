@@ -137,7 +137,9 @@ def test_p0_3_python_sandbox_blocks_nfkc_and_importtools(bad_code: str) -> None:
 
 @pytest.mark.static
 def test_p0_3_sandbox_runner_removes_raw_sympy_substring_check() -> None:
-    src = (ROOT / "backend" / "provers" / "sandbox.py").read_text(encoding="utf-8")
+    src = (
+        ROOT / "packages" / "agentic-science-sandbox" / "src" / "agentic_science_sandbox" / "sandbox.py"
+    ).read_text(encoding="utf-8")
     assert 'if "sympy" in _code:' not in src
     assert '"sympy.external.importtools"' in src
 
@@ -758,4 +760,4 @@ def test_p0_21_dockerfile_sandbox_and_ci_bandit_hardening() -> None:
     assert '"${PKG_MGR}" install -y cadabra2 && "${PKG_MGR}" clean all;' in df_sb
 
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "bandit -q -r backend sandbox_service -c pyproject.toml" in ci
+    assert "bandit -q -r packages backend sandbox_service -c pyproject.toml" in ci

@@ -145,8 +145,13 @@ def test_physics_domain_plugin_conforms_to_contract() -> None:
 def test_registry_default_and_explicit_registration(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ASC_DOMAIN", raising=False)
     monkeypatch.delenv("VPI_DOMAIN", raising=False)
-    default_plugin = load_domain_plugin()
-    assert default_plugin.manifest.domain_id == "physics"
+    # With multiple workspace plugins installed (physics, vibe, chemistry), unset ASC_DOMAIN fails closed.
+    with pytest.raises(PluginNotFoundError, match="Multiple domain plugins installed"):
+        load_domain_plugin()
+
+    monkeypatch.setenv("ASC_DOMAIN", "physics")
+    physics_plugin = load_domain_plugin()
+    assert physics_plugin.manifest.domain_id == "physics"
 
     register_domain_plugin("dummy", lambda: _DummyPlugin("dummy"))
     try:
