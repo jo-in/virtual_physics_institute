@@ -175,7 +175,7 @@ def test_p0_5_cadabra_strips_comments_and_skips_native_for_bridge_directives(
     # A commented-out bridge directive must NOT trick is_native_verifier_request into returning False
     monkeypatch.setattr(verifier, "_resolve_cadabra_binary", lambda: "/usr/bin/cadabra2")
     monkeypatch.setattr(cadabra_prover, "_resolve_cadabra_binary", lambda: "/usr/bin/cadabra2")
-    assert is_native_verifier_request("cadabra2", "# fierz_chiral_check()\nassert_zero(x)\n") is True
+    assert is_native_verifier_request("cadabra2", "# fierz_chiral_check()\ncanonicalise(ex);\nassert 1 == 1\n") is True
     assert is_native_verifier_request("cadabra2", "fierz_chiral_check()\n") is False
 
 

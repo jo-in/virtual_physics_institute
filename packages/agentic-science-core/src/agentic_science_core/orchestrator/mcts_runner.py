@@ -186,6 +186,20 @@ async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
 
 async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeCheckpoint | None:
     """Execute one full UCT MCTS iteration: Select -> Expand -> Verify -> Score -> Backprop."""
+    if session.safety_blocked:
+        from ..contracts import SafetyDecision, SafetyVerdict
+        from ..safety import SafetyGateBlockedError
+
+        raise SafetyGateBlockedError(
+            SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id=session.safety_block_rule_id or "safety_blocked",
+                reason=session.safety_block_reason
+                or "Session already blocked by safety policy gate.",
+            ),
+            session_id=session.session_id,
+            phase=session.phase.value,
+        )
     available = [
         a for a in session.expander_ids() if session.budget.can_spend(a, allow_reserve=False)
     ]
@@ -289,6 +303,13 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         is_scholar=author.profile.is_scholar,
         data=data,
         tpl=fallback_tpl,
+    )
+    session.evaluate_safety_gate(
+        "formalize_and_verify",
+        {
+            "generation": session.generation,
+            "proposals": [child_prop.model_dump()],
+        },
     )
 
     # 3. VERIFY & SIMULATE (Tri-Prover Suite + Optional Referee Evaluation)
@@ -397,6 +418,29 @@ async def fork_from_checkpoint(
     """Manually fork a new derivation branch from any persisted checkpoint (sharing quota B)."""
     with bind_session_id(session.session_id):
         async with session._lock:
+            if session.safety_blocked:
+                from ..contracts import SafetyDecision, SafetyVerdict
+                from ..safety import SafetyGateBlockedError
+
+                raise SafetyGateBlockedError(
+                    SafetyDecision(
+                        verdict=SafetyVerdict.BLOCK,
+                        rule_id=session.safety_block_rule_id or "safety_blocked",
+                        reason=session.safety_block_reason
+                        or "Session already blocked by safety policy gate.",
+                    ),
+                    session_id=session.session_id,
+                    phase=session.phase.value,
+                )
+            session.evaluate_safety_gate(
+                "mcts_fork_intake",
+                {
+                    "problem": session.problem,
+                    "branch_directive": branch_directive,
+                    "parent_node_id": parent_node_id,
+                    "domain_id": session.plugin.manifest.domain_id,
+                },
+            )
             if author_id is None:
                 author_id = session.role_agent("scholar") or next(iter(session.agents), None)
                 if author_id is None:
@@ -482,6 +526,13 @@ async def fork_from_checkpoint(
                     is_scholar=author.profile.is_scholar,
                     data=data,
                     tpl=fallback_tpl,
+                )
+                session.evaluate_safety_gate(
+                    "formalize_and_verify",
+                    {
+                        "generation": session.generation,
+                        "proposals": [fork_prop.model_dump()],
+                    },
                 )
 
                 session._move_agent(
@@ -642,6 +693,16 @@ async def _execute_lemma_repair_rollout(
     if res.data.get("sympy_code"):
         target_node.sympy_code = str(res.data["sympy_code"])
 
+    session.evaluate_safety_gate(
+        "formalize_and_verify",
+        {
+            "generation": session.generation,
+            "lemma_id": lid,
+            "sympy_code": target_node.sympy_code,
+            "latex": target_node.latex,
+        },
+    )
+
     await verify_node_fn(
         graph, lid, timeout_seconds=session.verification_timeout_seconds
     )
@@ -667,6 +728,15 @@ async def _execute_lemma_repair_rollout(
     core_ansatz_latex = verified_nodes[-1].latex if verified_nodes else target_node.latex
     if all_verified:
         composed_code = graph.compose_final_proposal_code(require_all_verified=True)
+        session.evaluate_safety_gate(
+            "formalize_and_verify",
+            {
+                "generation": session.generation,
+                "lemma_id": lid,
+                "composed_code": composed_code,
+                "latex": core_ansatz_latex,
+            },
+        )
         verif = await session._run_verification(composed_code, "", "", None, 0, None)
         verif = session.apply_verification_strength(verif, core_ansatz_latex)
     else:

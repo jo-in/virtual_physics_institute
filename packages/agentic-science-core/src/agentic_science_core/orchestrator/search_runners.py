@@ -125,6 +125,13 @@ async def _expand_and_verify_candidate(
         data=data,
         tpl=fallback_tpl,
     )
+    session.evaluate_safety_gate(
+        "formalize_and_verify",
+        {
+            "generation": session.generation,
+            "proposals": [child_prop.model_dump()],
+        },
+    )
 
     session._move_agent(
         author_id,

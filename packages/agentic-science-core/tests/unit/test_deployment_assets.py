@@ -138,3 +138,18 @@ def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> N
     assert '"sympy>=1.12"' not in layered_df
     assert layered_df.count('CMD ["asc-sandbox"]') == 2
     assert 'CMD ["python", "-m", "sandbox_service"]' not in layered_df
+
+    base_df = (ROOT / "docker" / "Dockerfile.sandbox-base").read_text(encoding="utf-8")
+    assert "uv export --frozen --package agentic-science-sandbox --no-dev --no-emit-workspace" in base_df
+
+    for rel, plugin_id in (
+        ("packages/vci-chemistry/Dockerfile.sandbox", "chemistry"),
+        ("packages/vibe-bio/Dockerfile.sandbox", "vibe"),
+    ):
+        df = (ROOT / rel).read_text(encoding="utf-8")
+        assert f"r.load_plugin('{plugin_id}')" in df, rel
+        assert "find_spec('agentic_science_core')" in df, rel
+
+    rel_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "\n            asc-sandbox-base:local\n" not in rel_wf
+    assert "BASE_IMAGE=asc-sandbox-base:local" not in rel_wf

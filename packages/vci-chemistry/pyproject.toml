@@ -16,6 +16,9 @@ dependencies = [
 [project.entry-points."agentic_science.domains"]
 chemistry = "vci_chemistry.plugin:ChemistryDomainPlugin"
 
+[project.entry-points."agentic_science.sandbox_verifiers"]
+chemistry = "vci_chemistry.sandbox_plugin:register_chemistry_verifiers"
+
 [project.scripts]
 vci-server = "vci_chemistry.cli:main"
 
