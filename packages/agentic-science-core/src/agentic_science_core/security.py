@@ -299,6 +299,71 @@ def _configured_multi_tokens() -> list[tuple[str, Principal]]:
     return entries
 
 
+def validate_api_tokens_settings() -> None:
+    """Fail closed at startup if `ASC_API_TOKENS` / `VPI_API_TOKENS` is set but malformed."""
+    raw = get_env("API_TOKENS", "").strip()
+    if not raw:
+        return
+    valid_count = 0
+    if raw.startswith(("{", "[")):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Invalid JSON in ASC_API_TOKENS/VPI_API_TOKENS: {exc.msg}"
+            ) from exc
+        if isinstance(parsed, dict):
+            for secret, meta in parsed.items():
+                tok = str(secret).strip()
+                if not tok:
+                    raise RuntimeError("Empty token key in ASC_API_TOKENS/VPI_API_TOKENS.")
+                if isinstance(meta, dict):
+                    uid = str(meta.get("user_id", "")).strip()
+                    raw_role = str(meta.get("role", "user")).strip().lower()
+                    if raw_role not in ("user", "admin"):
+                        raise RuntimeError(
+                            f"Invalid role {raw_role!r} in ASC_API_TOKENS/VPI_API_TOKENS (expected 'user' or 'admin')."
+                        )
+                else:
+                    uid = str(meta).strip()
+                if not uid:
+                    raise RuntimeError("Missing user_id in ASC_API_TOKENS/VPI_API_TOKENS entry.")
+                valid_count += 1
+        elif isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    raise RuntimeError("List entries in ASC_API_TOKENS/VPI_API_TOKENS must be JSON objects.")
+                tok = str(item.get("token", "")).strip()
+                uid = str(item.get("user_id", "")).strip()
+                raw_role = str(item.get("role", "user")).strip().lower()
+                if not tok or not uid:
+                    raise RuntimeError("Each ASC_API_TOKENS/VPI_API_TOKENS entry requires non-empty 'token' and 'user_id'.")
+                if raw_role not in ("user", "admin"):
+                    raise RuntimeError(
+                        f"Invalid role {raw_role!r} in ASC_API_TOKENS/VPI_API_TOKENS (expected 'user' or 'admin')."
+                    )
+                valid_count += 1
+        else:
+            raise RuntimeError("ASC_API_TOKENS/VPI_API_TOKENS JSON must be an object or array.")
+    else:
+        for part in raw.split(","):
+            chunk = part.strip()
+            if not chunk:
+                continue
+            fields = [f.strip() for f in chunk.split(":")]
+            if len(fields) not in (2, 3) or not fields[0] or not fields[1]:
+                raise RuntimeError(
+                    "Malformed CSV entry in ASC_API_TOKENS/VPI_API_TOKENS (expected 'user_id:token[:role]')."
+                )
+            if len(fields) == 3 and fields[2].lower() not in ("user", "admin"):
+                raise RuntimeError(
+                    f"Invalid role {fields[2]!r} in ASC_API_TOKENS/VPI_API_TOKENS (expected 'user' or 'admin')."
+                )
+            valid_count += 1
+    if valid_count == 0:
+        raise RuntimeError("ASC_API_TOKENS/VPI_API_TOKENS is set but defines no valid tokens.")
+
+
 def oidc_enabled() -> bool:
     """True when `VPI_OIDC_ISSUER` is set; this also switches off the loopback development bypass."""
     return bool(get_env("OIDC_ISSUER", "").strip())
@@ -306,7 +371,7 @@ def oidc_enabled() -> bool:
 
 def auth_is_configured() -> bool:
     """Return True if a service token (`VPI_API_TOKEN[S]`) or OIDC login is configured."""
-    return bool(_configured_token() or _configured_multi_tokens() or oidc_enabled())
+    return bool(_configured_token() or get_env("API_TOKENS", "").strip() or oidc_enabled())
 
 
 def authenticate_token(candidate: str) -> Principal | None:

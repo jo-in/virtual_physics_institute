@@ -116,6 +116,7 @@ from .security import (
     resolve_session_principal,
     server_key_allowed_for,
     set_session_lookup,
+    validate_api_tokens_settings,
 )
 from .worker import (
     DeliberationJob,
@@ -165,6 +166,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Configure logging, optional scaling backends, then clean up on shutdown."""
     global EVENT_PUBSUB, JOB_QUEUE, SESSION_LOCK
     configure_logging()
+    validate_api_tokens_settings()  # fail closed: malformed API_TOKENS must not start in open dev mode
     validate_oidc_settings()  # fail closed: a half-configured SSO setup must not start (and fall open)
     validate_verifier_settings()  # fail closed: misconfigured sandbox must fail startup
     redis_url = get_redis_url()
@@ -257,6 +259,7 @@ STORE = (
     if ACTIVE_DOMAIN_PLUGIN is not None
     else PersistenceStore(table_prefix="asc_", seed_defaults=False)
 )
+_INITIAL_FALLBACK_STORE: PersistenceStore | None = STORE if ACTIVE_DOMAIN_PLUGIN is None else None
 SESSIONS: OrderedDict[str, DeliberationSession] = OrderedDict()
 SESSION_TASKS: dict[str, asyncio.Task[None]] = {}
 SESSION_TASK_OWNERS: dict[str, str] = {}
@@ -2334,12 +2337,38 @@ def _apply_domain_namespace(plugin: DomainPlugin) -> None:
     LEGACY_TOKEN_COOKIE = manifest.legacy_token_cookie_name
 
 
-def create_app(domain_plugin: DomainPlugin | None = None) -> FastAPI:
+def create_app(
+    domain_plugin: DomainPlugin | None = None,
+    *,
+    store: PersistenceStore | None = None,
+) -> FastAPI:
     """Build a configured FastAPI application instance wired to ``domain_plugin``."""
-    global ACTIVE_DOMAIN_PLUGIN
+    global ACTIVE_DOMAIN_PLUGIN, _INITIAL_FALLBACK_STORE
     plugin = domain_plugin or load_domain_plugin()
     ACTIVE_DOMAIN_PLUGIN = plugin
     _apply_domain_namespace(plugin)
+    if store is not None:
+        set_persistence_store(store)
+    elif (
+        STORE.table_prefix == plugin.manifest.table_prefix
+        and STORE._domain_plugin is not None
+        and type(STORE._domain_plugin) is type(plugin)
+    ):
+        STORE._domain_plugin = plugin
+        STORE._domain_id = plugin.manifest.domain_id
+    elif (
+        STORE.table_prefix != plugin.manifest.table_prefix
+        or STORE._domain_plugin is not plugin
+    ):
+        prev_store = STORE
+        new_store = PersistenceStore(
+            database_url=prev_store.database_url,
+            domain_plugin=plugin,
+        )
+        set_persistence_store(new_store)
+        if prev_store is _INITIAL_FALLBACK_STORE:
+            prev_store.close()
+            _INITIAL_FALLBACK_STORE = None
 
     enable_docs = docs_enabled()
 
@@ -2361,6 +2390,7 @@ def create_app(domain_plugin: DomainPlugin | None = None) -> FastAPI:
         openapi_url="/openapi.json" if enable_docs else None,
     )
     created.state.domain_plugin = plugin
+    created.state.store = STORE
     created.add_middleware(BodySizeLimitMiddleware)
     created.add_middleware(SecurityHeadersMiddleware)
     created.add_middleware(RequestCorrelationMiddleware)

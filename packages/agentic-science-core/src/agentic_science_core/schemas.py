@@ -126,6 +126,7 @@ class Project(BaseModel):
     search_mode: SearchMode = "mcts"
     is_default: bool = False
     requires_live_llm: bool = False
+    domain_id: str = "physics"
     created_at: str = ""
     updated_at: str = ""
 

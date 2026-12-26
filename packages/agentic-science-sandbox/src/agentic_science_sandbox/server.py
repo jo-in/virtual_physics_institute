@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import signal
 import socket
 import ssl
@@ -30,6 +31,7 @@ from .env import get_env, pop_env
 from .models import ProverCheckResult
 from .registry import SandboxVerifierRegistry, get_default_registry
 from .sandbox import (
+    _bwrap_is_usable,
     mark_sandbox_server_process,
     register_secret_mount_dir,
 )
@@ -127,7 +129,18 @@ def _init_security_and_auth(registry: SandboxVerifierRegistry | None = None) -> 
     else:
         _AUTH_TOKEN = None
 
-    if token_file and Path(token_file).is_file():
+    tls_key_candidates = [
+        p
+        for p in (
+            get_env("SANDBOX_TLS_KEY_FILE", "").strip(),
+            "/var/run/vpi/sandbox-tls/tls.key",
+        )
+        if p
+    ]
+    readable_secret_files = [
+        p for p in ([token_file] if token_file else []) + tls_key_candidates if Path(p).is_file()
+    ]
+    if readable_secret_files:
         tcs = reg.detect_toolchains()
         native_present = [
             name
@@ -135,12 +148,21 @@ def _init_security_and_auth(registry: SandboxVerifierRegistry | None = None) -> 
             if isinstance(tcs.get(name), dict) and tcs[name].get("native")
         ]
         if native_present:
+            bwrap_bin = shutil.which("bwrap")
+            bwrap_ok = bool(bwrap_bin and _bwrap_is_usable(bwrap_bin))
+            if is_prod and not bwrap_ok:
+                raise RuntimeError(
+                    f"Refusing to start in production with native prover(s) {', '.join(native_present)} "
+                    f"while secret file(s) {', '.join(readable_secret_files)} remain readable on disk "
+                    "without usable bubblewrap (bwrap) mount isolation. Stage the auth token in writable "
+                    "tmpfs with VPI_SANDBOX_UNLINK_TOKEN_FILE=1 and terminate TLS outside the native prover container."
+                )
             logger.warning(
-                "Native prover(s) %s detected while token file %s remains readable on disk; "
+                "Native prover(s) %s detected while secret file(s) %s remain readable on disk; "
                 "isolate native provers in a separate UID/mount namespace or stage the token in tmpfs "
                 "with VPI_SANDBOX_UNLINK_TOKEN_FILE=1.",
                 ", ".join(native_present),
-                token_file,
+                ", ".join(readable_secret_files),
             )
 
     if is_prod and not _AUTH_TOKEN:

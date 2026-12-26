@@ -38,6 +38,7 @@ from ..payloads import (
     RebuttalPayload,
     RepairPatchPayload,
     SignoffPayload,
+    build_ballots_json_schema,
     coerce_adversarial_checks,
     coerce_ballots,
     coerce_payload,
@@ -996,7 +997,8 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             if (
                 tri_prop is not None
                 and tri_prop.verification.status == "VERIFIED"
-                and tri_prop.verification.trust_level != "SPEC_VERIFIED"
+                and tri_prop.verification.trust_level not in ("SPEC_VERIFIED", "SELF_VERIFIED_WEAK")
+                and tri_prop.verification.script_tests_claim is not False
             ):
                 tri_prop.verification.trust_level = "TRIANGULATED_VERIFIED"
                 nid = f"N-{tri_prop.proposal_id}"
@@ -1428,6 +1430,22 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
     already_voted_pairs = {(v.voter_id, v.target_proposal_id) for v in gen_votes}
     live_vote_failures = 0
     live_voters_attempted = 0
+    manifest_axes = session.plugin.manifest.rubric_axes
+    default_physics_axis_ids = {
+        "mathematical_consistency",
+        "limiting_case_recovery",
+        "empirical_compatibility",
+        "falsifiability",
+    }
+    custom_axes_enabled = bool(manifest_axes) and (
+        {ax.axis_id for ax in manifest_axes} != default_physics_axis_ids
+    )
+    custom_axis_ids = [ax.axis_id for ax in manifest_axes] if custom_axes_enabled else []
+    ballots_schema = (
+        build_ballots_json_schema(custom_axis_ids) if custom_axes_enabled else BALLOTS_JSON_SCHEMA
+    )
+    prompt_axes = list(manifest_axes) if custom_axes_enabled else None
+
     for voter_id, voter in session.agents.items():
         eligible_targets = [
             p
@@ -1448,6 +1466,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
 
         voter_live = session.llm.is_live_for_agent(voter_id)
         default_ballot = {"ballots": [session._default_rubric_scores(p) for p in eligible_targets]}
+        default_by_target = {b["target_proposal_id"]: b for b in default_ballot["ballots"]}
         if voter_live:
             live_voters_attempted += 1
             vote_call = await session.llm.call_agent_json_ex(
@@ -1456,10 +1475,12 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
                 phase=session.phase.value,
                 generation=session.generation,
                 purpose=f"Gen-{session.generation} 4-Axis Rubric Ballot",
-                user_prompt=build_rubric_ballot_prompt(compressed, eligible_targets),
+                user_prompt=build_rubric_ballot_prompt(
+                    compressed, eligible_targets, rubric_axes=prompt_axes
+                ),
                 fallback_payload={},
                 allow_reserve=False,
-                json_schema=BALLOTS_JSON_SCHEMA,
+                json_schema=ballots_schema,
                 schema_name="vpi_rubric_ballots",
             )
             if vote_call.fallback_reason is not None:
@@ -1476,34 +1497,30 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
                 phase=session.phase.value,
                 generation=session.generation,
                 purpose=f"Gen-{session.generation} 4-Axis Rubric Ballot",
-                user_prompt=build_rubric_ballot_prompt(compressed, eligible_targets),
+                user_prompt=build_rubric_ballot_prompt(
+                    compressed, eligible_targets, rubric_axes=prompt_axes
+                ),
                 fallback_payload=default_ballot,
                 allow_reserve=False,
             )
 
         by_target = coerce_ballots(
             vdata.get("ballots"),
-            {b["target_proposal_id"]: b for b in default_ballot["ballots"]},
+            default_by_target,
+            axis_ids=custom_axis_ids if custom_axes_enabled else None,
         )
         for target in eligible_targets:
             if target.author_id == voter_id:
                 continue
             if voter_live and target.proposal_id not in by_target:
                 continue
-            b = by_target.get(target.proposal_id, session._default_rubric_scores(target))
-            manifest_axes = session.plugin.manifest.rubric_axes
-            default_physics_axis_ids = {
-                "mathematical_consistency",
-                "limiting_case_recovery",
-                "empirical_compatibility",
-                "falsifiability",
-            }
-            custom_axes_enabled = bool(manifest_axes) and (
-                {ax.axis_id for ax in manifest_axes} != default_physics_axis_ids
-            )
+            default_for_target = default_by_target[target.proposal_id]
+            b = by_target.get(target.proposal_id, default_for_target)
             custom_axes = (
                 {
-                    ax.axis_id: session._clamp_score(b.get(ax.axis_id, 8.0))
+                    ax.axis_id: session._clamp_score(
+                        b.get(ax.axis_id, default_for_target.get(ax.axis_id, 5.0))
+                    )
                     for ax in manifest_axes
                 }
                 if custom_axes_enabled

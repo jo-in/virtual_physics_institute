@@ -528,7 +528,12 @@ def _select_cross_track_pairs(
     if max_pairs <= 0:
         return []
     eligible = [
-        p for p in proposals if not p.pruned and p.verification.status == "VERIFIED"
+        p
+        for p in proposals
+        if not p.pruned
+        and p.verification.status == "VERIFIED"
+        and p.verification.trust_level != "SELF_VERIFIED_WEAK"
+        and p.verification.script_tests_claim is not False
     ]
     selected: list[tuple[Proposal, Proposal]] = []
     for i in range(len(eligible)):

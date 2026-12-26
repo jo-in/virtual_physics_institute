@@ -27,15 +27,112 @@ from agentic_science_sandbox.sandbox import (
 _LEAN_CHEAT_TOKENS = re.compile(
     r"\b(sorry|sorryAx|admit|axiom|unsafe|implemented_by|extern|native_decide|"
     r"ofReduceBool|ofReduceNat|trustCompiler|set_option|"
-    r"include_str|include_bin|"
+    r"include_str|include_bin|register_deriving_handler|"
     r"elab|elab_rules|by_elab|command_elab|term_elab|tactic_elab|"
     r"run_cmd|run_elab|run_meta|initialize|builtin_initialize|"
     r"macro|macro_rules|notation|syntax|declare_syntax_cat)\b"
-    r"|@\[[^\]]*\b(?:builtin_)?init\b|\battribute\s+\[[^\]]*\b(?:builtin_)?init\b"
-    r"|#eval|#exec|#print\s+axioms\b"
+    r"|#eval|#exec|#guard_msgs|#print\s+axioms\b"
     r"|«|»"
-    r"|\b(?:_root_\s*\.\s*)?(?:IO|System|Lean)\s*\.|\bopen\s+(?:_root_\s*\.\s*)?(?:IO|System|Lean)\b"
+    r"|\b(?:IO|System|Lean)\b"
 )
+_LEAN_ATTR_START_RE = re.compile(r"(?:@|\battribute)\s*\[")
+_LEAN_SCOPE_MODIFIERS = frozenset({"local", "scoped", "global"})
+_LEAN_ALLOWED_ATTRIBUTES = frozenset(
+    {
+        "simp",
+        "ext",
+        "reducible",
+        "irreducible",
+        "semireducible",
+        "instance",
+        "norm_num",
+        "ring",
+        "aesop",
+        "positivity",
+        "gcongr",
+        "continuity",
+        "measurability",
+        "fun_prop",
+        "coe",
+        "inline",
+        "specialize",
+        "deprecated",
+        "nolint",
+        "match_pattern",
+        "refl",
+        "symm",
+        "trans",
+    }
+)
+
+
+def _split_top_level_attr_entries(raw_block: str) -> list[str]:
+    """Split a Lean attribute block on top-level commas outside nested brackets/parens."""
+    entries: list[str] = []
+    buf: list[str] = []
+    bracket_depth = 0
+    paren_depth = 0
+    for ch in raw_block:
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "," and bracket_depth == 0 and paren_depth == 0:
+            entries.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    entries.append("".join(buf))
+    return entries
+
+
+def _validate_lean_attributes(stripped: str) -> None:
+    """Reject Lean 4 metaprogramming/elaboration attributes via a balanced-bracket benign allowlist."""
+    n = len(stripped)
+    pos = 0
+    while pos < n:
+        match = _LEAN_ATTR_START_RE.search(stripped, pos)
+        if match is None:
+            break
+        start_idx = match.end()  # index right after '['
+        depth = 1
+        i = start_idx
+        while i < n and depth > 0:
+            ch = stripped[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            raise UnsafeVerificationCodeError(
+                f"Unbalanced Lean 4 attribute block starting at '{match.group(0)}'."
+            )
+        raw_block = stripped[start_idx : i - 1].strip()
+        full_block = stripped[match.start() : i]
+        pos = i
+        if not raw_block:
+            continue
+        for entry in _split_top_level_attr_entries(raw_block):
+            tokens = [tok for tok in entry.strip().split() if tok and not tok.startswith("-")]
+            if not tokens:
+                continue
+            while tokens and tokens[0].lstrip("+-") in _LEAN_SCOPE_MODIFIERS:
+                tokens.pop(0)
+            if not tokens:
+                raise UnsafeVerificationCodeError(
+                    f"Incomplete Lean 4 attribute modifier in '{full_block}'."
+                )
+            head = tokens[0].lstrip("+-")
+            if head not in _LEAN_ALLOWED_ATTRIBUTES:
+                raise UnsafeVerificationCodeError(
+                    f"Forbidden Lean 4 attribute '{head}' in '{full_block}' "
+                    "(only benign proof attributes such as simp/ext/reducible are allowed)."
+                )
 _LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_.']*)")
 _LEAN_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.']*)")
@@ -172,6 +269,7 @@ def validate_lean4_code(lean_code: str) -> str:
             f"Unsound or forbidden Lean 4 token '{cheat.group(0)}' detected "
             "(no sorry/admit/axiom/native_decide and no metaprogramming or IO)."
         )
+    _validate_lean_attributes(stripped)
     for line in stripped.splitlines():
         if re.match(r"^\s*import\b", line) and not _LEAN_ALLOWED_IMPORT.match(line):
             raise UnsafeVerificationCodeError(
