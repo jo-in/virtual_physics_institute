@@ -39,7 +39,7 @@ The institute is modeled around five specialized rooms and six canonical researc
 |   +-----------------------+                    +------------------------------+   |
 |               ^                                                ^                  |
 |               |              +-------------------+             |                  |
-|               +------------> | ★ Scholars' Hub   | <-----------+                  |
+|               +------------> | ★ Scholars' Commons| <----------+                  |
 |                              | Maya Lin & Leo A. |                                |
 |               +------------> +-------------------+ <-----------+                  |
 |               |                                                |                  |
@@ -101,8 +101,8 @@ To enforce genuine adversarial rigor:
    - **Frontier Decorrelated:** Distributes Google Gemini, Anthropic Claude, OpenAI o-series, and DeepSeek across roles.
    - **Role-Tiered Reasoning (`reasoning_tiered`):** Concentrates frontier high-effort reasoning models on mathematical derivation, compute, and adversarial referee roles while assigning fast/low-cost models to summarization and utility roles.
    - **Local Ollama Multi-Family:** Distributes Qwen, DeepSeek-R1, Llama, and Mistral locally without external API dependencies.
-   - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider (including `openai_compatible` for OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM proxies), base URL, model name, and reasoning effort. (For private/local proxy hosts, list the hostname in `VPI_ALLOWED_LLM_HOSTS`.)
-3. **Best Practice for Red-Teaming:** Ensure **Dr. Wolfgang Pauli** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `Referee: Decorrelated` when configured properly.
+   - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider (including `openai_compatible` for OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM proxies), base URL, model name, and reasoning effort. (For private/local proxy hosts, list the hostname in `ASC_ALLOWED_LLM_HOSTS` / `VPI_ALLOWED_LLM_HOSTS`.)
+3. **Best Practice for Red-Teaming:** Ensure **Dr. Wolfgang Pauli** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `· Referee Indep ✓` (e.g. `4 families · Div 0.80 · Referee Indep ✓`) when configured properly.
 4. **Pre-Flight Connection Test:** In the **Launch Console**, click **🔌 Test Connection** (`POST /api/llm/test`) before starting a live session to validate API keys, model names, and provider-specific parameters. Live runs are fail-closed: repeated provider errors abort the phase rather than substituting canned demo data.
 
 ### Adding Custom Researchers
@@ -240,15 +240,15 @@ Open the **Compute Lab** tile to inspect prover toolchain status, raw execution 
 ```
 
 ### Prover Capabilities
-1. **`SymPy` / `SciPy` / `mpmath` Symbolic & Numerical Sandbox (`sympy_prover.py`, `sandbox.py`):**
+1. **`SymPy` / `SciPy` / `mpmath` Symbolic & Numerical Sandbox (`packages/vpi-physics/src/vpi_physics/verifiers/sympy_prover.py`, `packages/agentic-science-sandbox/src/agentic_science_sandbox/sandbox.py`):**
    - Validates natural-unit ($\hbar = c = 1$) dimensional homogeneity, asymptotic series ($1/N_c$, $1/N_c^2$, $z \to \infty$), limits, derivatives, integrals, and zeta-regularized constants.
    - Runs numerical ODE/PDE, quadrature, eigenvalue, and high-precision `mpmath` checks alongside symbolic derivations under configurable per-prover timeouts.
    - Enforces a strict AST whitelist and runtime audit hook blocking OS imports, filesystem access, and file-I/O submodules (`scipy.io`, `scipy.datasets`, `numpy.f2py`, `numpy.ctypeslib`, `numpy.testing`).
-2. **`Cadabra2` Field-Theory & Tensor Verifier (`cadabra_prover.py`):**
+2. **`Cadabra2` Field-Theory & Tensor Verifier (`packages/vpi-physics/src/vpi_physics/verifiers/cadabra_prover.py`):**
    - Canonicalizes general relativistic and gauge field tensors (`::RiemannTensor`, `::AntiSymmetric`, `::Indices`).
    - Verifies cyclic Riemann symmetries, Bianchi identities, and Jacobi commutators.
    - Evaluates 4D Dirac spinor Fierz rearrangement identities.
-3. **`Lean 4 / PhysLean` Verifier (`lean4_prover.py`):**
+3. **`Lean 4 / PhysLean` Verifier (`packages/vpi-physics/src/vpi_physics/verifiers/lean4_prover.py`):**
    - Executes formal Lean 4 and PhysLean kernel checks.
    - Enforces an **Anti-Metaprogramming Soundness Gate**: strictly rejects proofs containing `sorry`, `admit`, `unsafe`, or unverified axioms.
    - Falls back to an equational symbolic chain verifier when Lean binaries are not installed locally.
@@ -278,7 +278,7 @@ The Launch Console provides four search architectures for exploring mathematical
     $$\mathrm{UCT}(v) = Q(v) + c \cdot P(v) \sqrt{\frac{\ln(N_{\text{parent}} + 1)}{N_v + 1}}$$
   - Configurable **Rollouts** (`1..30`). Automatically prunes branches that fail symbolic verification, prioritizes `spec_pass_rate` and `TRIANGULATED_VERIFIED` bonuses, and performs focused lemma-level repair when `derivation_mode="lemma_dag"` is active.
 * **Beam Search (`beam_search` — Verifier-Guided Top-$k$ Refinement):**
-  - Keeps only the top-$k$ verified contenders (configured via **Beam Width** `1..6`, default `2`) at each depth, expands sibling refinements in parallel across depths, runs full tri-prover verification + referee scoring, and prunes lower-ranked branches (`beam_search_step`, `beam_pruned`).
+  - Keeps only the top-$k$ verified contenders (configured via **Beam Width** `1..6`, default `2`) at each depth, expands sibling refinements across the active beam at each depth, runs full tri-prover verification + referee scoring, and prunes lower-ranked branches (`beam_search_step`, `beam_pruned`).
   - Ideal for tight-to-medium budgets (`B = 5–50`) where deterministic refinement of the strongest verified derivations beats sparse UCT sampling.
 * **Sequential Halving (`sequential_halving` — Escalating-Fidelity Elimination):**
   - Treats initial Phase 1–4 survivors as a tournament bracket and runs escalating-fidelity refinement rounds (starting with SymPy dimensional & asymptotic stress-testing, then deep multi-prover formalization), halving the surviving pool (`len(slots) // 2`) each round until one finalist remains (`halving_round_completed`).
@@ -329,14 +329,14 @@ You can actively guide and steer research sessions in real time:
 
 ### 2. Injecting Mid-Debate Directives
 If you notice researchers overlooking a physical constraint or pursuing an unphysical branch:
-1. Open the **Launch Console** (or use the persistent footer bar).
+1. Open the **Launch Console**.
 2. Type a specific mathematical directive into the **Seminar Chair Directive** input.
    - *Example:* `"Enforce exact charge conjugation symmetry k <-> N_c - k on the tension ratio."`
    - *Example:* `"Check whether the generalized entropy extremum satisfies the island condition after the Page time."`
 3. Click **Inject**. The instruction is placed in the global blackboard and incorporated into all agent prompts in the subsequent turn.
 
 ### 3. Checkpoint Branch Forking (MCTS Tree)
-1. Open the **MCTS Derivation Tree** tile.
+1. Open the **MCTS Tree** tile.
 2. Select any historical node in the derivation tree.
 3. Choose a specific author (or let a wildcard scholar lead) and enter an alternative hypothesis in the **Branch hypothesis / constraint** field.
 4. Click **⑂ Fork Checkpoint**. The system branches deliberation from that exact checkpoint without resetting the project or burning past history.
@@ -355,7 +355,7 @@ When Phase 5 completes, open the **Final Publication** tile. The paper is struct
 ### Part II: Full Technical Physics Manuscript
 * Formatted in publication-ready LaTeX.
 * Contains complete derivations, symmetry considerations, boundary limits, and literature citations.
-* Includes **Appendix A: Verification Scripts & Execution Logs**, containing the complete, reproducible `SymPy`, `Cadabra2`, or `Lean 4` code.
+* Includes a verification appendix (**Appendix: Spec-Verified Multi-Prover Verification**, **Appendix: Automated Script Checks — Script Passed**, or **Appendix: Final Automated Multi-Prover Verification**), containing the complete, reproducible `SymPy`, `Cadabra2`, or `Lean 4` code.
 
 ### Exporting
 * Click **⬇ Download Full .md Report** to export the complete dual-format paper (incomplete reports are clearly prefixed with `[INCOMPLETE]` and a warning banner).
@@ -366,7 +366,7 @@ When Phase 5 completes, open the **Final Publication** tile. The paper is struct
 ## 10. Session Persistence, Partial-Work Recovery & Resumption
 
 * **Automatic Persistence:** All world events, budget records, chalkboard snapshots, MCTS checkpoints, verified Lemma DAGs (`vpi_lemma_graphs`/`vpi_lemma_nodes`), and extracted arXiv LaTeX equations (`vpi_reference_extractions`) are written in real time to the database (**SQLite WAL** by default, or **PostgreSQL** in production).
-* **Partial-Work Preservation on Abort:** If a live run aborts partway through a phase (e.g. a late Phase 4 ballot failure or provider outage), all completed proposals, verifications, critiques, and partial ballots are preserved and automatically compiled into a downloadable **`[INCOMPLETE]`** report (at zero extra LLM cost; you can also trigger **📄 Partial Report** on demand via `POST /api/sessions/{id}/partial-report`).
+* **Partial-Work Preservation on Abort:** If a live run aborts partway through a phase (e.g. a late Phase 4 ballot failure or provider outage), all completed proposals, verifications, critiques, and partial ballots are preserved and automatically compiled into a downloadable **`[INCOMPLETE]`** report (at zero extra LLM cost; you can also trigger **📄 Partial Report** on demand via `POST /api/sessions/{id}/partial-report`). *(Exception: sessions blocked by a domain fail-closed `SafetyPolicyGate` emit terminal `safety_gate_blocked` and suppress partial-report compilation.)*
 * **Crash Resilience & Idempotent Resume:** Click **↻ Resume Run** (available in the Live Ticker, Launch Console, and Incomplete Report banner) or select the session in **Run History** and click **Resume**. Resuming rolls back only the interrupted phase and skips agents that already completed their proposal, critique, or ballot in the current generation—preserving both your derivation tree and paid API calls.
 
 ---
@@ -405,6 +405,6 @@ Follow this step-by-step checklist when running a complex physics investigation:
 
 5. [ ] Synthesize & Export:
        - Review Part I STE-100 summary (unless skipped) and Part II mathematical paper in "Final Publication".
-       - Verify that all attached scripts in Appendix A passed symbolic/numerical execution.
-       - Click "Download Markdown (.md)" for external archival and compilation.
+       - Verify that all attached scripts in the verification appendix passed symbolic/numerical execution.
+       - Click "⬇ Download Full .md Report" for external archival and compilation.
 ```

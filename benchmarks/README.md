@@ -2,15 +2,15 @@
 
 > **DOLLAR-CONSUMING BENCHMARK HARNESS — OPT-IN ONLY**
 >
-> Running `benchmarks/ablation_harness.py` with a live LLM provider (`anthropic`, `openai`, `gemini`, `deepseek`, or `openai_compatible`) makes **real paid API calls** across multiple single-model baselines and multi-agent VPI arms.
+> Running `benchmarks/ablation_harness.py` with a live LLM provider (`anthropic`, `openai`, `gemini`, `deepseek`, `ollama`, or `openai_compatible`) makes **real API calls** across multiple single-model baselines and multi-agent VPI arms (`--provider ollama` is also gated by `--confirm-paid-run` / `VPI_ALLOW_PAID_BENCHMARK=1` since `provider != "benchmark"`).
 >
-> This directory lives **outside `tests/`** (`pyproject.toml` sets `testpaths = ["tests"]`), so `pytest` will **never** execute it during unit, integration, or e2e test runs.
+> This directory lives **outside `tests/`** (`pyproject.toml` sets `testpaths = ["tests", "packages/agentic-science-core/tests", "packages/vpi-physics/tests"]`), so `pytest` will **never** execute it during unit, integration, or e2e test runs.
 
 ## Purpose
 
 Measures whether the multi-agent VPI architecture (Phase 0–5, debate, MCTS, triangulation) improves ground-truth SymPy oracle pass rate over a **cost-/call-matched single-model baseline** (`baseline_budget_matched`: best-of-5 independent derivations with SymPy verify-and-repair retries, up to 24 calls / same USD cap as VPI).
 
-Use the resulting `Multi-Agent Value-Add Verdict` table to decide which phases/features in `backend/orchestrator/phases.py` earn their token budget and which to cut or simplify.
+Use the resulting `Multi-Agent Value-Add Verdict` table to decide which phases/features in `packages/agentic-science-core/src/agentic_science_core/orchestrator/phases.py` (accessible via `backend/orchestrator/phases.py`) earn their token budget and which to cut or simplify.
 
 ## Default Tier 2 Physics Problems (Exact SymPy Oracles)
 

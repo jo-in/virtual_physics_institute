@@ -33,12 +33,12 @@ This document records the locked Phase 0 pre-flight decisions, unmodified CI bas
 - Local development uses `[tool.uv.sources]` workspace overrides while built wheels carry clean SemVer dependency ranges with zero local path references.
 
 ### 2.2 Database `table_prefix` Policy
-- **Decision:** Parameterize `PersistenceStore(table_prefix="asc_")` in Core:
-  - `vpi-physics` (`PhysicsDomainPlugin`) passes `table_prefix="vpi_"` by default so existing SQLite and PostgreSQL VPI deployments require zero table renames or data migrations.
-  - New `vibe-bio`, `vci-chemistry`, and standalone `agentic-science-core` installs default to `table_prefix="asc_"`.
+- **Decision (updated with post-PR #18 actuals):** Parameterize `PersistenceStore(table_prefix=...)` in Core:
+  - `vpi-physics` (`PhysicsDomainPlugin`, `namespace_prefix="vpi"`) uses `table_prefix="vpi_"` (and bare `PersistenceStore()` keeps `DEFAULT_TABLE_PREFIX = "vpi_"` for backward compatibility with existing VPI installs/tests).
+  - `vibe-bio` uses `table_prefix="vibe_"` (`namespace_prefix="vibe"`) and `vci-chemistry` uses `table_prefix="vci_"` (`namespace_prefix="vci"`).
 
-### 2.3 Current Schema & Migration Inventory (Correction for Phase 4)
-`migrations/` currently contains **16 migrations (`001`–`016`)** managing **12 tables**:
+### 2.3 Schema & Migration Inventory (Pre-Split Baseline → Post-PR #18 State)
+At baseline `7c0c24a`, `migrations/` contained **16 migrations (`001`–`016`)** managing **12 tables**. Post-PR #18, Core bundles **17 migrations (`001`–`017`)** managing **13 tables** (synced with root `migrations/`), adding `017_domain_id_and_safety_audit.sql` (`domain_id` + `<prefix>safety_audit`), and physics seed rows were moved out of `005`/`006`/`007`/`009`/`015` into `vpi_physics/seeds.py`:
 
 | Migration | Schema / Seed Operations | Phase 4 Split Notes |
 | :--- | :--- | :--- |
@@ -62,7 +62,7 @@ This document records the locked Phase 0 pre-flight decisions, unmodified CI bas
 > **Migration Numbering Note:** Because `014`, `015`, and `016` already exist on `main`, Phase 4 (`T4-1`) must add **`migrations/017_domain_id_and_safety_audit.sql`** (with matching `_FALLBACK_*_DDL` in `backend/persistence.py`), not `014`. Both `PersistenceStore` and `AuthSessionStore` must honor `table_prefix` via a regex-validated (`^[a-z][a-z0-9_]*$`) `_table(name)` helper.
 
 ### 2.4 Non-Env Runtime Identifier & Legacy Column Policy
-- **Decision:** Consolidate non-env `vpi_*` runtime identifiers under a single `namespace_prefix` on `DomainManifest` (`"vpi"` for `vpi-physics`, `"asc"` default for Core/VIBE/Chemistry):
+- **Decision:** Consolidate non-env `vpi_*` runtime identifiers under a single `namespace_prefix` on `DomainManifest` (`"vpi"` for `vpi-physics`, `"vibe"` for `vibe-bio`, `"vci"` for `vci-chemistry`, `"asc"` default for standalone Core):
   - Database tables (`{prefix}_*`) across `PersistenceStore` and `AuthSessionStore`.
   - Prometheus metrics (`{prefix}_*`) in `backend/metrics.py`.
   - Auth cookies (`{prefix}_session`, `{prefix}_oidc_bind`, `{prefix}_token`) in `backend/security.py` and `backend/app.py`.
@@ -158,13 +158,13 @@ All **75 runtime `VPI_*` environment variables** (plus **1 test-only variable**,
 | `VPI_VERIFIER_URL` | `ASC_VERIFIER_URL` | Sandbox | `backend/provers/remote_client.py`, `backend/provers/sandbox.py` | Empty |
 | `VPI_WORKER_MODE` | `ASC_WORKER_MODE` | Core | `backend/app.py`, `backend/worker.py` | `inline` (`external` requires Redis) |
 
-**New Core variables introduced during the split:** `ASC_DOMAIN` (default `"physics"` in VPI compatibility mode; selects domain plugin via `agentic_science.domains` entry points) and `ASC_SANDBOX_PLUGIN` (selects sandbox verifier plugin via `agentic_science.sandbox_verifiers` entry points).
+**New Core variables introduced during the split:** `ASC_DOMAIN` (selects domain plugin via `agentic_science.domains` entry points; in Core `registry.py`, when multiple plugins are installed and `ASC_DOMAIN` is unset, `load_domain_plugin()` raises `PluginNotFoundError` — `vpi-server` and the `backend/app.py` shim default to Physics) and `ASC_SANDBOX_PLUGIN` (selects sandbox verifier plugin via `agentic_science.sandbox_verifiers` entry points). *(Post-split note: canonical defining files moved from `backend/*` and `sandbox_service/*` into `packages/{agentic-science-core,agentic-science-sandbox,vpi-physics}/`, with `backend/` and `sandbox_service/` retained as thin compatibility shims.)*
 
 ---
 
 ## 4. REST API & Sandbox HTTP Contract (`T0-3`)
 
-### 4.1 Main FastAPI Application (`backend/app.py` — 41 API/health routes + `/` + `/static`)
+### 4.1 Main FastAPI Application (`agentic_science_core/app.py` + `vpi_physics/router.py` — 42 API/health routes + `/` + `/static` + `/static/domain`)
 
 | Method | Path | Router / Auth | Handler | Target Owner |
 | :--- | :--- | :--- | :--- | :--- |
@@ -212,16 +212,17 @@ All **75 runtime `VPI_*` environment variables** (plus **1 test-only variable**,
 | `GET` | `/api/sessions/{session_id}/report.md` | `api` | `download_report_markdown` | Core |
 | `GET` | `/api/sessions/{session_id}/events` | `api` (SSE) | `stream_session_events` | Core |
 
-**Planned Phase 4 addition (`T4-3`):** `GET /api/domain/manifest` (`public_api` or `api`, returning `domain_plugin.manifest.model_dump()`).
+**Shipped in Phase 4 (`T4-3`):** `GET /api/domain/manifest` (`public_api`, returning `domain_plugin.manifest.model_dump()`) and `MOUNT /static/domain` (serving plugin static assets such as `domain_physics.js`).
 
-### 4.2 Standalone Sandbox Service (`sandbox_service/server.py` — 4 routes)
+### 4.2 Standalone Sandbox Service (`agentic_science_sandbox/server.py` — 5 routes)
 
 | Method | Path | Port / Scope | Handler | Target Owner |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/healthz` | Main + Health port | `healthz_endpoint` | Core sandbox shell |
-| `GET` | `/readyz` | Main + Health port | `readyz_endpoint` | Core sandbox shell |
-| `GET` | `/toolchains` | Main port (auth) | `toolchains_endpoint` | Core sandbox shell (via `SandboxVerifierRegistry`) |
-| `POST` | `/v1/verify` | Main port (auth) | `verify_endpoint` | Core sandbox shell (routes `prover: str` via registry) |
+| `GET` | `/livez` | Main + Health port | `livez_endpoint` | Sandbox runtime (stays `200` while draining) |
+| `GET` | `/healthz` | Main + Health port | `healthz_endpoint` | Sandbox runtime (`readyz` alias) |
+| `GET` | `/readyz` | Main + Health port | `readyz_endpoint` | Sandbox runtime (`503` while draining) |
+| `GET` | `/toolchains` | Main port (auth) | `toolchains_endpoint` | Sandbox runtime (via `SandboxVerifierRegistry`) |
+| `POST` | `/v1/verify` | Main port (auth) | `verify_endpoint` | Sandbox runtime (routes `prover: str` via registry) |
 
 ---
 
@@ -230,12 +231,12 @@ All **75 runtime `VPI_*` environment variables** (plus **1 test-only variable**,
 Streamed via `GET /api/sessions/{session_id}/events` (`WorldEvent` with monotonic `seq`, `event_type`, `payload`).
 
 - **Client deduplication invariant (`static/js/sse.js`):** `if (ev.seq <= state.lastEventSeq) return;`
-- **Terminal events (must close `EventSource` via `es.close()`):** `session_completed`, `session_failed`, `session_cancelled`.
-- **Parity check:** All **36 event types** have 1:1 parity between `backend/` emitters and `static/js/sse.js` handlers:
+- **Terminal events (must close `EventSource` via `es.close()`):** `session_completed`, `session_failed`, `session_cancelled`, `safety_gate_blocked`.
+- **Parity check:** All **38 event types** (36 baseline + 2 Phase 5 safety-gate events) have 1:1 parity between Core emitters and `static/js/sse.js` handlers:
 
 | Category | Event Types |
 | :--- | :--- |
-| **Core Session & Lifecycle (10)** | `phase_changed`, `agent_moved`, `budget_updated`, `chair_directive_added`, `llm_fallback`, `partial_report_ready`, `synthesis_ready`, `session_completed` *(terminal)*, `session_failed` *(terminal)*, `session_cancelled` *(terminal)* |
+| **Core Session, Lifecycle & Safety (12)** | `phase_changed`, `agent_moved`, `budget_updated`, `chair_directive_added`, `llm_fallback`, `partial_report_ready`, `synthesis_ready`, `safety_gate_warning`, `safety_gate_blocked` *(terminal)*, `session_completed` *(terminal)*, `session_failed` *(terminal)*, `session_cancelled` *(terminal)* |
 | **Core Deliberation & Search (12)** | `proposal_posted`, `critique_posted`, `repair_skipped`, `scholar_patch_applied`, `vote_tallied`, `mcts_node_selected`, `mcts_tree_updated`, `mcts_branch_forked`, `beam_search_step`, `beam_pruned`, `halving_round_completed`, `scratchpad_executed` |
 | **Core Verification & Evidence (9)** | `constraint_spec_approved`, `constraint_spec_frozen`, `constraint_spec_evaluated`, `verification_completed`, `verification_unavailable`, `verification_audited`, `adversarial_verification_completed`, `final_verification_signed_off`, `manuscript_signed_off` |
 | **Domain / Physics-Specific (5)** | `arxiv_loaded`, `arxiv_fetch_failed`, `lemma_graph_planned`, `lemma_verified`, `triangulation_completed` |
