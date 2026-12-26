@@ -116,3 +116,25 @@ def test_root_static_and_migrations_stay_synced_with_packages() -> None:
     domain_js_text = vpi_domain_js.read_text(encoding="utf-8")
     assert '"/static/js/state.js"' in domain_js_text
     assert '"./state.js"' not in domain_js_text
+
+
+@pytest.mark.static
+def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> None:
+    root_df = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    for stub in (
+        "packages/agentic-science-core/pyproject.toml",
+        "packages/vibe-bio/pyproject.toml",
+        "packages/vci-chemistry/pyproject.toml",
+    ):
+        assert stub in root_df, f"Dockerfile.sandbox missing workspace manifest {stub}"
+    assert "--no-editable" in root_df
+    assert "uv sync --frozen --no-default-groups --no-install-project --only-group sandbox --no-editable" in root_df
+    assert "--no-deps --no-cache ./packages/vpi-physics" in root_df
+
+    layered_df = (ROOT / "packages" / "vpi-physics" / "Dockerfile.sandbox").read_text(
+        encoding="utf-8"
+    )
+    assert "uv export --frozen --no-default-groups --only-group sandbox --no-emit-workspace" in layered_df
+    assert '"sympy>=1.12"' not in layered_df
+    assert layered_df.count('CMD ["asc-sandbox"]') == 2
+    assert 'CMD ["python", "-m", "sandbox_service"]' not in layered_df

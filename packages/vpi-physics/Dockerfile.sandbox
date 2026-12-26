@@ -11,12 +11,17 @@ USER 0
 WORKDIR /app
 
 COPY --from=uv_bin /uv /usr/local/bin/uv
-COPY packages/vpi-physics /tmp/vpi-physics
+COPY pyproject.toml uv.lock README.md /tmp/workspace/
+COPY packages/agentic-science-core/pyproject.toml /tmp/workspace/packages/agentic-science-core/pyproject.toml
+COPY packages/vibe-bio/pyproject.toml /tmp/workspace/packages/vibe-bio/pyproject.toml
+COPY packages/vci-chemistry/pyproject.toml /tmp/workspace/packages/vci-chemistry/pyproject.toml
+COPY packages/agentic-science-sandbox/pyproject.toml /tmp/workspace/packages/agentic-science-sandbox/pyproject.toml
+COPY packages/vpi-physics /tmp/workspace/packages/vpi-physics
 
-RUN uv pip install --python /app/.venv/bin/python --no-cache \
-      "sympy>=1.12" "numpy>=1.26.0" "scipy>=1.13.0" "mpmath>=1.3.0" && \
-    uv pip install --python /app/.venv/bin/python --no-deps --no-cache /tmp/vpi-physics && \
-    rm -rf /tmp/vpi-physics /usr/local/bin/uv && \
+RUN (cd /tmp/workspace && uv export --frozen --no-default-groups --only-group sandbox --no-emit-workspace -o /tmp/sandbox-reqs.txt) && \
+    uv pip install --python /app/.venv/bin/python --no-cache -r /tmp/sandbox-reqs.txt && \
+    uv pip install --python /app/.venv/bin/python --no-deps --no-cache /tmp/workspace/packages/vpi-physics && \
+    rm -rf /tmp/workspace /tmp/sandbox-reqs.txt /usr/local/bin/uv && \
     chown -R 0:0 /app && chmod -R a+rX /app
 
 ENV ASC_SANDBOX_PLUGIN=physics
@@ -78,4 +83,4 @@ USER 65532:65532
 WORKDIR /tmp
 EXPOSE 8091
 
-CMD ["python", "-m", "sandbox_service"]
+CMD ["asc-sandbox"]

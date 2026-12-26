@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from typing import Any
+
 from agentic_science_core.contracts import DomainPlugin
 from agentic_science_core.evals import runner as _core_runner
 from agentic_science_core.evals.runner import (
@@ -82,6 +85,7 @@ async def run_evaluation(
     timeout_seconds: float = 5.0,
     domain_plugin: DomainPlugin | None = None,
     grader: GraderFn | None = None,
+    verifier: Callable[..., Awaitable[Any]] | None = None,
 ) -> EvalReport:
     plugin = domain_plugin if domain_plugin is not None else PhysicsDomainPlugin()
     return await _core_runner.run_evaluation(
@@ -92,7 +96,7 @@ async def run_evaluation(
         allow_arxiv=allow_arxiv,
         timeout_seconds=timeout_seconds,
         domain_plugin=plugin,
-        verifier=run_verification_suite_async,
+        verifier=verifier if verifier is not None else run_verification_suite_async,
         grader=grader or grade_submission_async,
     )
 

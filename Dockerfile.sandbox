@@ -13,10 +13,13 @@ WORKDIR /app
 # Copy static uv binary for locked dependency sync
 COPY --from=uv_bin /uv /usr/local/bin/uv
 
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock README.md ./
+COPY packages/agentic-science-core/pyproject.toml ./packages/agentic-science-core/pyproject.toml
+COPY packages/vibe-bio/pyproject.toml ./packages/vibe-bio/pyproject.toml
+COPY packages/vci-chemistry/pyproject.toml ./packages/vci-chemistry/pyproject.toml
 COPY packages/agentic-science-sandbox ./packages/agentic-science-sandbox
 COPY packages/vpi-physics ./packages/vpi-physics
-RUN uv sync --frozen --no-default-groups --no-install-project --only-group sandbox && \
+RUN uv sync --frozen --no-default-groups --no-install-project --only-group sandbox --no-editable && \
     uv pip install --python /app/.venv/bin/python --no-deps --no-cache ./packages/vpi-physics
 
 
