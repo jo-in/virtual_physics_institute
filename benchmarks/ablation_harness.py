@@ -48,16 +48,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from backend.evals.baseline import run_single_model_baseline  # noqa: E402
-from backend.evals.cases import list_eval_cases  # noqa: E402
-from backend.evals.report import render_markdown_report, write_eval_artifacts  # noqa: E402
-from backend.evals.runner import (  # noqa: E402
-    DEFAULT_ARMS,
+from agentic_science_core.evals.baseline import run_single_model_baseline  # noqa: E402
+from agentic_science_core.evals.report import render_markdown_report, write_eval_artifacts  # noqa: E402
+from agentic_science_core.evals.runner import (  # noqa: E402
     list_eval_arms,
     run_vpi_arm,
     summarize_arm,
 )
-from backend.evals.schemas import EvalArm, EvalCase, EvalReport, EvalRunResult  # noqa: E402
+from agentic_science_core.evals.schemas import EvalArm, EvalCase, EvalReport, EvalRunResult  # noqa: E402
+from vpi_physics.evals.arms import PHYSICS_EVAL_ARMS as DEFAULT_ARMS  # noqa: E402
+from vpi_physics.evals.cases import list_eval_cases  # noqa: E402
+
 from backend.schemas import LLMConfig, LLMProviderName  # noqa: E402
 
 DEFAULT_TIER2_CASES: tuple[str, ...] = (

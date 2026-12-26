@@ -29,7 +29,6 @@ from ..llm_provider import (
     STE100_BLOCK_FIELDS,
     TECHNICAL_PAPER_BLOCK_FIELDS,
 )
-from ..mcts import compute_proposal_reward
 from ..payloads import (
     BALLOTS_JSON_SCHEMA,
     BRIDGE_JSON_SCHEMA,
@@ -58,7 +57,6 @@ from ..payloads import (
     coerce_payload,
     coerce_script_assessments,
 )
-from ..provers.coupling import apply_verification_strength
 from ..schemas import (
     DEFAULT_AI_DISCLAIMER,
     DerivationStep,
@@ -129,6 +127,14 @@ async def _ensure_literature_grounded(session: DeliberationSession) -> str:
                 fetched = await session._arxiv_fetcher(session.problem, 4)
             except Exception as exc:  # noqa: BLE001
                 fetch_error = type(exc).__name__
+        elif (
+            session.plugin.manifest.domain_id != "physics"
+            and hasattr(session.plugin, "fetch_literature")
+        ):
+            try:
+                fetched = await session.plugin.fetch_literature(session.problem, max_results=4)
+            except Exception as exc:  # noqa: BLE001
+                fetch_error = type(exc).__name__
         elif orch_pkg.fetch_arxiv_papers is _default_fetch_arxiv_papers:
             res = await fetch_arxiv_papers_ex(session.problem, max_results=4)
             fetched = res.papers
@@ -162,8 +168,18 @@ async def _ensure_literature_grounded(session: DeliberationSession) -> str:
 
 
 async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
-    """Phase 0: Literature grounding + Frozen Physics Constraint Spec formalization."""
+    """Phase 0: Safety intake gate + Literature grounding + Frozen Constraint Spec formalization."""
     session._set_phase(PhaseId.SPEC_FORMALIZATION)
+    if not session._intake_safety_checked:
+        session.evaluate_safety_gate(
+            "phase0_intake",
+            {
+                "problem": session.problem,
+                "scenario_key": session.scenario_key,
+                "domain_id": session.plugin.manifest.domain_id,
+            },
+        )
+        session._intake_safety_checked = True
     session.mcts.ensure_root(session.problem, session._blackboard_dict())
 
     lit_block = await _ensure_literature_grounded(session)
@@ -223,8 +239,18 @@ async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
 
 
 async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> None:
-    """Phase 1: arXiv literature grounding (if not done in Phase 0) + parallel isolated ansatz brainstorm."""
+    """Phase 1: Safety intake gate (if Phase 0 skipped) + literature grounding + parallel brainstorm."""
     session._set_phase(PhaseId.GROUNDING_BRAINSTORM)
+    if not session._intake_safety_checked:
+        session.evaluate_safety_gate(
+            "phase0_intake",
+            {
+                "problem": session.problem,
+                "scenario_key": session.scenario_key,
+                "domain_id": session.plugin.manifest.domain_id,
+            },
+        )
+        session._intake_safety_checked = True
     session.mcts.ensure_root(session.problem, session._blackboard_dict())
 
     # 1. Literature grounding in arXiv Library (idempotent when Phase 0 already ran)
@@ -495,7 +521,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             prop.verification.repair_attempts,
             prop.verification.patched_by,
         )
-        prop.verification = apply_verification_strength(result, prop.core_ansatz_latex)
+        prop.verification = session.apply_verification_strength(result, prop.core_ansatz_latex)
         await session._apply_constraint_spec_check(prop)
         nid = f"N-{prop.proposal_id}"
         if nid in session.mcts.nodes:
@@ -593,7 +619,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         prop.verification.repair_attempts + 1,
                         repair_agent.profile.name,
                     )
-                    prop.verification = apply_verification_strength(repaired, prop.core_ansatz_latex)
+                    prop.verification = session.apply_verification_strength(repaired, prop.core_ansatz_latex)
                     await session._apply_constraint_spec_check(prop)
                     if nid in session.mcts.nodes:
                         session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
@@ -685,7 +711,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         result.repair_attempts + 1,
                         scholar_profile.name,
                     )
-                    prop.verification = apply_verification_strength(repaired, prop.core_ansatz_latex)
+                    prop.verification = session.apply_verification_strength(repaired, prop.core_ansatz_latex)
                     await session._apply_constraint_spec_check(prop)
                     if nid in session.mcts.nodes:
                         session.mcts.update_node_from_proposal(nid, prop, session._blackboard_dict())
@@ -1008,6 +1034,13 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             {"triangulation": tri_summary.model_dump()},
         )
 
+    session.evaluate_safety_gate(
+        "formalize_and_verify",
+        {
+            "generation": session.generation,
+            "proposals": [p.model_dump() for p in active],
+        },
+    )
     session._emit("mcts_tree_updated", {"tree": session.mcts.summary_dict()})
 
 
@@ -1450,17 +1483,51 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
             if voter_live and target.proposal_id not in by_target:
                 continue
             b = by_target.get(target.proposal_id, session._default_rubric_scores(target))
-            vote = RubricVote(
-                voter_id=voter_id,
-                voter_name=voter.profile.name,
-                target_proposal_id=target.proposal_id,
-                generation=session.generation,
-                mathematical_consistency=session._clamp_score(b.get("mathematical_consistency", 8.0)),
-                limiting_case_recovery=session._clamp_score(b.get("limiting_case_recovery", 8.0)),
-                empirical_compatibility=session._clamp_score(b.get("empirical_compatibility", 8.0)),
-                falsifiability=session._clamp_score(b.get("falsifiability", 8.0)),
-                rationale=str(b.get("rationale", "Evaluated on symbolic proof and limiting regimes.")),
+            manifest_axes = session.plugin.manifest.rubric_axes
+            default_physics_axis_ids = {
+                "mathematical_consistency",
+                "limiting_case_recovery",
+                "empirical_compatibility",
+                "falsifiability",
+            }
+            custom_axes_enabled = bool(manifest_axes) and (
+                {ax.axis_id for ax in manifest_axes} != default_physics_axis_ids
             )
+            custom_axes = (
+                {
+                    ax.axis_id: session._clamp_score(b.get(ax.axis_id, 8.0))
+                    for ax in manifest_axes
+                }
+                if custom_axes_enabled
+                else {}
+            )
+            custom_weights = (
+                {ax.axis_id: ax.weight for ax in manifest_axes}
+                if custom_axes_enabled
+                else {}
+            )
+            if custom_axes_enabled:
+                vote = RubricVote(
+                    voter_id=voter_id,
+                    voter_name=voter.profile.name,
+                    target_proposal_id=target.proposal_id,
+                    generation=session.generation,
+                    axes=custom_axes,
+                    axis_weights=custom_weights,
+                    rationale=str(b.get("rationale", "Evaluated against domain rubric axes.")),
+                )
+            else:
+                vote = RubricVote(
+                    voter_id=voter_id,
+                    voter_name=voter.profile.name,
+                    target_proposal_id=target.proposal_id,
+                    generation=session.generation,
+                    mathematical_consistency=session._clamp_score(b.get("mathematical_consistency", 8.0)),
+                    limiting_case_recovery=session._clamp_score(b.get("limiting_case_recovery", 8.0)),
+                    empirical_compatibility=session._clamp_score(b.get("empirical_compatibility", 8.0)),
+                    falsifiability=session._clamp_score(b.get("falsifiability", 8.0)),
+                    rationale=str(b.get("rationale", "Evaluated on symbolic proof and limiting regimes.")),
+                )
             session.votes.append(vote)
             gen_votes.append(vote)
         await session._pause()
@@ -1508,7 +1575,7 @@ async def run_phase4_referee_gate_and_vote(session: DeliberationSession) -> None
         if nid in session.mcts.nodes:
             session.mcts.update_node_from_proposal(nid, prop, bb_now)
             if prop.proposal_id not in session._backpropagated_proposals:
-                session.mcts.backpropagate(nid, compute_proposal_reward(prop))
+                session.mcts.backpropagate(nid, session.mcts.score_proposal(prop))
                 session._backpropagated_proposals.add(prop.proposal_id)
 
         leaderboard.append(
@@ -1791,7 +1858,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
     final_verif = await session._run_verification(
         final_code, final_cdb, final_lean, None, 0, None
     )
-    apply_verification_strength(
+    session.apply_verification_strength(
         final_verif,
         winner.core_ansatz_latex if appendix_subject == winner.proposal_id else "",
     )
@@ -2179,6 +2246,17 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         session.converged = False
         session.convergence_status = "NOT_CONVERGED"
 
+    session.evaluate_safety_gate(
+        "synthesize_and_publish",
+        {
+            "winning_proposal_id": winner.proposal_id,
+            "title": report_title,
+            "ste100_markdown": ste100_md,
+            "technical_paper_markdown": tech_paper_md,
+            "verification_status": final_verif.status,
+        },
+    )
+
     session.report = DualFormatReport(
         title=report_title,
         winning_proposal_id=winner.proposal_id,
@@ -2194,7 +2272,8 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         is_incomplete=False,
         is_simulated=not session.llm.is_live_provider,
         simulated_notice=session.simulated_notice(),
-        ai_disclaimer=DEFAULT_AI_DISCLAIMER,
+        ai_disclaimer=session.plugin.manifest.ai_disclaimer or DEFAULT_AI_DISCLAIMER,
+        report_section_headers=dict(session.plugin.manifest.report_section_headers),
         decorrelation=session.llm.decorrelation_summary,
     )
     session._emit("synthesis_ready", {"report": session.report.model_dump()})

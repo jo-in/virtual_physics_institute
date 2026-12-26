@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
+from ..core.contracts import DomainPlugin
+from ..domains.physics.evals.arms import PHYSICS_DEFAULT_SWEEP_ARMS, PHYSICS_EVAL_ARMS
 from ..orchestrator import DeliberationSession
 from ..schemas import ArxivPaper, LLMConfig, Proposal
 from .baseline import run_single_model_baseline
@@ -15,212 +19,38 @@ from .schemas import (
     EvalReport,
     EvalRunResult,
     EvalSubmission,
+    GradeOutcome,
 )
 
-DEFAULT_ARMS: dict[str, EvalArm] = {
-    "baseline_single": EvalArm(
-        name="baseline_single",
-        description="Single-model 1-shot baseline (1 LLM call + SymPy verification, no repair loop).",
-        mode="baseline",
-        search_mode="standard",
-        decorrelation_preset="uniform",
-        max_repair_retries=0,
-    ),
-    "baseline_retry": EvalArm(
-        name="baseline_retry",
-        description="Single-model verify-and-repair baseline (up to 2 SymPy self-repair retries).",
-        mode="baseline",
-        search_mode="standard",
-        decorrelation_preset="uniform",
-        max_repair_retries=2,
-    ),
-    "baseline_budget_matched": EvalArm(
-        name="baseline_budget_matched",
-        description=(
-            "Cost-/call-matched single-model baseline: best-of-5 independent derivations "
-            "with SymPy verify-and-repair retries (up to 24 total calls / same USD cap as VPI)."
-        ),
-        mode="baseline",
-        search_mode="standard",
-        decorrelation_preset="uniform",
-        max_repair_retries=3,
-        baseline_candidates=5,
-        baseline_max_calls=24,
-    ),
-    "vpi_standard": EvalArm(
-        name="vpi_standard",
-        description="Full 5-phase VPI deliberation with linear multi-generation search (uniform backend).",
-        mode="vpi",
-        search_mode="standard",
-        decorrelation_preset="uniform",
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-    ),
-    "vpi_mcts": EvalArm(
-        name="vpi_mcts",
-        description="Full 5-phase VPI deliberation with UCT MCTS search (2 rollouts, uniform backend, REPL enabled).",
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="uniform",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-        max_scratchpad_turns=3,
-    ),
-    "vpi_mcts_no_repl": EvalArm(
-        name="vpi_mcts_no_repl",
-        description="Full 5-phase VPI + UCT MCTS without interactive Compute Lab scratchpad turns (REPL ablation).",
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="uniform",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-        max_scratchpad_turns=0,
-    ),
-    "vpi_beam": EvalArm(
-        name="vpi_beam",
-        description="Full 5-phase VPI deliberation with Verifier-Guided Beam Search (width 2, uniform backend).",
-        mode="vpi",
-        search_mode="beam_search",
-        decorrelation_preset="uniform",
-        beam_width=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-    ),
-    "vpi_halving": EvalArm(
-        name="vpi_halving",
-        description="Full 5-phase VPI deliberation with Sequential Halving (uniform backend).",
-        mode="vpi",
-        search_mode="sequential_halving",
-        decorrelation_preset="uniform",
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-    ),
-    "vpi_mcts_decorrelated": EvalArm(
-        name="vpi_mcts_decorrelated",
-        description="Full 5-phase VPI + UCT MCTS with frontier multi-lab decorrelation preset.",
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="frontier_decorrelated",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-    ),
-    "vpi_mcts_ollama_ensemble": EvalArm(
-        name="vpi_mcts_ollama_ensemble",
-        description="Full 5-phase VPI + UCT MCTS with local multi-family Ollama ensemble.",
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="local_ollama_ensemble",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-    ),
-    "vpi_phase0_compute_heavy": EvalArm(
-        name="vpi_phase0_compute_heavy",
-        description=(
-            "Phase A full stack: Phase 0 frozen constraint spec + Compute Lab REPL "
-            "+ compute-heavy budget rebalancing + UCT MCTS (skip_ste100=True)."
-        ),
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="uniform",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-        max_scratchpad_turns=3,
-        enable_phase0_spec=True,
-        budget_policy="compute_heavy",
-        skip_ste100=True,
-    ),
-    "vpi_phase_b_full": EvalArm(
-        name="vpi_phase_b_full",
-        description=(
-            "Phase B full stack: Phase 0 frozen spec + Cross-Method Triangulation "
-            "+ Compute Lab REPL + compute-heavy budget + UCT MCTS."
-        ),
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="uniform",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-        max_scratchpad_turns=3,
-        enable_phase0_spec=True,
-        budget_policy="compute_heavy",
-        enable_triangulation=True,
-        skip_ste100=True,
-    ),
-    "vpi_lemma_dag": EvalArm(
-        name="vpi_lemma_dag",
-        description=(
-            "WS-4 Verified Lemma DAG decomposition + focused lemma-level MCTS repair "
-            "+ Compute Lab REPL + compute-heavy budget."
-        ),
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="uniform",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-        max_scratchpad_turns=3,
-        budget_policy="compute_heavy",
-        derivation_mode="lemma_dag",
-        skip_ste100=True,
-    ),
-    "vpi_phase_c_full": EvalArm(
-        name="vpi_phase_c_full",
-        description=(
-            "Phase C full stack: role-tiered frontier reasoning preset + Phase 0 frozen spec "
-            "+ Cross-Method Triangulation + Compute Lab REPL + compute-heavy budget + UCT MCTS."
-        ),
-        mode="vpi",
-        search_mode="mcts",
-        decorrelation_preset="reasoning_tiered",
-        mcts_rollouts=2,
-        max_generations=1,
-        budget_per_agent=12,
-        max_repair_retries=2,
-        max_scratchpad_turns=3,
-        enable_phase0_spec=True,
-        budget_policy="compute_heavy",
-        enable_triangulation=True,
-        skip_ste100=True,
-    ),
-}
+DEFAULT_ARMS: dict[str, EvalArm] = PHYSICS_EVAL_ARMS
+DEFAULT_SWEEP_ARMS: tuple[str, ...] = PHYSICS_DEFAULT_SWEEP_ARMS
 
-DEFAULT_SWEEP_ARMS: tuple[str, ...] = (
-    "baseline_single",
-    "vpi_standard",
-    "vpi_mcts",
-    "vpi_beam",
-    "vpi_halving",
-)
+GraderFn = Callable[..., Awaitable[GradeOutcome]]
 
 
-def get_eval_arm(name: str) -> EvalArm:
-    """Return a copy of a built-in EvalArm by name, or raise KeyError."""
-    if name not in DEFAULT_ARMS:
-        valid = ", ".join(sorted(DEFAULT_ARMS))
+def get_eval_arm(
+    name: str,
+    *,
+    arms: dict[str, EvalArm] | None = None,
+) -> EvalArm:
+    """Return a copy of an EvalArm by name, or raise KeyError."""
+    registry = arms if arms is not None else DEFAULT_ARMS
+    if name not in registry:
+        valid = ", ".join(sorted(registry))
         raise KeyError(f"Unknown eval arm '{name}'. Available arms: {valid}")
-    return DEFAULT_ARMS[name].model_copy(deep=True)
+    return registry[name].model_copy(deep=True)
 
 
-def list_eval_arms(names: list[str] | None = None) -> list[EvalArm]:
+def list_eval_arms(
+    names: list[str] | None = None,
+    *,
+    arms: dict[str, EvalArm] | None = None,
+) -> list[EvalArm]:
     """Return requested EvalArms in order (or DEFAULT_SWEEP_ARMS when `names` is None)."""
-    selected = list(dict.fromkeys(DEFAULT_SWEEP_ARMS if names is None else names))
-    return [get_eval_arm(n) for n in selected]
+    registry = arms if arms is not None else DEFAULT_ARMS
+    default_names = tuple(registry.keys()) if arms is not None else DEFAULT_SWEEP_ARMS
+    selected = list(dict.fromkeys(default_names if names is None else names))
+    return [get_eval_arm(n, arms=registry) for n in selected]
 
 
 async def _empty_arxiv_fetcher(_problem: str, _max_results: int) -> list[ArxivPaper]:
@@ -280,8 +110,10 @@ async def run_vpi_arm(
     max_usd_budget: float | None = None,
     allow_arxiv: bool = False,
     timeout_seconds: float = 5.0,
+    domain_plugin: DomainPlugin | None = None,
+    grader: GraderFn | None = None,
 ) -> EvalRunResult:
-    """Execute one full VPI DeliberationSession on `case` under `arm` and grade independently."""
+    """Execute one full DeliberationSession on `case` under `arm` and grade independently."""
     t0 = time.perf_counter()
     session = DeliberationSession(
         problem=case.full_problem_prompt(),
@@ -307,10 +139,12 @@ async def run_vpi_arm(
         max_usd_budget=max_usd_budget,
         arxiv_fetcher=(None if allow_arxiv else _empty_arxiv_fetcher),
         verification_timeout_seconds=timeout_seconds,
+        domain_plugin=domain_plugin,
     )
 
     is_live = session.llm.is_live_provider
     eff_model = llm_config.effective_model()
+    grade_fn = grader or grade_submission_async
 
     try:
         await session.run_all()
@@ -318,7 +152,7 @@ async def run_vpi_arm(
         submission, internal_verified, winner_id, winner_score, trust_level = extract_vpi_submission(
             session
         )
-        outcome = await grade_submission_async(
+        outcome = await grade_fn(
             case,
             submission,
             timeout_seconds=timeout_seconds,
@@ -441,6 +275,9 @@ async def run_evaluation(
     max_usd_budget: float | None = None,
     allow_arxiv: bool = False,
     timeout_seconds: float = 5.0,
+    domain_plugin: DomainPlugin | None = None,
+    grader: GraderFn | None = None,
+    verifier: Callable[..., Awaitable[Any]] | None = None,
 ) -> EvalReport:
     """Execute all (case, arm) pairs sequentially and return a complete EvalReport."""
     runs: list[EvalRunResult] = []
@@ -455,6 +292,8 @@ async def run_evaluation(
                     llm_config=llm_config,
                     max_usd_budget=max_usd_budget,
                     timeout_seconds=timeout_seconds,
+                    grader=grader,
+                    verifier=verifier,
                 )
             else:
                 result = await run_vpi_arm(
@@ -464,6 +303,8 @@ async def run_evaluation(
                     max_usd_budget=max_usd_budget,
                     allow_arxiv=allow_arxiv,
                     timeout_seconds=timeout_seconds,
+                    domain_plugin=domain_plugin,
+                    grader=grader,
                 )
             runs.append(result)
             runs_by_arm[arm.name].append(result)

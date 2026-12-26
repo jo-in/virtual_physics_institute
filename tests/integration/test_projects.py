@@ -135,19 +135,34 @@ def test_migration_backfills_existing_sessions(tmp_path: Path) -> None:
         add_session("custom", "A custom problem sent with the qcd key", preset["key"])
         add_session("other", "Something else", "some_other_key")
 
-        migration = (MIGRATIONS_DIR / "007_projects.sql").read_text(encoding="utf-8")
-        for stmt in _split_sql_statements(migration):
-            conn.execute(stmt)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vpi_schema_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        for path in before:
+            conn.execute(
+                "INSERT INTO vpi_schema_migrations (version, applied_at) VALUES (?, 't')",
+                (path.stem,),
+            )
         conn.commit()
-
-        rows = dict(conn.execute("SELECT session_id, project_id FROM vpi_sessions").fetchall())
-        assert rows == {"matches": preset["key"], "custom": "legacy", "other": "legacy"}
-        legacy = conn.execute(
-            "SELECT title, is_default FROM vpi_projects WHERE project_id = 'legacy'"
-        ).fetchone()
-        assert legacy == ("Unassigned Sessions", 0)
     finally:
         conn.close()
+
+    store = PersistenceStore(f"sqlite:///{db_path}")
+    try:
+        with store.connection() as conn2:
+            rows = dict(conn2.execute("SELECT session_id, project_id FROM vpi_sessions").fetchall())
+            assert rows == {"matches": preset["key"], "custom": "legacy", "other": "legacy"}
+            legacy = conn2.execute(
+                "SELECT title, is_default FROM vpi_projects WHERE project_id = 'legacy'"
+            ).fetchone()
+            assert tuple(legacy) == ("Unassigned Sessions", 0)
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio

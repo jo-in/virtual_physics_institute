@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import logging
 import math
-import os
+
+from .core.env import get_env
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ DEFAULT_MAX_USD_BUDGET = 100.0
 
 
 def _positive_int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
+    raw = get_env(name, "").strip()
     if not raw:
         return default
     try:
@@ -34,7 +35,7 @@ def _positive_int_env(name: str, default: int) -> int:
 
 
 def _positive_float_env(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
+    raw = get_env(name, "").strip()
     if not raw:
         return default
     try:

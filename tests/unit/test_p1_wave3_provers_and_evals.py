@@ -213,12 +213,14 @@ def test_p1_34_sandbox_service_token_file_fail_fast_timeout_and_exclude_code(
     assert req.timeout_seconds == 180.0
 
     # /v1/verify omits "code" from JSON response
+    from sandbox_service.registry import SandboxVerifierRegistry
+
     monkeypatch.setattr(sandbox_server, "_AUTH_TOKEN", None)
     monkeypatch.setattr(sandbox_server, "_DRAINING", False)
-    monkeypatch.setattr(
-        sandbox_server,
-        "run_sympy_check",
-        lambda code, **_kw: ProverCheckResult(
+    reg = SandboxVerifierRegistry()
+    reg.register_verifier(
+        "sympy",
+        lambda code, *, timeout_seconds, require_assertion=False: ProverCheckResult(
             prover="sympy",
             engine_used="sympy-ast-subprocess",
             code=code,
@@ -227,8 +229,9 @@ def test_p1_34_sandbox_service_token_file_fail_fast_timeout_and_exclude_code(
             stderr="",
             duration_ms=1.0,
         ),
+        lambda: {"available": True},
     )
-    client = TestClient(sandbox_server.create_app())
+    client = TestClient(sandbox_server.create_app(registry=reg))
     resp = client.post("/v1/verify", json={"prover": "sympy", "code": "assert 1 == 1"})
     assert resp.status_code == 200
     body = resp.json()

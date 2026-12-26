@@ -1,0 +1,3 @@
+katex 0.19.1 (MIT), vendored from https://registry.npmjs.org/katex/-/katex-0.19.1.tgz
+npm integrity: sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==
+Only woff2 fonts are shipped; katex.min.css lists woff/ttf fallbacks that no supported browser requests.

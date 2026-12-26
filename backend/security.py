@@ -18,7 +18,6 @@ import hmac
 import ipaddress
 import json
 import logging
-import os
 import socket
 import threading
 import time
@@ -34,12 +33,28 @@ from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .core.env import get_env
+
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "vpi_session"
+_COOKIE_NAMESPACE = "vpi"
 _LOOPBACK_NAMES = {"localhost"}
 _INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def configure_cookie_prefix(prefix: str) -> None:
+    """Configure runtime cookie and rate-limit namespace prefix (default ``'vpi'``)."""
+    global _COOKIE_NAMESPACE, SESSION_COOKIE_NAME
+    clean = (prefix or "vpi").strip().rstrip("_:")
+    _COOKIE_NAMESPACE = clean or "vpi"
+    SESSION_COOKIE_NAME = f"{_COOKIE_NAMESPACE}_session"
+
+
+def get_session_cookie_name() -> str:
+    """Return the active opaque session cookie name."""
+    return SESSION_COOKIE_NAME
 
 
 class UnsafeEndpointError(ValueError):
@@ -52,13 +67,13 @@ class UnsafeEndpointError(ValueError):
 
 
 def _allowed_hosts() -> set[str]:
-    raw = os.environ.get("VPI_ALLOWED_LLM_HOSTS", "")
+    raw = get_env("ALLOWED_LLM_HOSTS", "")
     return {h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip()}
 
 
 def configured_ollama_base_url() -> str:
-    """Return operator-configured Ollama base URL from `VPI_OLLAMA_BASE_URL`, if set."""
-    return os.environ.get("VPI_OLLAMA_BASE_URL", "").strip().rstrip("/")
+    """Return operator-configured Ollama base URL from `ASC_OLLAMA_BASE_URL` / `VPI_OLLAMA_BASE_URL`, if set."""
+    return get_env("OLLAMA_BASE_URL", "").strip().rstrip("/")
 
 
 def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -112,7 +127,7 @@ def _ollama_loopback_allowed(parts: SplitResult, host: str) -> bool:
             )
         except ValueError:
             return False
-    if auth_is_configured() or os.environ.get("VPI_ENV", "").strip().lower() == "production":
+    if auth_is_configured() or get_env("ENV", "").strip().lower() == "production":
         return False
     # Local unauthenticated development mode: permit only the default Ollama port (11434).
     return _effective_port(parts) == 11434
@@ -227,7 +242,7 @@ class Principal:
 
 
 def _configured_token() -> str:
-    return os.environ.get("VPI_API_TOKEN", "")
+    return get_env("API_TOKEN", "")
 
 
 def _parse_role(raw_role: object) -> Literal["user", "admin"]:
@@ -236,7 +251,7 @@ def _parse_role(raw_role: object) -> Literal["user", "admin"]:
 
 def _configured_multi_tokens() -> list[tuple[str, Principal]]:
     """Parse `VPI_API_TOKENS` (JSON mapping/list or CSV `user_id:token[:role]`)."""
-    raw = os.environ.get("VPI_API_TOKENS", "").strip()
+    raw = get_env("API_TOKENS", "").strip()
     if not raw:
         return []
     entries: list[tuple[str, Principal]] = []
@@ -286,7 +301,7 @@ def _configured_multi_tokens() -> list[tuple[str, Principal]]:
 
 def oidc_enabled() -> bool:
     """True when `VPI_OIDC_ISSUER` is set; this also switches off the loopback development bypass."""
-    return bool(os.environ.get("VPI_OIDC_ISSUER", "").strip())
+    return bool(get_env("OIDC_ISSUER", "").strip())
 
 
 def auth_is_configured() -> bool:
@@ -341,8 +356,8 @@ def set_session_lookup(lookup: SessionLookup | None) -> None:
 
 
 async def resolve_session_principal(request: Request) -> Principal | None:
-    """Resolve the `vpi_session` cookie to a `Principal` via the installed lookup, if any."""
-    raw = request.cookies.get(SESSION_COOKIE_NAME, "")
+    """Resolve the active session cookie to a `Principal` via the installed lookup, if any."""
+    raw = request.cookies.get(get_session_cookie_name(), "")
     if not raw or _session_lookup is None:
         return None
     return await _session_lookup(raw)
@@ -488,7 +503,7 @@ class RedisRateLimitBackend:
     """Atomic Redis Lua sliding-window rate limiter shared across API replicas."""
 
     def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
-        self._url = (redis_url or "").strip() or os.environ.get("VPI_REDIS_URL", "").strip()
+        self._url = (redis_url or "").strip() or get_env("REDIS_URL", "").strip()
         self._client = client
         self._script: Any | None = None
         self._check_script: Any | None = None
@@ -541,7 +556,7 @@ class RedisRateLimitBackend:
         window_seconds: float,
         max_events: int,
     ) -> bool:
-        redis_key = f"vpi:ratelimit:{namespace}:{key}"
+        redis_key = f"{_COOKIE_NAMESPACE}:ratelimit:{namespace}:{key}"
         script = self._get_check_script()
         allowed = script(
             keys=[redis_key],
@@ -560,7 +575,7 @@ class RedisRateLimitBackend:
         with self._lock:
             self._seq += 1
             seq = self._seq
-        redis_key = f"vpi:ratelimit:{namespace}:{key}"
+        redis_key = f"{_COOKIE_NAMESPACE}:ratelimit:{namespace}:{key}"
         member = f"{now:.6f}:{self._instance_id}:{seq}"
         script = self._get_script()
         allowed = script(
@@ -608,7 +623,7 @@ class SlidingWindowRateLimiter:
 
     def _fails_closed(self) -> bool:
         """`VPI_RATE_LIMIT_FAIL_MODE=closed|open` overrides the per-limiter default."""
-        mode = os.environ.get("VPI_RATE_LIMIT_FAIL_MODE", "").strip().lower()
+        mode = get_env("RATE_LIMIT_FAIL_MODE", "").strip().lower()
         if mode == "closed":
             return True
         if mode == "open":
@@ -618,7 +633,7 @@ class SlidingWindowRateLimiter:
     def _active_backend(self) -> RateLimitBackend | None:
         if self._backend is not None:
             return self._backend
-        url = os.environ.get("VPI_REDIS_URL", "").strip()
+        url = get_env("REDIS_URL", "").strip()
         if not url:
             return None
         if self._auto_redis_backend is None or self._auto_redis_url != url:
@@ -765,7 +780,7 @@ class SlidingWindowRateLimiter:
 
 def _sessions_per_minute() -> int:
     try:
-        return max(1, int(os.environ.get("VPI_SESSIONS_PER_MINUTE", "10")))
+        return max(1, int(get_env("SESSIONS_PER_MINUTE", "10")))
     except ValueError:
         return 10
 
@@ -778,7 +793,7 @@ SESSION_CREATION_LIMITER = SlidingWindowRateLimiter(
 
 def _bearer_auth_failures_per_minute() -> int:
     try:
-        return max(1, int(os.environ.get("VPI_BEARER_AUTH_FAILURES_PER_MINUTE", "20")))
+        return max(1, int(get_env("BEARER_AUTH_FAILURES_PER_MINUTE", "20")))
     except ValueError:
         return 20
 
@@ -792,22 +807,22 @@ BEARER_AUTH_FAILURE_LIMITER = SlidingWindowRateLimiter(
 
 def docs_enabled() -> bool:
     """Return whether Swagger/ReDoc/OpenAPI endpoints should be served."""
-    raw = os.environ.get("VPI_ENABLE_DOCS", "").strip().lower()
+    raw = get_env("ENABLE_DOCS", "").strip().lower()
     if raw in {"1", "true", "yes"}:
         return True
     if raw in {"0", "false", "no"}:
         return False
-    return os.environ.get("VPI_ENV", "").strip().lower() != "production"
+    return get_env("ENV", "").strip().lower() != "production"
 
 
 def trust_proxy_headers() -> bool:
     """Return True only when X-Forwarded-For / X-Real-IP headers from a trusted proxy may be used."""
-    return os.environ.get("VPI_TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes"}
+    return get_env("TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes"}
 
 
 def configured_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     """Parse optional comma-separated trusted proxy IPs/CIDRs from `VPI_TRUSTED_PROXIES`."""
-    raw = os.environ.get("VPI_TRUSTED_PROXIES", "").strip()
+    raw = get_env("TRUSTED_PROXIES", "").strip()
     if not raw:
         return []
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
@@ -824,7 +839,7 @@ def configured_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6N
 
 def is_trusted_proxy_peer(peer_host: str) -> bool:
     """True when `peer_host` is an allowed reverse proxy (CIDR allowlist if set, else VPI_TRUST_PROXY_HEADERS)."""
-    if os.environ.get("VPI_TRUSTED_PROXIES", "").strip():
+    if get_env("TRUSTED_PROXIES", "").strip():
         nets = configured_trusted_proxies()
         if not nets:
             return False
@@ -897,7 +912,7 @@ def extract_client_ip(request: Request) -> str:
 
 def cookie_secure_flag(request_scheme: str) -> bool:
     """Return Cookie `Secure` attribute based on VPI_COOKIE_SECURE (`auto|true|false`)."""
-    mode = os.environ.get("VPI_COOKIE_SECURE", "auto").strip().lower()
+    mode = get_env("COOKIE_SECURE", "auto").strip().lower()
     if mode in {"true", "1", "yes"}:
         return True
     if mode in {"false", "0", "no"}:
@@ -908,7 +923,7 @@ def cookie_secure_flag(request_scheme: str) -> bool:
 def should_send_hsts(request_scheme: str) -> bool:
     """Emit HSTS when served over HTTPS or when VPI_COOKIE_SECURE=true behind a TLS proxy."""
     return request_scheme.lower() == "https" or (
-        os.environ.get("VPI_COOKIE_SECURE", "auto").strip().lower() in {"true", "1", "yes"}
+        get_env("COOKIE_SECURE", "auto").strip().lower() in {"true", "1", "yes"}
     )
 
 
@@ -1001,7 +1016,7 @@ _LOCAL_TRUSTED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 def configured_allowed_hosts() -> list[str]:
     """Return operator-configured allowed Host values from `VPI_ALLOWED_HOSTS` (comma-separated)."""
-    raw = os.environ.get("VPI_ALLOWED_HOSTS", "").strip()
+    raw = get_env("ALLOWED_HOSTS", "").strip()
     if not raw:
         return []
     entries: list[str] = []
@@ -1070,7 +1085,7 @@ class TrustedHostGuardMiddleware:
             await self.app(scope, receive, send)
             return
 
-        raw_allowed = os.environ.get("VPI_ALLOWED_HOSTS", "").strip()
+        raw_allowed = get_env("ALLOWED_HOSTS", "").strip()
         configured = configured_allowed_hosts()
         if raw_allowed:
             # Fail closed if operator configured VPI_ALLOWED_HOSTS with no parseable entries.
@@ -1118,7 +1133,7 @@ DEFAULT_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 
 
 def configured_max_request_body_bytes() -> int:
-    raw = os.environ.get("VPI_MAX_REQUEST_BODY_BYTES", "").strip()
+    raw = get_env("MAX_REQUEST_BODY_BYTES", "").strip()
     if not raw:
         return DEFAULT_MAX_REQUEST_BODY_BYTES
     try:

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vibe-bio"
+version = "0.1.0"
+description = "Virtual Institute of Bio Engineering (VIBE) domain plugin scaffold for Agentic Science"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "agentic-science-core>=0.1.0,<0.2.0",
+    "agentic-science-sandbox>=0.1.0,<0.2.0",
+]
+
+[project.entry-points."agentic_science.domains"]
+vibe = "vibe_bio.plugin:VibeDomainPlugin"
+
+[project.scripts]
+vibe-server = "vibe_bio.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vibe_bio"]

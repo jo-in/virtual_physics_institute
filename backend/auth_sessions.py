@@ -16,12 +16,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import os
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+from .core.env import get_env
 from .persistence import PersistenceStore
 from .security import Principal
 
@@ -40,7 +40,7 @@ def hash_secret(raw: str) -> str:
 
 
 def _float_env(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
+    raw = get_env(name, "").strip()
     if not raw:
         return default
     try:

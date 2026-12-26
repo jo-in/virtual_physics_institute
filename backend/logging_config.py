@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import sys
 import uuid
@@ -16,6 +15,8 @@ from typing import Any
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .core.env import get_env
 
 request_id_var: ContextVar[str | None] = ContextVar("vpi_request_id", default=None)
 session_id_var: ContextVar[str | None] = ContextVar("vpi_session_id", default=None)
@@ -190,16 +191,16 @@ class TextLogFormatter(logging.Formatter):
 
 
 def _resolved_log_format() -> str:
-    raw = os.environ.get("VPI_LOG_FORMAT", "").strip().lower()
+    raw = get_env("LOG_FORMAT", "").strip().lower()
     if raw in {"json", "text"}:
         return raw
-    if os.environ.get("VPI_ENV", "").strip().lower() == "production":
+    if get_env("ENV", "").strip().lower() == "production":
         return "json"
     return "text"
 
 
 def _resolved_log_level() -> int:
-    raw = os.environ.get("VPI_LOG_LEVEL", "INFO").strip().upper()
+    raw = get_env("LOG_LEVEL", "INFO").strip().upper()
     level = getattr(logging, raw, None)
     return level if isinstance(level, int) else logging.INFO
 

@@ -2,36 +2,8 @@
 
 from __future__ import annotations
 
-from .provers.cadabra_prover import (
-    _FORBIDDEN_CDB_PATTERNS,
-    _clean_idx_name,
-    _parse_tensor_atom,
-    _parse_tensor_poly,
-    _resolve_cadabra_binary,
-    _transpile_cadabra_to_python,
-    run_cadabra_verification,
-    validate_cadabra_code,
-)
-from .provers.lean4_prover import (
-    _GREEK_TO_ASCII,
-    _LEAN_ALLOWED_IMPORT,
-    _LEAN_CHEAT_TOKENS,
-    _lean_expr_to_sympy,
-    _resolve_lean4_binary,
-    _strip_lean_comments,
-    _transpile_lean4_theorems_to_sympy_kernel,
-    run_lean4_verification,
-    validate_lean4_code,
-)
-from .provers.remote_client import (
-    check_remote_sandbox_health,
-    close_remote_sandbox_client,
-    fetch_remote_toolchains,
-    run_remote_verification,
-)
-from .provers.sandbox import (
+from agentic_science_sandbox.sandbox import (
     _CONTAINER_TMPFS_SPEC,
-    _NATIVE_CADABRA_MEMORY_BYTES,
     _NATIVE_ENV_PASSTHROUGH,
     _NATIVE_FSIZE_BYTES,
     _NATIVE_LAUNCHER,
@@ -61,6 +33,35 @@ from .provers.sandbox import (
     get_verifier_url,
     validate_verification_ast,
     validate_verifier_settings,
+)
+from agentic_science_sandbox.sandbox import _NATIVE_VERIFIER_MEMORY_BYTES as _NATIVE_CADABRA_MEMORY_BYTES
+
+from .provers.cadabra_prover import (
+    _FORBIDDEN_CDB_PATTERNS,
+    _clean_idx_name,
+    _parse_tensor_atom,
+    _parse_tensor_poly,
+    _resolve_cadabra_binary,
+    _transpile_cadabra_to_python,
+    run_cadabra_verification,
+    validate_cadabra_code,
+)
+from .provers.lean4_prover import (
+    _GREEK_TO_ASCII,
+    _LEAN_ALLOWED_IMPORT,
+    _LEAN_CHEAT_TOKENS,
+    _lean_expr_to_sympy,
+    _resolve_lean4_binary,
+    _strip_lean_comments,
+    _transpile_lean4_theorems_to_sympy_kernel,
+    run_lean4_verification,
+    validate_lean4_code,
+)
+from .provers.remote_client import (
+    check_remote_sandbox_health,
+    close_remote_sandbox_client,
+    fetch_remote_toolchains,
+    run_remote_verification,
 )
 from .provers.suite import (
     DEFAULT_MAX_CONCURRENT_VERIFICATIONS,

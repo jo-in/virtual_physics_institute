@@ -263,3 +263,15 @@ stateDiagram-v2
 | `sandbox_service/`, `Dockerfile`, `Dockerfile.sandbox`, `docker-compose.yml`, `nginx.conf` | Standalone `vpi-sandbox` Starlette verifier service (UTF-8 surrogate validation, leak-proof concurrency slots, auth-token output scrubbing, optional `VPI_SANDBOX_UNLINK_TOKEN_FILE`), production multi-stage non-root app image, hardened rootless UBI9 sandbox image (checksum-verified `elan` in `full` target), NGINX reverse proxy with unbuffered SSE streaming, and Compose stack (`postgres`, `vpi-app` with `VPI_TRUSTED_PROXIES`, `nginx`, `vpi-sandbox`). Kubernetes/OpenShift reference manifests are in `docs/KUBERNETES.md`. |
 | `static/` & `static/js/` | Zero-build ES modules (`main.js`, `state.js`, `api.js`, `sse.js`, `map.js`, `chalkboard.js`, `mcts.js`, `report.js`), vendored KaTeX, compact horizontal 6-phase workflow stepper (Phase 0–5), Project Setup & Launch Console search-mode + Advanced Physics Engine controls, 5-zone SVG spatial floorplan, Chalkboard trust/spec/triangulation/lemma-DAG panels, Compute Lab REPL console, arXiv Library URL pinning & LaTeX equation drawer, MCTS checkpoint tree, and Dual-Format Publication viewer. |
 | `tests/unit/`, `tests/integration/` | Unit/static tests (`unit`, `static`) and integration/E2E tests (`integration`, `e2e`) covering quotas across restarts/forks, SQLite/PostgreSQL migrations & pooling, auth/RBAC, SSRF/sandbox containment, SSE replay/backpressure, observability, and STE-100 bounds. |
+
+
+## Workspace Package Architecture (`agentic-science-*`)
+
+The repository is structured as a `uv` workspace (`[tool.uv.workspace] members = ["packages/*"]`) separating three layers:
+
+1. **`agentic-science-sandbox`** (`packages/agentic-science-sandbox/`): Minimal zero-egress AST/subprocess/container verification runtime (`pydantic`, `starlette`, `uvicorn` only; zero HTTP clients, FastAPI, dotenv, or domain compute libraries). Exposes `asc-sandbox` and `SandboxVerifierRegistry` (`agentic_science.sandbox_verifiers` entry points).
+2. **`agentic-science-core`** (`packages/agentic-science-core/`): Domain-agnostic multi-agent deliberation engine, 6-phase + MCTS/Beam/Halving orchestrator, SQLite/PostgreSQL persistence with `table_prefix`, fail-closed `SafetyPolicyGate`, bundled SQL migrations and manifest-driven `static/` UI (via `importlib.resources`). Exposes `asc-server` and `load_domain_plugin()` (`agentic_science.domains` entry points).
+3. **Domain Plugins**:
+   - **`vpi-physics`** (`packages/vpi-physics/`): Theoretical/observational physics plugin (`SymPy`, `Cadabra2`, `Lean 4`, arXiv/LaTeX extraction, `domain_physics.js`, `vpi-server`).
+   - **`vibe-bio`** (`packages/vibe-bio/`): Virtual Institute of Bio Engineering scaffold (`BiosafetyPolicyGate`, `vibe-server`).
+   - **`vci-chemistry`** (`packages/vci-chemistry/`): Virtual Chemistry Institute scaffold (`ChemSafetyPolicyGate`, `vci-server`).

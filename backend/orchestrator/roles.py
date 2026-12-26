@@ -24,11 +24,17 @@ ROLE_FALLBACKS: Mapping[ResearcherRole, tuple[ResearcherRole, ...]] = {
 }
 
 
-def role_candidates(profiles: Iterable[AgentProfile], role: ResearcherRole) -> list[str]:
+def role_candidates(
+    profiles: Iterable[AgentProfile],
+    role: ResearcherRole,
+    *,
+    fallbacks: Mapping[str, tuple[str, ...]] | None = None,
+) -> list[str]:
     """Return agent ids best-suited for `role`: exact holders first, then fallback roles in order."""
     plist = list(profiles)
+    fallback_map = fallbacks if fallbacks is not None else ROLE_FALLBACKS
     ordered: list[str] = []
-    for r in (role, *ROLE_FALLBACKS.get(role, ())):
+    for r in (role, *fallback_map.get(role, ())):
         for prof in plist:
             if prof.role == r and prof.agent_id not in ordered:
                 ordered.append(prof.agent_id)

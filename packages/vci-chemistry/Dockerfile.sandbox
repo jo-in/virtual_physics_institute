@@ -1,0 +1,18 @@
+# Scaffold hardened sandbox image for VCI (Virtual Chemistry Institute).
+# Layers chemistry compute libraries (rdkit / scipy) on top of asc-sandbox-base.
+ARG BASE_IMAGE=asc-sandbox-base:latest
+FROM ${BASE_IMAGE}
+
+USER 0
+# Future VCI compute dependencies (uncomment when implementing VCI verifiers):
+# RUN uv pip install --python /app/.venv/bin/python rdkit scipy
+
+ENV ASC_SANDBOX_PLUGIN=chemistry
+
+# Build-time security assertion: zero HTTP clients, FastAPI, or dotenv in sandbox image.
+RUN python -c "import importlib.util as u, sys; sys.exit(1 if u.find_spec('httpx') or u.find_spec('fastapi') or u.find_spec('dotenv') else 0)"
+
+USER 65532:65532
+WORKDIR /tmp
+EXPOSE 8091
+CMD ["asc-sandbox"]

@@ -21,6 +21,7 @@ import httpcore
 import httpx
 
 from .budget import BudgetGuard, BudgetRecord
+from .core.env import get_env
 from .metrics import record_llm_call, record_llm_fallback
 from .payloads import is_openai_strict_schema
 from .schemas import (
@@ -98,8 +99,8 @@ def _get_call_options() -> _CallOptions:
 
 
 def get_anthropic_max_tokens() -> int:
-    """Return configured default max_tokens for Anthropic calls (VPI_ANTHROPIC_MAX_TOKENS, default 16384)."""
-    raw = os.environ.get("VPI_ANTHROPIC_MAX_TOKENS", "")
+    """Return configured default max_tokens for Anthropic calls (ASC_ANTHROPIC_MAX_TOKENS / VPI_ANTHROPIC_MAX_TOKENS, default 16384)."""
+    raw = get_env("ANTHROPIC_MAX_TOKENS", "")
     if not raw.strip():
         return DEFAULT_ANTHROPIC_MAX_TOKENS
     try:
@@ -317,8 +318,8 @@ async def close_shared_http_client() -> None:
 
 
 def get_llm_max_retries() -> int:
-    """Return configured transient LLM retry count (VPI_LLM_MAX_RETRIES, default 2)."""
-    raw = os.environ.get("VPI_LLM_MAX_RETRIES", "")
+    """Return configured transient LLM retry count (ASC_LLM_MAX_RETRIES / VPI_LLM_MAX_RETRIES, default 2)."""
+    raw = get_env("LLM_MAX_RETRIES", "")
     if not raw.strip():
         return DEFAULT_LLM_MAX_RETRIES
     try:
@@ -328,8 +329,8 @@ def get_llm_max_retries() -> int:
 
 
 def get_llm_timeout_seconds() -> float:
-    """Return configured per-request LLM HTTP timeout in seconds (VPI_LLM_TIMEOUT_SECONDS, default 120.0, clamped 5..600)."""
-    raw = os.environ.get("VPI_LLM_TIMEOUT_SECONDS", "")
+    """Return configured per-request LLM HTTP timeout in seconds (ASC_LLM_TIMEOUT_SECONDS / VPI_LLM_TIMEOUT_SECONDS, default 120.0, clamped 5..600)."""
+    raw = get_env("LLM_TIMEOUT_SECONDS", "")
     if not raw.strip():
         return DEFAULT_LLM_TIMEOUT_SECONDS
     try:
@@ -573,23 +574,16 @@ _UNCLOSED_BLOCK_MARKER_RE = re.compile(r"<<<(?:END_)?BLOCK:")
 _JSON_OBJ_START_RE = re.compile(r'\{\s*"')
 _STEP_LATEX_BLOCK_RE = re.compile(r"^step_(\d+)_latex$", re.IGNORECASE)
 
-PROPOSAL_BLOCK_FIELDS: tuple[str, ...] = (
-    "core_ansatz_latex",
-    "sympy_code",
-    "cadabra_code",
-    "lean4_code",
+# Transitional compatibility re-exports (moved to PhysicsDomainPlugin.block_fields() in Phase 2).
+from .domains.physics.payloads import (  # noqa: E402, F401
+    BRIDGE_BLOCK_FIELDS,
+    CRITIQUE_BLOCK_FIELDS,
+    LEMMA_PROOF_BLOCK_FIELDS,
+    PROPOSAL_BLOCK_FIELDS,
+    REPAIR_BLOCK_FIELDS,
+    STE100_BLOCK_FIELDS,
+    TECHNICAL_PAPER_BLOCK_FIELDS,
 )
-REPAIR_BLOCK_FIELDS: tuple[str, ...] = (
-    "new_ansatz_latex",
-    "patched_sympy_code",
-    "patched_cadabra_code",
-    "patched_lean4_code",
-)
-TECHNICAL_PAPER_BLOCK_FIELDS: tuple[str, ...] = ("technical_paper_markdown",)
-STE100_BLOCK_FIELDS: tuple[str, ...] = ("ste100_markdown",)
-CRITIQUE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_fix_latex",)
-BRIDGE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_ansatz_latex",)
-LEMMA_PROOF_BLOCK_FIELDS: tuple[str, ...] = ("latex", "proof_latex", "sympy_code", "code")
 
 
 def format_delimited_block_instructions(

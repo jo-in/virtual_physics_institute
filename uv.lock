@@ -1,11 +1,82 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy'",
     "python_full_version >= '3.12' and python_full_version < '3.15'",
     "python_full_version < '3.12'",
+]
+
+[manifest]
+members = [
+    "agentic-science-core",
+    "agentic-science-sandbox",
+    "vci-chemistry",
+    "vibe-bio",
+    "virtual-physics-institute",
+    "vpi-physics",
+]
+
+[[package]]
+name = "agentic-science-core"
+version = "0.1.0"
+source = { editable = "packages/agentic-science-core" }
+dependencies = [
+    { name = "agentic-science-sandbox" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "python-dotenv" },
+    { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.optional-dependencies]
+metrics = [
+    { name = "prometheus-client" },
+]
+postgres = [
+    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg-pool" },
+]
+scale = [
+    { name = "arq" },
+    { name = "redis" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agentic-science-sandbox", editable = "packages/agentic-science-sandbox" },
+    { name = "arq", marker = "extra == 'scale'", specifier = ">=0.26.0" },
+    { name = "fastapi", specifier = ">=0.110.0" },
+    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "prometheus-client", marker = "extra == 'metrics'", specifier = ">=0.20.0" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.0" },
+    { name = "psycopg-pool", marker = "extra == 'postgres'", specifier = ">=3.2.0" },
+    { name = "pydantic", specifier = ">=2.6.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
+    { name = "python-dotenv", specifier = ">=1.2.1" },
+    { name = "redis", marker = "extra == 'scale'", specifier = ">=5.0.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.27.0" },
+]
+provides-extras = ["postgres", "metrics", "scale"]
+
+[[package]]
+name = "agentic-science-sandbox"
+version = "0.1.0"
+source = { editable = "packages/agentic-science-sandbox" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", specifier = ">=2.6.0" },
+    { name = "starlette", specifier = ">=0.36.0" },
+    { name = "uvicorn", specifier = ">=0.27.0" },
 ]
 
 [[package]]
@@ -181,7 +252,7 @@ name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
+    { name = "pycparser", marker = "(python_full_version < '3.15' and implementation_name != 'PyPy') or (implementation_name != 'PyPy' and platform_python_implementation != 'PyPy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
 wheels = [
@@ -837,7 +908,7 @@ name = "librt"
 version = "0.17.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mypy-extensions" },
+    { name = "mypy-extensions", marker = "python_full_version < '3.15' or platform_python_implementation != 'PyPy'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ed/82/9b31a8cd0fe33fde43132f43d2dab766976afc0d3d0763ea6082c4385b22/librt-0.17.0.tar.gz", hash = "sha256:fd18d1f708f78577556a7d76505048b9e3ad6ff61b8d9c91616a5a3f1e6c770b", size = 240190, upload-time = "2026-11-19T14:10:49.327Z" }
 wheels = [
@@ -1931,7 +2002,7 @@ resolution-markers = [
     "python_full_version < '3.12'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7a/97/5a3609c4f8d58b039179648e62dd220f89864f56f7357f5d4f45c29eb2cc/scipy-1.17.1.tar.gz", hash = "sha256:95d8e012d8cb8816c226aef832200b1d45109ed4464303e997c5b13122b297c0", size = 30573822, upload-time = "2026-02-23T00:26:24.851Z" }
 wheels = [
@@ -2007,7 +2078,7 @@ resolution-markers = [
     "python_full_version >= '3.12' and python_full_version < '3.15'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" } },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef08f35f9f2ac017a52cacd5081714d239ff1a442d458/scipy-1.18.1.tar.gz", hash = "sha256:52c4b7422442aba924d03ad4019852b08a92e64ea187b933135687bfe2747307", size = 30781235, upload-time = "2026-08-21T23:28:50.599Z" }
 wheels = [
@@ -2310,22 +2381,43 @@ wheels = [
 ]
 
 [[package]]
+name = "vci-chemistry"
+version = "0.1.0"
+source = { editable = "packages/vci-chemistry" }
+dependencies = [
+    { name = "agentic-science-core" },
+    { name = "agentic-science-sandbox" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agentic-science-core", editable = "packages/agentic-science-core" },
+    { name = "agentic-science-sandbox", editable = "packages/agentic-science-sandbox" },
+]
+
+[[package]]
+name = "vibe-bio"
+version = "0.1.0"
+source = { editable = "packages/vibe-bio" }
+dependencies = [
+    { name = "agentic-science-core" },
+    { name = "agentic-science-sandbox" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agentic-science-core", editable = "packages/agentic-science-core" },
+    { name = "agentic-science-sandbox", editable = "packages/agentic-science-sandbox" },
+]
+
+[[package]]
 name = "virtual-physics-institute"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "fastapi" },
-    { name = "httpx" },
-    { name = "mpmath" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pydantic" },
-    { name = "pyjwt", extra = ["crypto"] },
-    { name = "python-dotenv" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "sympy" },
-    { name = "uvicorn", extra = ["standard"] },
+    { name = "agentic-science-core" },
+    { name = "agentic-science-sandbox" },
+    { name = "vpi-physics" },
 ]
 
 [package.optional-dependencies]
@@ -2352,53 +2444,67 @@ scale = [
 
 [package.dev-dependencies]
 sandbox = [
+    { name = "agentic-science-sandbox" },
     { name = "mpmath" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pydantic" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "starlette" },
     { name = "sympy" },
-    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "agentic-science-core", editable = "packages/agentic-science-core" },
+    { name = "agentic-science-sandbox", editable = "packages/agentic-science-sandbox" },
     { name = "arq", marker = "extra == 'scale'", specifier = ">=0.26.0" },
     { name = "bandit", marker = "extra == 'dev'", specifier = ">=1.9.0" },
-    { name = "fastapi", specifier = ">=0.110.0" },
-    { name = "httpx", specifier = ">=0.27.0" },
-    { name = "mpmath", specifier = ">=1.3.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.5.0" },
-    { name = "numpy", specifier = ">=1.26.0" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = ">=2.10.0" },
     { name = "prometheus-client", marker = "extra == 'metrics'", specifier = ">=0.20.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.0" },
     { name = "psycopg-pool", marker = "extra == 'postgres'", specifier = ">=3.2.0" },
-    { name = "pydantic", specifier = ">=2.6.0" },
-    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6.0" },
-    { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "redis", marker = "extra == 'scale'", specifier = ">=5.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.17.0" },
-    { name = "scipy", specifier = ">=1.13.0" },
-    { name = "sympy", specifier = ">=1.12" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.27.0" },
+    { name = "vpi-physics", editable = "packages/vpi-physics" },
 ]
 provides-extras = ["postgres", "metrics", "scale", "dev"]
 
 [package.metadata.requires-dev]
 sandbox = [
+    { name = "agentic-science-sandbox", editable = "packages/agentic-science-sandbox" },
     { name = "mpmath", specifier = ">=1.3.0" },
     { name = "numpy", specifier = ">=1.26.0" },
-    { name = "pydantic", specifier = ">=2.6.0" },
     { name = "scipy", specifier = ">=1.13.0" },
-    { name = "starlette", specifier = ">=0.36.0" },
     { name = "sympy", specifier = ">=1.12" },
-    { name = "uvicorn", specifier = ">=0.27.0" },
+]
+
+[[package]]
+name = "vpi-physics"
+version = "0.1.0"
+source = { editable = "packages/vpi-physics" }
+dependencies = [
+    { name = "agentic-science-core" },
+    { name = "agentic-science-sandbox" },
+    { name = "mpmath" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "sympy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agentic-science-core", editable = "packages/agentic-science-core" },
+    { name = "agentic-science-sandbox", editable = "packages/agentic-science-sandbox" },
+    { name = "mpmath", specifier = ">=1.3.0" },
+    { name = "numpy", specifier = ">=1.26.0" },
+    { name = "scipy", specifier = ">=1.13.0" },
+    { name = "sympy", specifier = ">=1.12" },
 ]
 
 [[package]]

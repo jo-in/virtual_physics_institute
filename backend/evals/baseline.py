@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..budget import BudgetGuard, QuotaExhaustedError
@@ -100,9 +101,17 @@ async def run_single_model_baseline(
     *,
     max_usd_budget: float | None = None,
     timeout_seconds: float = 5.0,
+    system_prompt: str | None = None,
+    verifier: Callable[..., Awaitable[VerificationArtifact]] | None = None,
+    grader: Callable[..., Awaitable[Any]] | None = None,
+    strength_checker: Callable[[VerificationArtifact, str], VerificationArtifact] | None = None,
 ) -> EvalRunResult:
     """Execute a single-model baseline (1-shot, verify-repair, or budget-matched best-of-N)."""
     t0 = time.perf_counter()
+    eff_system_prompt = system_prompt or _BASELINE_SYSTEM_PROMPT
+    verify_fn = verifier or run_verification_suite_async
+    grade_fn = grader or grade_submission_async
+    strength_fn = strength_checker or apply_verification_strength
     num_candidates = max(1, int(arm.baseline_candidates))
     requested_max_calls = (
         int(arm.baseline_max_calls)
@@ -157,7 +166,7 @@ async def run_single_model_baseline(
             try:
                 call_res = await llm.call_agent_json_ex(
                     agent_id="baseline",
-                    agent_Role_prompt=_BASELINE_SYSTEM_PROMPT,
+                    agent_Role_prompt=eff_system_prompt,
                     phase="baseline_solve",
                     generation=cand_idx,
                     purpose=f"Single-Model Baseline ({arm.name}, candidate {cand_idx}/{effective_candidates})",
@@ -189,13 +198,13 @@ async def run_single_model_baseline(
             sympy_code = str(payload.get("sympy_code") or "")
             ansatz_latex = str(payload.get("core_ansatz_latex") or "")
 
-            verification = await run_verification_suite_async(
+            verification = await verify_fn(
                 sympy_code,
                 "",
                 "",
                 timeout_seconds=timeout_seconds,
             )
-            verification = apply_verification_strength(verification, ansatz_latex)
+            verification = strength_fn(verification, ansatz_latex)
 
             if (
                 verification.status == "FAILED"
@@ -217,7 +226,7 @@ async def run_single_model_baseline(
                     try:
                         patch_res = await llm.call_agent_json_ex(
                             agent_id="baseline",
-                            agent_Role_prompt=_BASELINE_SYSTEM_PROMPT,
+                            agent_Role_prompt=eff_system_prompt,
                             phase="baseline_repair",
                             generation=cand_idx,
                             purpose=f"Single-Model Baseline Self-Repair (Cand {cand_idx}, Attempt {attempt})",
@@ -245,7 +254,7 @@ async def run_single_model_baseline(
                         sympy_code = patched_code
                     if patch_data.get("new_ansatz_latex"):
                         ansatz_latex = str(patch_data["new_ansatz_latex"])
-                    verification = await run_verification_suite_async(
+                    verification = await verify_fn(
                         sympy_code,
                         "",
                         "",
@@ -253,7 +262,7 @@ async def run_single_model_baseline(
                         repair_attempts=attempt,
                         patched_by="baseline",
                     )
-                    verification = apply_verification_strength(verification, ansatz_latex)
+                    verification = strength_fn(verification, ansatz_latex)
 
             candidates.append((payload, ansatz_latex, sympy_code, verification))
             prior_summaries.append(
@@ -306,7 +315,7 @@ async def run_single_model_baseline(
             limiting_cases=[str(x) for x in (payload.get("limiting_cases") or [])],
             falsifiable_prediction=str(payload.get("falsifiable_prediction") or ""),
         )
-        outcome = await grade_submission_async(
+        outcome = await grade_fn(
             case,
             submission,
             timeout_seconds=timeout_seconds,

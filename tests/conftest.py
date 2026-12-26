@@ -26,6 +26,8 @@ import pytest
 
 # A developer's local .env must never influence test runs (set before `backend` is imported).
 os.environ["VPI_DISABLE_DOTENV"] = "1"
+os.environ.setdefault("ASC_DOMAIN", "physics")
+os.environ.setdefault("ASC_SANDBOX_PLUGIN", "physics")
 
 # Under pytest-xdist, give each worker its own isolated default SQLite database before `backend.app`
 # instantiates its module-level `PersistenceStore()`, preventing concurrent SQLite lock contention.
@@ -36,6 +38,7 @@ if _xdist_worker and not os.environ.get("VPI_DATABASE_URL") and not os.environ.g
     os.environ["VPI_DATABASE_URL"] = f"sqlite:///{_worker_dir}/vpi_sessions.db"
 
 from backend import verifier  # noqa: E402
+from backend.domains.physics.plugin import PhysicsDomainPlugin  # noqa: E402
 from backend.schemas import VerificationArtifact  # noqa: E402
 
 CATEGORIES = ("unit", "static", "integration", "e2e")
@@ -91,7 +94,9 @@ def _cache_orchestrator_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     if os.environ.get("VPI_TEST_REAL_VERIFY") == "1":
         return
     monkeypatch.setattr(
-        "backend.orchestrator.run_verification_suite", _cached(verifier.run_verification_suite)
+        PhysicsDomainPlugin,
+        "_verification_runner_override",
+        staticmethod(_cached(verifier.run_verification_suite)),
     )
 
 

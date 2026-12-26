@@ -1,0 +1,1203 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Virtual Physics Institute — Multi-Agent Deliberation World</title>
+  <script src="/static/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="/static/vendor/katex/katex.min.js"></script>
+  <script defer src="/static/vendor/katex/auto-render.min.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">.: Ψ :.</div>
+      <div>
+        <h1>Virtual Physics Institute</h1>
+        <p id="header-session-sub" class="subtitle">Loading project…</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="session-metrics">
+        <div class="metric-pill">
+          <span class="metric-label">Generation</span>
+          <strong id="metric-gen">—</strong>
+        </div>
+        <div class="metric-pill">
+          <span class="metric-label">Phase</span>
+          <strong id="metric-phase">Idle</strong>
+        </div>
+        <div class="metric-pill">
+          <span class="metric-label">Quota (B)</span>
+          <strong id="metric-quota">25 / agent</strong>
+        </div>
+        <div class="metric-pill">
+          <span class="metric-label">LLM Calls</span>
+          <strong id="metric-total-calls">0 / 150</strong>
+        </div>
+        <div class="metric-pill">
+          <span class="metric-label">Decorrelation</span>
+          <strong id="metric-decorrelation">Uniform (1 family)</strong>
+        </div>
+      </div>
+      <div class="topbar-divider" aria-hidden="true"></div>
+      <button id="projects-btn" type="button" class="theme-toggle-btn" data-open="projects"
+        title="Switch between projects or create a new one">
+        📁 Projects
+      </button>
+      <button id="help-btn" type="button" class="theme-toggle-btn" data-open="help"
+        title="Open Institute User Guide & Research Playbook">
+        📖 Help
+      </button>
+      <button id="theme-toggle" type="button" class="theme-toggle-btn" title="Switch Dark / Light theme">
+        ☀️ Light Mode
+      </button>
+      <button id="signout-btn" type="button" class="theme-toggle-btn hidden" title="Sign out">
+        Sign out
+      </button>
+    </div>
+  </header>
+
+  <nav class="phase-bar" id="phase-stepper" aria-label="Deliberation workflow progress">
+    <ol class="workflow-track">
+      <li class="phase-step" data-phase="spec_formalization">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">0</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+          <span class="phase-skip">–</span>
+        </span>
+        <span class="phase-label">Constraint Spec</span>
+      </li>
+      <li class="phase-step" data-phase="grounding_and_brainstorm">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">1</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+        </span>
+        <span class="phase-label">Brainstorm</span>
+      </li>
+      <li class="phase-step" data-phase="formalize_and_verify">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">2</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+        </span>
+        <span class="phase-label">Formalize &amp; Verify</span>
+      </li>
+      <li class="phase-step" data-phase="adversarial_debate">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">3</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+        </span>
+        <span class="phase-label">Adversarial Debate</span>
+      </li>
+      <li class="phase-step" data-phase="referee_gate_and_vote">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">4</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+        </span>
+        <span class="phase-label">Referee Gate &amp; Vote</span>
+      </li>
+      <li class="phase-step" data-phase="synthesize_and_publish">
+        <span class="phase-node" aria-hidden="true">
+          <span class="phase-num">5</span>
+          <span class="phase-check">✓</span>
+          <span class="phase-fail">!</span>
+        </span>
+        <span class="phase-label">Publish</span>
+      </li>
+    </ol>
+  </nav>
+
+  <!-- HOME BENTO TILE DASHBOARD -->
+  <main class="home-shell">
+    <section class="bento-grid" id="home-grid">
+      <!-- Row 1: Cols 1-2 (Launch Console), Col 3 (Map row-span-2), Col 4 (Seminar) -->
+      <button type="button" class="bento-tile tile-span-2" data-open="launch">
+        <div class="tile-head">
+          <span class="tile-icon">🚀</span>
+          <span class="tile-title">Launch Console</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-launch"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Configure run, launch &amp; step</div>
+        <div id="preview-launch" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile tile-row-2" data-open="map">
+        <div class="tile-head">
+          <span class="tile-icon">🗺️</span>
+          <span class="tile-title">Institute Spatial Map</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-map"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Live 5-room specialist map</div>
+        <div id="preview-map" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile" data-open="seminar">
+        <div class="tile-head">
+          <span class="tile-icon">⚖️</span>
+          <span class="tile-title">Seminar &amp; Rubric</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-seminar"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Live feed &amp; rubric rankings</div>
+        <div id="preview-seminar" class="tile-preview"></div>
+      </button>
+
+      <!-- Row 2: Col 1 (Team), Col 2 (Chalkboard), [Col 3 occupied by Map], Col 4 (arXiv Library) -->
+      <button type="button" class="bento-tile" data-open="team">
+        <div class="tile-head">
+          <span class="tile-icon">👥</span>
+          <span class="tile-title">Research Team &amp; Models</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-team"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Researchers, quotas &amp; models</div>
+        <div id="preview-team" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile" data-open="chalkboard">
+        <div class="tile-head">
+          <span class="tile-icon">∑</span>
+          <span class="tile-title">Chalkboard</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-chalkboard"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Proposals, LaTeX &amp; critiques</div>
+        <div id="preview-chalkboard" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile" data-open="library">
+        <div class="tile-head">
+          <span class="tile-icon">📚</span>
+          <span class="tile-title">arXiv Library</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-library"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Pinned papers &amp; constraints</div>
+        <div id="preview-library" class="tile-preview"></div>
+      </button>
+
+      <!-- Row 3: Col 1 (MCTS Tree), Col 2 (Compute Lab), Col 3 (Final Publication), Col 4 (Run History) -->
+      <button type="button" class="bento-tile" data-open="mcts">
+        <div class="tile-head">
+          <span class="tile-icon">🌳</span>
+          <span class="tile-title">MCTS Tree</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-mcts"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Checkpoints, rollouts &amp; forks</div>
+        <div id="preview-mcts" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile" data-open="lab">
+        <div class="tile-head">
+          <span class="tile-icon">⚙️</span>
+          <span class="tile-title">Compute Lab</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-lab"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Prover logs &amp; blackboard</div>
+        <div id="preview-lab" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile" data-open="report">
+        <div class="tile-head">
+          <span class="tile-icon">📄</span>
+          <span class="tile-title">Final Publication</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-report"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Plain English &amp; math paper</div>
+        <div id="preview-report" class="tile-preview"></div>
+      </button>
+
+      <button type="button" class="bento-tile" data-open="sessions">
+        <div class="tile-head">
+          <span class="tile-icon">💾</span>
+          <span class="tile-title">Run History</span>
+          <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-sessions"></span> ↗</span>
+        </div>
+        <div class="tile-sub">Browse &amp; resume past runs</div>
+        <div id="preview-sessions" class="tile-preview"></div>
+      </button>
+    </section>
+
+    <footer class="live-ticker">
+      <span class="ticker-dot"></span>
+      <span class="ticker-label">Live:</span>
+      <span id="live-ticker-text" class="ticker-text">Institute ready. Switch projects via 📁 Projects, or open Launch
+        Console to configure a run and start deliberating.</span>
+      <div class="ticker-actions">
+        <button id="ticker-resume-btn" type="button" class="btn btn-primary hidden"
+          style="padding:4px 10px;font-size:12px;">↻ Resume Run</button>
+        <button id="ticker-report-btn" type="button" class="btn btn-secondary hidden" data-open="report"
+          style="padding:4px 10px;font-size:12px;">Open Final Report →</button>
+        <button type="button" class="btn btn-ghost" data-open="seminar" style="padding:4px 10px;font-size:12px;">Open
+          Seminar →</button>
+      </div>
+    </footer>
+    <p class="global-disclaimer" role="note">ℹ AI can make mistakes. Automated physics derivations, critiques, and
+      reports may contain errors — verify all equations, citations, and code independently.</p>
+  </main>
+
+  <!-- FULL-SCREEN MODAL SHELL -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-shell">
+      <div class="modal-header">
+        <button id="modal-back-btn" type="button" class="btn btn-ghost">← Back to Home</button>
+        <div class="modal-title-group">
+          <div class="modal-crumb">Home / <span id="modal-crumb">View</span></div>
+          <h2 id="modal-title" class="modal-title">Panel</h2>
+        </div>
+        <div class="modal-nav">
+          <button id="modal-prev-btn" type="button" class="btn btn-ghost" title="Previous tile">‹</button>
+          <button id="modal-next-btn" type="button" class="btn btn-ghost" title="Next tile">›</button>
+          <span class="modal-esc-hint">Esc to close</span>
+          <button id="modal-close-btn" type="button" class="btn btn-ghost" title="Close modal">✕</button>
+        </div>
+      </div>
+
+      <div class="modal-body">
+        <!-- 0. PROJECTS MODAL -->
+        <section class="modal-panel" data-modal="projects">
+          <div class="sessions-toolbar">
+            <div>
+              <strong>Research Projects</strong>
+              <div class="subtitle">Each project is one hard problem tackled by the institute team. Every view except
+                Research Team &amp; Models shows the active project.</div>
+            </div>
+            <button id="btn-toggle-new-project" type="button" class="btn btn-secondary">➕ New Project</button>
+          </div>
+
+          <div id="new-project-drawer" class="project-drawer hidden">
+            <h4 style="margin:0 0 8px 0;font-size:13px;">Create a New Project</h4>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;">
+              <div style="grid-column:1/-1;">
+                <label for="new-project-title" style="font-size:11px;">Title</label>
+                <input type="text" id="new-project-title" maxlength="200"
+                  placeholder="e.g. Casimir Energy of a Compactified Dimension" style="width:100%;font-size:12px;" />
+              </div>
+              <div style="grid-column:1/-1;">
+                <label for="new-project-question" style="font-size:11px;">Core Question</label>
+                <textarea id="new-project-question" rows="3" maxlength="1500"
+                  placeholder="The hard problem the team must answer..." style="width:100%;font-size:12px;"></textarea>
+              </div>
+              <div>
+                <label for="new-project-boundary" style="font-size:11px;">Desired Boundary Conditions</label>
+                <textarea id="new-project-boundary" rows="3" maxlength="750" placeholder="Regimes, limits, domains..."
+                  style="width:100%;font-size:12px;"></textarea>
+              </div>
+              <div>
+                <label for="new-project-symmetries" style="font-size:11px;">Symmetries</label>
+                <textarea id="new-project-symmetries" rows="3" maxlength="750"
+                  placeholder="Gauge, Lorentz, discrete symmetries..." style="width:100%;font-size:12px;"></textarea>
+              </div>
+              <div>
+                <label for="new-project-constraints" style="font-size:11px;">Known Constraints</label>
+                <textarea id="new-project-constraints" rows="3" maxlength="750"
+                  placeholder="Results the answer must respect..." style="width:100%;font-size:12px;"></textarea>
+              </div>
+              <div>
+                <label for="new-project-search-mode" style="font-size:11px;">Default Search Strategy</label>
+                <select id="new-project-search-mode" style="width:100%;font-size:12px;">
+                  <option value="mcts" selected>UCT MCTS Tree</option>
+                  <option value="beam_search">Beam Search (Verifier-Guided)</option>
+                  <option value="sequential_halving">Sequential Halving (Successive Elimination)</option>
+                  <option value="standard">Linear Multi-Gen</option>
+                </select>
+              </div>
+              <div style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <span id="new-project-error" class="subtitle" role="alert" style="color:var(--failed);"></span>
+                <div class="row-inline" style="gap:6px;">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-new-project">Cancel</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-save-project">Create Project</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="projects-list" class="saved-sessions-list">
+            <p class="empty-hint">Loading projects...</p>
+          </div>
+        </section>
+
+        <!-- HELP & USER GUIDE MODAL -->
+        <section class="modal-panel" data-modal="help">
+          <div class="sessions-toolbar">
+            <div>
+              <strong>📖 Institute User Guide &amp; Advanced Research Playbook</strong>
+              <div class="subtitle">Complete reference for theoretical problem formulation, tri-prover verification,
+                model decorrelation, and pluggable search strategies (UCT MCTS, Beam Search, Sequential Halving).</div>
+            </div>
+          </div>
+          <div id="help-content-container" class="help-guide-container markdown-body">
+            <!-- 1. Overview & Core Philosophy -->
+            <div class="guide-card">
+              <h3>1. Overview &amp; Core Philosophy</h3>
+              <p>Standard multi-agent chat environments fail on frontier science problems due to
+                <strong>anchoring</strong> (copying the first proposed ansatz), <strong>rhetorical eloquence over
+                  mathematical truth</strong> (agreeing with fluent but algebraically flawed reasoning), and
+                <strong>context window degradation</strong> at scale.
+              </p>
+              <p>The Virtual Physics Institute solves these failure modes by combining:</p>
+              <ul>
+                <li><strong>Project as Top-Level Context:</strong> Every problem definition, derivation, chalkboard
+                  state, and saved run is scoped to a specific project.</li>
+                <li><strong>6-Phase Evolutionary State Machine (Phase 0–5):</strong> Replaces unstructured chat with
+                  structured, tool-gated deliberation phases, including an optional first-class Phase 0 Frozen
+                  Constraint Spec step before brainstorming.</li>
+                <li><strong>Isolated Multi-Model Brainstorming:</strong> Theorists propose initial models in parallel
+                  isolation to guarantee diversity.</li>
+                <li><strong>Tri-Prover Verification Suite (SymPy / SciPy / mpmath + Cadabra2 + Lean 4) &amp; Compute
+                    REPL:</strong> Equations and numerical checks execute in isolated sandboxes with exploratory REPL
+                  scratchpad turns and automated algebraic self-repair.</li>
+                <li><strong>Phase 0 Frozen Specs, Cross-Method Triangulation &amp; Verified Lemma DAGs:</strong>
+                  Mechanically score derivations against frozen physics specs, corroborate orthogonal methodologies
+                  (<code>TRIANGULATED_VERIFIED</code>), and decompose multi-stage proofs into verified lemma graphs.</li>
+                <li><strong>Deep arXiv LaTeX Extraction:</strong> Automatically parses labeled equations, conventions,
+                  and tables from pinned arXiv papers to ground Phases 0–2.</li>
+                <li><strong>Heterogeneous Model Decorrelation &amp; Role-Tiered Reasoning:</strong> Eliminates shared
+                  pretraining blind spots across research roles and concentrates frontier reasoning models on math,
+                  compute, and refereeing.</li>
+                <li><strong>Referee Gate &amp; Rubric Scoring:</strong> Mathematically disproven proposals are
+                  disqualified prior to anti-self peer review.</li>
+                <li><strong>Pluggable Search Strategies &amp; Checkpoint Forking:</strong> Explore solution spaces with
+                  UCT MCTS, Verifier-Guided Beam Search, Sequential Halving, or Linear Multi-Gen, plus manual branch
+                  forking.</li>
+                <li><strong>Dual-Format Final Publication:</strong> Produces an ASD-STE100 plain summary alongside a
+                  publication-grade LaTeX paper with executable code.</li>
+              </ul>
+            </div>
+
+            <!-- 2. The Research Team & Rooms -->
+            <div class="guide-card">
+              <h3>2. The Research Team &amp; Five Rooms</h3>
+              <p>The institute models five specialized research rooms. The six profiles provided out of the box are
+                <strong>default starter profiles</strong>—not a fixed roster. You can add custom profiles or remove
+                (soft-deactivate) existing ones in <strong>Research Team &amp; Models</strong> to suit your requirements
+                (keeping at least 2 active researchers including at least 1 non-referee author), and restore the starter
+                team anytime with one click.
+              </p>
+              <ul>
+                <li><strong>Dr. Emmy Noether (Formal Theorist) — Chalkboard Hall:</strong> Rigorous symmetries,
+                  conserved currents, Ward identities, gauge invariance, and asymptotic limits.</li>
+                <li><strong>Dr. Lev Landau (Computational Specialist) — Compute Lab:</strong> Asymptotic expansions,
+                  natural-unit dimensional checks, symbolic proofs, and lattice scaling.</li>
+                <li><strong>Dr. Vera Rubin (Phenomenologist) — arXiv Library:</strong> Observational grounding, arXiv
+                  literature comparison, PDG data, and cosmological/collider bounds.</li>
+                <li><strong>Dr. Wolfgang Pauli (Adversarial Referee) — Seminar Podium:</strong> Adversarial red-teaming,
+                  hidden assumptions, sign/prefactor errors, and no-go theorem audits.</li>
+                <li><strong>Maya Lin (PhD Scholar — Quantum Info &amp; Geometry) — Scholars' Commons:</strong> Wildcard
+                  scholar injecting holographic dualities, geometric shortcuts, and lateral ansätze.</li>
+                <li><strong>Leo Alvarez (PhD Scholar — Emergent &amp; Non-Perturbative) — Scholars' Commons:</strong>
+                  Repair scholar authoring symbolic patches for broken derivations and bridging debates.</li>
+              </ul>
+              <h4>How a Profile Shapes Research Activity</h4>
+              <ul>
+                <li><strong>Role Title &amp; Specialty:</strong> Injected directly into the agent's role prompt
+                  (<code>You are &lt;Name&gt;, &lt;Role Title&gt;. &lt;Specialty&gt;</code>), steering the physical
+                  regime, formalism, and ansätze proposed in Phase 1 and framing critiques, repairs, search expansions,
+                  ballots, and synthesis.</li>
+                <li><strong>Team Role (<code>role</code>):</strong> Routes phase-specific duties with automatic role
+                  fallbacks—non-referees author proposals &amp; search branches; <code>phenomenologist</code> leads
+                  arXiv grounding &amp; Part I (ASD-STE100) drafting; <code>computational</code> and
+                  <code>repair_scholar</code> drive symbolic verification &amp; self-repair; <code>referee</code> stays
+                  independent to audit proofs, red-team first, score search branches, &amp; sign off;
+                  <code>formal_theorist</code> leads multi-generation synthesis &amp; Part II (technical LaTeX paper).
+                </li>
+                <li><strong>PhD Roaming Scholar (<code>is_scholar</code>):</strong> Enables cross-stage wildcard
+                  interjections (lateral ansätze, algebraic rescue patches, <code>SYNTHESIS_IDEA</code> critiques, and
+                  cross-derivation bridges).</li>
+                <li><strong>Call Quotas &amp; Voting:</strong> Every active profile—starter or custom—receives an equal
+                  call quota B (or role-weighted allocation in <em>Compute-Heavy 80/20</em> mode) and casts
+                  independent, non-self Phase 4 rubric ballots.</li>
+              </ul>
+            </div>
+
+            <!-- 3. Team Management & Model Decorrelation -->
+            <div class="guide-card">
+              <h3>3. Team Management, Model Routing &amp; Decorrelation</h3>
+              <h4>Why Heterogeneous Model Decorrelation Matters</h4>
+              <p>When all agents run on the same LLM family (e.g. only GPT or only Claude), they share systemic training
+                biases and frequently approve each other's subtle mathematical mistakes.</p>
+              <p>Under <strong>Research Team &amp; Models</strong>, choose a decorrelation preset:</p>
+              <ul>
+                <li><strong>Frontier Decorrelated:</strong> Distributes Google Gemini, Anthropic Claude, OpenAI
+                  o-series, and DeepSeek across roles.</li>
+                <li><strong>Role-Tiered Reasoning (<code>reasoning_tiered</code>):</strong> Concentrates frontier
+                  high-effort reasoning models on mathematical derivation, compute, and adversarial referee roles while
+                  assigning fast models to summarization.</li>
+                <li><strong>Local Ollama Multi-Family:</strong> Distributes Qwen, DeepSeek-R1, Llama, and Mistral
+                  locally without external API dependencies.</li>
+                <li><strong>Custom Per-Agent Matrix:</strong> Manually configure provider (including
+                  <code>openai_compatible</code> proxies like OpenRouter, Groq, Together, Mistral, xAI, or
+                  vLLM/LiteLLM), base URL, model, and reasoning effort per researcher.
+                </li>
+              </ul>
+              <p><strong>Red-Teaming Best Practice:</strong> Ensure <strong>Dr. Wolfgang Pauli (Referee)</strong> is
+                assigned to a reasoning model family disjoint from the proposing theorists (indicated by
+                <code>Referee: Decorrelated</code> in header metrics).
+              </p>
+              <h4>Custom Researchers &amp; Soft Deactivation</h4>
+              <p>Click <strong>➕ Add Researcher</strong> to introduce custom specialists into the database. Clicking
+                <strong>✕</strong> on a card soft-deactivates the researcher while preserving historical citations.
+                Click <strong>🔄 Restore Default Team</strong> to reset the canonical 6-agent roster.
+              </p>
+            </div>
+
+            <!-- 4. Projects as Context & Problem Formulation -->
+            <div class="guide-card">
+              <h3>4. Projects as Context: Problem Formulation</h3>
+              <p>The <strong>Project</strong> is the top-level unit of work. Every screen—Launch Console, Spatial Map,
+                Chalkboard, MCTS Tree, Compute Lab, Seminar, Library, Final Publication, Run History, and Header
+                Metrics—is strictly scoped to the active project (while the research team remains global). Three
+                protected default demonstration scenarios are seeded out of the box (<code>qcd_k_string</code>,
+                <code>black_hole_page_curve</code>, and <code>qcd_vacuum_dark_energy</code>), alongside two deletable
+                <strong>Tier 2 Live Benchmark</strong> starter projects badged <code>Live LLM Only</code>
+                (<code>qcd_beta_2loop_caswell</code> and <code>holographic_rt_interval_cft2</code>) containing only the
+                problem statement and qualitative constraints—no bundled solution or simulated blueprint—so you can test
+                live LLM providers directly from the UI (switch the provider away from <em>Benchmark</em> before
+                launching).
+              </p>
+              <h4>Best Practices for Formulating Physics Problems</h4>
+              <ul>
+                <li><strong>Core Question:</strong> Specify the exact target observable, scaling behavior, or
+                  generalized extremization condition with dimensionless ratios.</li>
+                <li><strong>Desired Boundary Conditions:</strong> State asymptotic domains and limits (e.g. R →
+                  ∞, T → 0, N<sub>c</sub> → ∞).</li>
+                <li><strong>Symmetries:</strong> Enumerate exact and broken symmetries (SU(N<sub>c</sub>) gauge
+                  invariance, Z(N<sub>c</sub>) center symmetry, charge conjugation k ↔ N<sub>c</sub> − k,
+                  Lorentz invariance).</li>
+                <li><strong>Known Constraints &amp; No-Go Theorems:</strong> Specify known limits, positive-energy
+                  theorems, unitarity bounds, or lattice/experimental data points that the derivation must respect.</li>
+                <li><strong>Default Search Strategy:</strong> Choose a default strategy (<code>UCT MCTS Tree</code>,
+                  <code>Beam Search</code>, <code>Sequential Halving</code>, or <code>Linear Multi-Gen</code>) when
+                  creating a project, or update it inline from any project card.
+                </li>
+              </ul>
+              <p>Use the <strong>📁 Projects</strong> modal to switch between projects, create new ones, or permanently
+                delete custom projects (default seeded projects are protected; deleting opens an irrecoverable
+                confirmation dialog with an option to cascade-delete all dependent artifacts or preserve them under
+                <em>Unassigned Sessions</em>). Switching
+                projects automatically syncs the Launch Console's Search Mode to the project default (while still
+                allowing per-run overrides), and active project selection persists across browser reloads. You can also
+                open <strong>arXiv Library</strong> to pin a reference paper by URL (arXiv, DOI, or publisher page)
+                directly to the active project or remove citations via <strong>✕ Remove</strong>—for arXiv papers, the
+                institute automatically extracts labeled LaTeX equations, conventions, and tables (inspectable via
+                <strong>📐 Equations</strong> or refreshed via <strong>↻ Extract LaTeX</strong>) to ground Phases
+                0–2.</p>
+            </div>
+
+            <!-- 5. The Six Deliberation Phases (Phase 0–5) -->
+            <div class="guide-card">
+              <h3>5. The Six Deliberation Phases (Phase 0–5)</h3>
+              <p>The compact horizontal workflow stepper beneath the top bar tracks progress across all six phases
+                (<code>0</code> Constraint Spec through <code>5</code> Publish, showing <code>✓</code> on completed
+                steps, <code>–</code> when optional Phase 0 is skipped, a pulsing active node while running, and
+                <code>!</code> if a phase fails):</p>
+              <ol>
+                <li><strong>Phase 0 (Optional) — Frozen Physics Constraint Spec:</strong> Before brainstorming begins,
+                  the formal theorist compiles a frozen executable specification (conventions, target variable
+                  <code>RESULT_EXPR</code>, dimensional/symmetry/limit checks) that mechanically scores every proposal
+                  (<code>spec_pass_rate</code>). Click <strong>✓ Approve Spec</strong> in Chalkboard Hall (or supply a
+                  user-authored spec) so passing proposals earn <code>✓ Spec Verified</code>
+                  (<code>SPEC_VERIFIED</code>).</li>
+                <li><strong>Phase 1: Isolated Brainstorming, arXiv Grounding &amp; Optional Lemma DAG:</strong>
+                  Theorists propose initial ansätze in parallel isolation (optionally assigned to orthogonal
+                  <em>Analytical</em>, <em>Formalism</em>, and <em>Direct Numerical</em> tracks for Cross-Method
+                  Triangulation, or decomposed into a dependency-ordered <em>Verified Lemma DAG</em>). If live arXiv
+                  fetching fails, a warning is shown and the session proceeds with user-pinned papers only (no canned
+                  fallback papers). Agents may run exploratory SymPy/SciPy/mpmath turns in the interactive Compute Lab
+                  REPL before committing JSON.</li>
+                <li><strong>Phase 2: Formalization, Multi-Prover Verification &amp; Triangulation:</strong> Proposals
+                  are expanded into numbered LaTeX derivation steps and verified in isolated sandboxes with automated
+                  self-repair, independent Referee adversarial checks, and optional Cross-Method Triangulation.
+                  Self-authored passing checks display as <code>Script Passed</code> rather than <code>Verified</code>
+                  unless they pass a user-written or user-approved Phase 0 spec; Cross-Method Triangulation promotes
+                  corroborated derivations to <code>★ Script Passed · Triangulated</code>
+                  (<code>TRIANGULATED_VERIFIED</code>, without downgrading <code>SPEC_VERIFIED</code>) and injects
+                  discrepancies as <code>FATAL</code> critiques.</li>
+                <li><strong>Phase 3: Adversarial Debate &amp; Step-Pinned Critiques:</strong> Dr. Pauli and team post
+                  critiques linked to exact step numbers (e.g. <code>Proposal P1 → Step 3</code>). Authors submit
+                  mathematical rebuttals.</li>
+                <li><strong>Phase 4: Referee Gate &amp; Rubric Vote:</strong> Proposals with failed verification are
+                  penalized or pruned by the Referee Gate. Surviving proposals are scored from 1–10 across 4
+                  equal-weighted axes (0.25 each: Mathematical Consistency, Limiting Case Recovery, Empirical
+                  Compatibility, Falsifiability) with self-voting strictly barred.</li>
+                <li><strong>Phase 5: Synthesis &amp; Dual Publication:</strong> The winning derivation evolves via the
+                  selected search strategy (or next generation g + 1) and is compiled into a dual-format final
+                  publication (with an optional <code>skip_ste100</code> toggle to conserve calls).</li>
+              </ol>
+            </div>
+
+            <!-- 6. Multi-Prover Verification in Compute Lab -->
+            <div class="guide-card">
+              <h3>6. Multi-Prover Verification, Compute REPL &amp; Trust Tiers</h3>
+              <p>Open the <strong>Compute Lab</strong> tile to inspect real-time verification logs and exploratory
+                scratchpad calculations across three specialized provers:</p>
+              <ul>
+                <li><strong>SymPy / SciPy / mpmath Sandbox:</strong> Verifies natural-unit (ℏ = c = 1)
+                  dimensional homogeneity, asymptotic series (1/N<sub>c</sub>, 1/N<sub>c</sub><sup>2</sup>), differential extrema, regularized
+                  limits, and numerical ODE/eigenvalue/quadrature checks under strict AST &amp; audit-hook sandboxing
+                  (blocking <code>scipy.io</code>/<code>scipy.datasets</code>).</li>
+                <li><strong>Interactive Compute Lab Scratchpad (REPL):</strong> Lets agents execute up to 0–6
+                  exploratory symbolic/numerical turns (streamed live in Compute Lab) before committing proposals.</li>
+                <li><strong>Cadabra2 Tensor Verifier:</strong> Canonicalizes general relativistic and gauge field
+                  tensors, verifies cyclic Riemann/Bianchi identities, Yang-Mills Jacobi commutators, and 4D Dirac
+                  spinor Fierz rearrangements.</li>
+                <li><strong>Lean 4 / PhysLean Verifier:</strong> Enforces formal axiomatic proofs with an
+                  Anti-Metaprogramming Soundness Gate blocking <code>sorry</code>, <code>admit</code>, or unsafe axioms
+                  (falling back to equational symbolic checking when Lean binaries are absent).</li>
+                <li><strong>Verification Trust Tiers &amp; Referee Checks:</strong> Chalkboard cards distinguish
+                  spec-backed verification from self-authored script checks:
+                  <code>✓ Spec Verified</code> (<code>SPEC_VERIFIED</code> — passed a user-written or user-approved
+                  Phase 0 constraint spec),
+                  <code>★ Script Passed · Triangulated</code> (<code>TRIANGULATED_VERIFIED</code> — self-check
+                  corroborated across orthogonal tracks),
+                  <code>✓ Script Passed · Referee Checked</code> (<code>ADVERSARIALLY_VERIFIED</code> — passed
+                  independent Referee SymPy check),
+                  <code>Script Passed (Self-Check)</code> (<code>SELF_VERIFIED</code>), and
+                  <code>⚠ Weak Self-Check</code> (<code>SELF_VERIFIED_WEAK</code>, mechanically downgraded). The Referee
+                  also emits explicit script-relevance badges (<code>✓ Referee: Tests Claim</code> vs.
+                  <code>⚠ Referee: Does Not Test Claim</code>); only <code>SPEC_VERIFIED</code> winners earn
+                  <code>Spec-Verified Convergence ✓</code>, while non-spec winners display as
+                  <code>Unconfirmed (No Approved Spec)</code>.</li>
+              </ul>
+            </div>
+
+            <!-- 7. Search Strategies, Budgets & Advanced Physics Engine -->
+            <div class="guide-card">
+              <h3>7. Search Strategies, Budgets &amp; Advanced Physics Engine</h3>
+              <ul>
+                <li><strong>UCT Monte Carlo Tree Search (<code>mcts</code>):</strong> Maintains a checkpointed
+                  derivation tree and balances exploitation with exploration via
+                  <code>UCT(v) = Q(v) + c · P(v) · √(ln(N_parent + 1) / (N_v + 1))</code> with configurable
+                  <strong>Rollouts</strong> (1–30). Prunes verified-failed branches automatically and runs lemma-level
+                  repair in <code>lemma_dag</code> mode.</li>
+                <li><strong>Beam Search (<code>beam_search</code>):</strong> Verifier-guided top-k refinement across
+                  depths using configurable <strong>Beam Width</strong> (1–6, default 2), expanding surviving siblings
+                  and pruning lower-ranked branches.</li>
+                <li><strong>Sequential Halving (<code>sequential_halving</code>):</strong> Runs escalating-fidelity
+                  refinement rounds (SymPy dimensional stress-test → deep multi-prover formalization) and halves
+                  surviving contenders each round down to a single verified champion.</li>
+                <li><strong>Linear Multi-Generation (<code>standard</code>):</strong> Progresses sequentially through
+                  generations (g = 1 … G), refining winning proposals without tree branching.</li>
+                <li><strong>Equal vs. Compute-Heavy Call Quotas:</strong> In <code>equal</code> mode every researcher
+                  receives an identical call budget B (UI presets 5, 25, 100, 200; API range 4–250). Enable
+                  <strong>Compute-Heavy 80/20</strong> (<code>compute_heavy</code>) under <em>Advanced Physics
+                    Engine</em> to concentrate budget on mathematical derivation, compute, and referee roles. A
+                  mandatory closing reserve (B<sub>reserve</sub> = 1) protects publication synthesis from token
+                  starvation.</li>
+                <li><strong>Advanced Physics Engine Controls:</strong> Expand <em>Advanced Physics Engine</em> in the
+                  Launch Console to configure <strong>Budget Policy</strong>, <strong>Derivation Mode</strong>
+                  (Monolithic vs. Verified Lemma DAG), <strong>REPL Turns</strong> (0–6), <strong>Phase 0 Frozen
+                    Physics Constraint Spec</strong>, <strong>Cross-Method Triangulation</strong>, and <strong>Skip
+                    Part I (ASD-STE100)</strong>.</li>
+              </ul>
+            </div>
+
+            <!-- 8. Interactive Seminar Chairing Playbook -->
+            <div class="guide-card">
+              <h3>8. Interactive Seminar Chairing Playbook</h3>
+              <ul>
+                <li><strong>Manual Phase Stepping:</strong> Uncheck <em>Auto-run phases continuously</em> to pause after
+                  each phase. Click <strong>Advance Next Phase →</strong> to review chalkboard equations and prover logs
+                  before debate or voting.</li>
+                <li><strong>Injecting Chair Directives:</strong> Type mathematical guidance into the <em>Seminar Chair
+                    Directive</em> box (e.g. <em>"Enforce exact charge conjugation symmetry k &lt;-&gt; N_c - k"</em>)
+                  and click <strong>Inject</strong> to steer the next turn.</li>
+                <li><strong>Checkpoint Branch Forking:</strong> Open the <strong>MCTS Tree</strong> tile, select any
+                  historical derivation checkpoint, provide an alternative branch hypothesis, and click <strong>⑂ Fork
+                    Checkpoint</strong> to branch deliberation from that exact state.</li>
+              </ul>
+            </div>
+
+            <!-- 9. Final Publication & Export -->
+            <div class="guide-card">
+              <h3>9. Reading &amp; Exporting the Final Publication</h3>
+              <p>When Phase 5 finishes, the <strong>Final Publication</strong> modal provides two complementary parts:
+              </p>
+              <ul>
+                <li><strong>Part I: Plain Technical Summary (ASD-STE100):</strong> Clear, controlled technical English
+                  (≤ 25 words/sentence) explaining the problem, competing models, verification outcomes, and
+                  testable predictions (can be skipped via <code>skip_ste100</code> under <em>Advanced Physics
+                    Engine</em> to conserve calls).</li>
+                <li><strong>Part II: Full Technical Physics Manuscript:</strong> Rigorous LaTeX paper with complete
+                  derivations, symmetry proofs, literature citations, and <strong>Appendix A: Executable Verification
+                    Scripts</strong>.</li>
+              </ul>
+              <p>Click <strong>⬇ Download Full .md Report</strong> to save the manuscript for archival or compilation.</p>
+            </div>
+
+            <!-- 10. Persistence & Resumption -->
+            <div class="guide-card">
+              <h3>10. Persistence &amp; Session Resumption</h3>
+              <p>All events, blackboard snapshots, budget ledgers, MCTS checkpoints, verified Lemma DAGs, and extracted
+                arXiv LaTeX equations are continuously recorded in the event store (<strong>SQLite WAL</strong> or
+                <strong>PostgreSQL</strong>). Open <strong>Run History</strong> to review past runs, inspect derivation
+                trees, or click <strong>Resume</strong> to continue an interrupted deliberation.</p>
+            </div>
+
+            <!-- 11. End-to-End Advanced Research Walkthrough -->
+            <div class="guide-card">
+              <h3>11. End-to-End Advanced Research Walkthrough</h3>
+              <ol>
+                <li><strong>Configure Models:</strong> Open <em>Research Team &amp; Models</em> → select <em>Role-Tiered
+                    Reasoning</em> or <em>Frontier Decorrelated</em> (ensure Dr. Pauli is on an independent model
+                  family).</li>
+                <li><strong>Formulate Project &amp; Ground Literature:</strong> Open <em>📁 Projects</em> → <em>➕ New
+                    Project</em> → fill in target observables, boundary limits, exact symmetries, and a <em>Default
+                    Search Strategy</em>. Optionally pin key arXiv papers in <em>📚 arXiv Library</em> and inspect
+                  extracted equations via <em>📐 Equations</em>.</li>
+                <li><strong>Configure Run &amp; Advanced Engine:</strong> Open <em>Launch Console</em> → review your
+                  active project (Search Mode syncs automatically) → set B = 25, 50, or 100 → choose
+                  <em>UCT MCTS Tree</em>, <em>Beam Search</em>, <em>Sequential Halving</em>, or <em>Linear
+                    Multi-Gen</em> → expand <em>Advanced Physics Engine</em> to toggle Phase 0 Constraint Spec,
+                  Cross-Method Triangulation, Verified Lemma DAG, Compute-Heavy (80/20), or REPL turns. Click
+                  <strong>🔌 Test Connection</strong> to verify live provider credentials and model parameters before
+                  launching (live runs fail closed on repeated provider errors rather than substituting canned data).</li>
+                <li><strong>Supervise Deliberation:</strong> Monitor live spatial avatars, inspect Phase 0 Spec /
+                  Triangulation / Lemma DAG panels and trust-tier badges on the Chalkboard (review and click
+                  <strong>✓ Approve Spec</strong> on a Phase 0 Constraint Spec to promote passing derivations to
+                  <code>✓ Spec Verified</code>), and check prover + REPL logs in the Compute Lab. Inject directives or
+                  fork branches if needed.</li>
+                <li><strong>Inspect &amp; Export:</strong> Read Part I (STE-100, unless skipped) and Part II (LaTeX),
+                  verify prover appendices, and export via <em>⬇ Download Full .md Report</em>. If a live run aborts
+                  mid-deliberation, partial work is preserved in an <code>[INCOMPLETE]</code> report and can be
+                  continued via <strong>↻ Resume Run</strong> without re-paying already-completed agent calls.</li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <!-- 1. LAUNCH CONSOLE MODAL -->
+        <section class="modal-panel" data-modal="launch">
+          <div class="control-grid">
+            <div class="control-card">
+              <div class="row-between" style="align-items:center;">
+                <h3 style="margin:0;">1. Frontier Physics Problem</h3>
+                <button type="button" class="btn btn-ghost btn-sm" data-open="projects"
+                  style="font-size:11px;padding:2px 8px;" title="Switch or create projects in the Projects modal">📁
+                  Switch in Projects →</button>
+              </div>
+              <label>Current Project</label>
+              <div id="launch-project-display"
+                style="font-size:13px;font-weight:700;color:var(--text-strong);padding:7px 10px;background:var(--bg-input);border:1px solid var(--border);border-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                No project selected
+              </div>
+              <label for="problem-input">Problem Statement</label>
+              <textarea id="problem-input" rows="14" placeholder="Problem statement derived from current project..."
+                readonly></textarea>
+            </div>
+
+            <div class="control-card">
+              <h3>2. Equal Budget (B) &amp; Search Strategy</h3>
+              <label for="budget-preset">Per-Agent Call Quota Preset</label>
+              <select id="budget-preset">
+                <option value="5">Quick Smoke Test (B = 5 · 30 total)</option>
+                <option value="25" selected>Deep Seminar Default (B = 25 · 150 total)</option>
+                <option value="100">Frontier Search (B = 100 · 600 total)</option>
+                <option value="200">Overnight MCTS (B = 200 · 1,200 total)</option>
+                <option value="custom">Custom B (4..250)</option>
+              </select>
+              <div class="row-inline">
+                <div style="flex:1;">
+                  <label for="budget-input">Quota B / Agent</label>
+                  <input id="budget-input" type="number" min="4" max="250" value="25" />
+                </div>
+                <div style="flex:1;">
+                  <label for="search-mode-select">Search Mode</label>
+                  <select id="search-mode-select">
+                    <option value="mcts" selected>UCT MCTS Tree</option>
+                    <option value="beam_search">Beam Search</option>
+                    <option value="sequential_halving">Sequential Halving</option>
+                    <option value="standard">Linear Multi-Gen</option>
+                  </select>
+                </div>
+                <div id="mcts-rollouts-wrap" style="width:90px;">
+                  <label for="mcts-rollouts-input">Rollouts</label>
+                  <input id="mcts-rollouts-input" type="number" min="1" max="30" value="3" />
+                </div>
+                <div id="beam-width-wrap" class="hidden" style="width:95px;">
+                  <label for="beam-width-input">Beam Width</label>
+                  <input id="beam-width-input" type="number" min="1" max="6" value="2" />
+                </div>
+                <div style="width:110px;">
+                  <label for="max-gen-input">Max Gens</label>
+                  <select id="max-gen-input">
+                    <option value="1">1 Gen</option>
+                    <option value="2" selected>2 Gens</option>
+                    <option value="3">3 Gens</option>
+                  </select>
+                </div>
+              </div>
+              <label class="checkbox-label" style="margin-top:4px;">
+                <input id="autorun-toggle" type="checkbox" checked />
+                Auto-run phases continuously after launch
+              </label>
+              <details id="advanced-physics-controls" class="advanced-controls">
+                <summary>Advanced Physics Engine (Phase 0 Spec, Triangulation, Lemma DAG, REPL)</summary>
+                <div class="advanced-controls-body">
+                  <div class="row-inline" style="flex-wrap:wrap;">
+                    <div style="flex:1;min-width:130px;">
+                      <label for="budget-policy-select">Budget Policy</label>
+                      <select id="budget-policy-select">
+                        <option value="equal" selected>Equal Per-Agent</option>
+                        <option value="compute_heavy">Compute-Heavy (80/20)</option>
+                      </select>
+                    </div>
+                    <div style="flex:1;min-width:130px;">
+                      <label for="derivation-mode-select">Derivation Mode</label>
+                      <select id="derivation-mode-select">
+                        <option value="monolithic" selected>Monolithic</option>
+                        <option value="lemma_dag">Verified Lemma DAG</option>
+                      </select>
+                    </div>
+                    <div style="width:105px;">
+                      <label for="scratchpad-turns-input">REPL Turns</label>
+                      <input id="scratchpad-turns-input" type="number" min="0" max="6" value="3" />
+                    </div>
+                  </div>
+                  <div class="advanced-checkbox-grid">
+                    <label class="checkbox-label">
+                      <input id="phase0-spec-toggle" type="checkbox" />
+                      Phase 0 Frozen Physics Constraint Spec
+                    </label>
+                    <label class="checkbox-label">
+                      <input id="triangulation-toggle" type="checkbox" />
+                      Cross-Method Triangulation (Analytic / Formalism / Numeric)
+                    </label>
+                    <label class="checkbox-label">
+                      <input id="skip-ste100-toggle" type="checkbox" />
+                      Skip Part I (ASD-STE100) summary to save calls
+                    </label>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="control-card">
+              <h3>3. Default LLM Backend &amp; Decorrelation</h3>
+              <label for="provider-select">Default LLM Backend</label>
+              <select id="provider-select">
+                <option value="benchmark">Benchmark Engine + Live Provers (Zero Key)</option>
+                <option value="gemini">Google Gemini API</option>
+                <option value="anthropic">Anthropic Claude API</option>
+                <option value="openai">OpenAI GPT / o-Series API</option>
+                <option value="deepseek">DeepSeek R1 / Chat API</option>
+                <option value="ollama">Local Ollama (http://localhost:11434)</option>
+                <option value="openai_compatible">OpenAI-Compatible Proxy (OpenRouter, Groq, vLLM, …)</option>
+              </select>
+              <div id="benchmark-sim-note" class="notice-banner notice-banner-warning" role="note"
+                style="margin-top:6px;margin-bottom:4px;">
+                <strong>⚠ Simulated Benchmark Mode:</strong> Replays pre-seeded demonstration scenarios with live
+                sandbox provers (no live LLM reasoning). Switch to a live provider for real research runs.
+              </div>
+              <div id="provider-extra" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+                <div class="row-inline">
+                  <input id="model-input" type="text"
+                    placeholder="Default model (e.g. claude-sonnet-5-6, gemini-2.5-pro, o3-mini)" />
+                  <input id="apikey-input" type="password" autocomplete="new-password"
+                    placeholder="API Key (optional if set in env or local proxy)" />
+                </div>
+                <div id="baseurl-wrap" class="hidden">
+                  <input id="baseurl-input" type="url" maxlength="512"
+                    placeholder="Base URL (e.g. https://openrouter.ai/api/v1)" style="width:100%;" />
+                </div>
+              </div>
+              <div class="row-inline" style="align-items:center;margin-top:4px;gap:6px;">
+                <button id="test-connection-btn" type="button" class="btn btn-secondary btn-sm">🔌 Test
+                  Connection</button>
+                <span class="subtitle" style="flex:1;">Verify credentials &amp; model before launching.</span>
+                <button type="button" class="btn btn-ghost" data-open="team">Configure Team Models →</button>
+              </div>
+              <div id="test-connection-status" class="subtitle hidden" role="status"
+                style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid var(--border);font-size:12px;line-height:1.4;">
+              </div>
+            </div>
+
+            <div class="control-card">
+              <h3>4. Seminar Chair Actions</h3>
+              <div class="row-inline" style="flex-wrap:wrap;gap:6px;">
+                <button id="start-btn" type="button" class="btn btn-primary" style="flex:1;">🚀 Launch
+                  Deliberation</button>
+                <button id="resume-btn" type="button" class="btn btn-primary hidden">↻ Resume Run</button>
+                <button id="partial-report-btn" type="button" class="btn btn-secondary hidden">📄 Partial
+                  Report</button>
+                <button id="step-btn" type="button" class="btn btn-secondary" disabled>Advance Next Phase →</button>
+                <button id="cancel-btn" type="button" class="btn btn-ghost hidden" disabled>⏹ Cancel Run</button>
+              </div>
+              <div id="launch-error-banner" class="error-banner hidden" role="alert" style="margin-top:8px;">
+              </div>
+              <label for="directive-input" style="margin-top:4px;">Inject Mid-Debate Chair Directive</label>
+              <div class="directive-row">
+                <input id="directive-input" type="text" placeholder="Inject Seminar Chair constraint..." disabled />
+                <button id="directive-btn" type="button" class="btn btn-ghost" disabled>Inject</button>
+              </div>
+              <p class="subtitle" style="margin-top:6px;">ℹ AI can make mistakes — independently verify generated
+                derivations, citations, and scripts.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. INSTITUTE SPATIAL MAP MODAL -->
+        <section class="modal-panel" data-modal="map">
+          <div class="map-modal-layout">
+            <div class="floorplan-wrapper">
+              <svg id="institute-svg" viewBox="0 0 500 418" class="floorplan-svg">
+                <line x1="192" y1="77" x2="308" y2="77" class="corridor-line" />
+                <line x1="192" y1="341" x2="308" y2="341" class="corridor-line" />
+                <line x1="104" y1="138" x2="104" y2="280" class="corridor-line" />
+                <line x1="396" y1="138" x2="396" y2="280" class="corridor-line" />
+
+                <g class="room-box" id="room-library">
+                  <rect x="16" y="16" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="28" y="40" class="room-title">📚 arXiv Library</text>
+                  <text x="28" y="56" class="room-sub">Literature &amp; PDG Bounds</text>
+                </g>
+
+                <g class="room-box" id="room-chalkboard">
+                  <rect x="308" y="16" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="320" y="40" class="room-title">∑ Chalkboard Hall</text>
+                  <text x="320" y="56" class="room-sub">Ansätze &amp; LaTeX Derivations</text>
+                </g>
+
+                <g class="room-box" id="room-scholars_commons">
+                  <rect x="165" y="164" width="170" height="90" rx="14" class="room-rect room-commons" />
+                  <text x="179" y="188" class="room-title">★ Scholars' Commons</text>
+                  <text x="179" y="204" class="room-sub">Cross-Stage Wildcard Hub</text>
+                </g>
+
+                <g class="room-box" id="room-compute_lab">
+                  <rect x="16" y="280" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="28" y="304" class="room-title">⚙️ Compute Lab</text>
+                  <text x="28" y="320" class="room-sub">SymPy · Cadabra2 · Lean 4</text>
+                </g>
+
+                <g class="room-box" id="room-podium">
+                  <rect x="308" y="280" width="176" height="122" rx="12" class="room-rect" />
+                  <text x="320" y="304" class="room-title">⚖️ Seminar Podium</text>
+                  <text x="320" y="320" class="room-sub">Referee Gate &amp; Rubric Vote</text>
+                </g>
+
+                <g id="avatar-layer"></g>
+              </svg>
+              <div id="speech-banner" class="speech-banner">
+                <span class="speech-speaker">Institute Ready:</span>
+                <span class="speech-text">Launch a session to watch researchers move across rooms in real time.</span>
+              </div>
+            </div>
+
+            <div class="seminar-box">
+              <div class="seminar-box-head">
+                <h3>Active Room Assignments</h3>
+                <span class="badge badge-scholar">★ 2 Roaming PhD Scholars</span>
+              </div>
+              <div id="map-agent-status-list" class="proposals-container" style="gap:8px;">
+                <p class="empty-hint">Agent locations and live room status appear here.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. RESEARCH TEAM & MODELS MODAL -->
+        <section class="modal-panel" data-modal="team">
+          <div class="team-modal-stack">
+            <div>
+              <div class="row-between" style="margin-bottom:8px;align-items:center;">
+                <h3 style="font-size:14px;margin:0;">Researcher Roster &amp; Call Quotas</h3>
+                <div class="row-inline" style="gap:8px;">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-add-researcher">➕ Add
+                    Researcher</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-restore-roster"
+                    title="Restore canonical 6-agent default team">🔄 Restore Default Team</button>
+                </div>
+              </div>
+
+              <!-- Inline Add Researcher Drawer -->
+              <div id="add-researcher-drawer" class="card hidden"
+                style="margin-bottom:12px;padding:12px;border:1px solid var(--border);">
+                <h4 style="margin:0 0 8px 0;font-size:13px;">Add New Institute Researcher</h4>
+                <div class="form-grid"
+                  style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;">
+                  <div>
+                    <label for="new-agent-id" style="font-size:11px;">Agent ID (slug)</label>
+                    <input type="text" id="new-agent-id" placeholder="e.g. dirac" style="width:100%;font-size:12px;" />
+                  </div>
+                  <div>
+                    <label for="new-agent-name" style="font-size:11px;">Full Name</label>
+                    <input type="text" id="new-agent-name" placeholder="e.g. Dr. Paul Dirac"
+                      style="width:100%;font-size:12px;" />
+                  </div>
+                  <div>
+                    <label for="new-agent-role" style="font-size:11px;">Role Title</label>
+                    <input type="text" id="new-agent-role" placeholder="e.g. Relativistic Theorist"
+                      style="width:100%;font-size:12px;" />
+                  </div>
+                  <div>
+                    <label for="new-agent-team-role" style="font-size:11px;">Team Role</label>
+                    <select id="new-agent-team-role" style="width:100%;font-size:12px;">
+                      <option value="proposer">Proposer (drafts &amp; debates)</option>
+                      <option value="formal_theorist">Formal Theorist (synthesis &amp; paper)</option>
+                      <option value="computational">Computational (final verification sign-off)</option>
+                      <option value="phenomenologist">Phenomenologist (plain-English report)</option>
+                      <option value="referee">Referee (audit &amp; sign-off)</option>
+                      <option value="scholar">Wildcard Scholar (bridge ideas &amp; forks)</option>
+                      <option value="repair_scholar">Repair Scholar (fixes failed proofs)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="new-agent-zone" style="font-size:11px;">Home Room</label>
+                    <select id="new-agent-zone" style="width:100%;font-size:12px;">
+                      <option value="chalkboard">Chalkboard Hall</option>
+                      <option value="compute_lab">Compute Lab</option>
+                      <option value="library">arXiv Library</option>
+                      <option value="podium">Seminar Podium</option>
+                      <option value="scholars_commons">Scholars' Commons</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="new-agent-initials" style="font-size:11px;">Initials (1-4)</label>
+                    <input type="text" id="new-agent-initials" placeholder="PD" maxlength="4"
+                      style="width:100%;font-size:12px;" />
+                  </div>
+                  <div>
+                    <label for="new-agent-color" style="font-size:11px;">Avatar Color</label>
+                    <input type="color" id="new-agent-color" value="#38bdf8"
+                      style="width:100%;height:32px;cursor:pointer;padding:2px;" />
+                  </div>
+                  <div style="grid-column:1/-1;">
+                    <label for="new-agent-specialty" style="font-size:11px;">Research Specialty</label>
+                    <input type="text" id="new-agent-specialty"
+                      placeholder="e.g. Spinors, anti-particles, Hamiltonian constraints"
+                      style="width:100%;font-size:12px;" />
+                  </div>
+                  <div
+                    style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;margin-top:4px;">
+                    <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+                      <input type="checkbox" id="new-agent-scholar" />
+                      <span>PhD Roaming Scholar (Cross-stage wildcard interjections)</span>
+                    </label>
+                    <div class="row-inline" style="gap:6px;">
+                      <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-add-researcher">Cancel</button>
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-save-researcher">Save to
+                        Institute</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="agent-roster" class="agent-roster"></div>
+            </div>
+
+            <div class="agent-model-drawer">
+              <div class="drawer-header">
+                <div>
+                  <strong>Heterogeneous Multi-Model Decorrelation Matrix</strong>
+                  <div class="subtitle">Assign distinct reasoning families across Dr. Noether vs. Dr. Pauli (Referee) to
+                    reduce correlated blind spots.</div>
+                </div>
+                <select id="decorrelation-select" style="max-width:340px;"
+                  title="Heterogeneous Multi-Model Decorrelation Mode">
+                  <option value="uniform" selected>Uniform Single-Backend</option>
+                  <option value="frontier_decorrelated">Frontier Decorrelated (Gemini + Claude + o3 + DeepSeek)</option>
+                  <option value="reasoning_tiered">Role-Tiered Reasoning (High-Effort Math/Referee + Fast Summarizers)</option>
+                  <option value="local_ollama_ensemble">Local Ollama Multi-Family (Qwen + R1 + Llama + Mistral)</option>
+                  <option value="custom_per_agent">Custom Per-Agent Model Matrix</option>
+                </select>
+              </div>
+              <div id="agent-model-grid" class="agent-model-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. CHALKBOARD DERIVATION GRAPH MODAL -->
+        <section class="modal-panel" data-modal="chalkboard">
+          <div id="chalkboard-simulated-banner" class="notice-banner notice-banner-warning hidden" role="alert"></div>
+          <div class="notice-banner notice-banner-ai" role="note">
+            <strong>ℹ AI Can Make Mistakes:</strong> Proposals, LaTeX derivations, Phase 0 specs, and critiques are
+            AI-generated and may contain errors. Passing self-authored scripts (<code>Script Passed</code>) do not
+            guarantee physical correctness — verify independently or review and approve a Phase 0 Constraint Spec.
+          </div>
+          <div id="chalkboard-insights" class="chalkboard-insights">
+            <div id="constraint-spec-panel" class="insight-panel hidden"></div>
+            <div id="triangulation-panel" class="insight-panel hidden"></div>
+            <div id="lemma-graph-panel" class="insight-panel hidden"></div>
+          </div>
+          <div id="proposals-container" class="proposals-container">
+            <div class="empty-state">
+              <h3>Chalkboard Hall Standing By</h3>
+              <p>Competing ansätze, PhD scholar wildcards, numbered LaTeX derivation trees, and multi-prover badges will
+                render here live.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. MCTS DERIVATION TREE MODAL -->
+        <section class="modal-panel" data-modal="mcts">
+          <div class="mcts-toolbar">
+            <div class="row-inline" style="flex-wrap:wrap;align-items:center;">
+              <button id="mcts-rollout-btn" type="button" class="btn btn-secondary" disabled>+1 UCT MCTS
+                Rollout</button>
+              <select id="fork-parent-select" style="max-width:200px;" disabled>
+                <option value="root">Parent: root</option>
+              </select>
+              <select id="fork-author-select" style="max-width:185px;" disabled>
+                <option value="">Auto (wildcard scholar)</option>
+              </select>
+              <input id="fork-directive-input" type="text" placeholder="Branch hypothesis / constraint to fork..."
+                style="flex:1;min-width:180px;" disabled />
+              <button id="fork-branch-btn" type="button" class="btn btn-primary" disabled>⑂ Fork Checkpoint</button>
+            </div>
+            <div id="mcts-status-note" class="subtitle" style="margin-top:6px;">
+              Persisted BlackboardSnapshot checkpoints allow parallel derivation branching and seamless resume across
+              server restarts (sharing global per-agent quota B).
+            </div>
+          </div>
+          <div id="mcts-tree-container" class="mcts-tree-container">
+            <div class="empty-state">
+              <h3>MCTS Derivation Tree Standing By</h3>
+              <p>Root and child derivation checkpoints with Visits (N), Mean Reward (Q), UCT exploration scores, and
+                one-click branch forking render here.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. COMPUTE LAB MODAL -->
+        <section class="modal-panel" data-modal="lab">
+          <div class="notice-banner notice-banner-ai" role="note">
+            <strong>ℹ AI Can Make Mistakes:</strong> Verification scripts and REPL turns are authored by AI agents and
+            may test weak or incomplete conditions. Inspect executed code and physical assumptions directly.
+          </div>
+          <div class="lab-section">
+            <h3>Multi-Prover Verification Console (SymPy + Cadabra2 + Lean 4 / PhysLean)</h3>
+            <div id="prover-toolchains" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
+            <div id="sympy-console" class="sympy-console">
+              <p class="empty-hint">SymPy, Cadabra2 tensor, and Lean 4 / PhysLean verification logs will appear in Phase
+                2.</p>
+            </div>
+          </div>
+          <div class="lab-section">
+            <h3>Interactive Compute Lab Scratchpad (SymPy / SciPy / mpmath REPL)</h3>
+            <div id="scratchpad-console" class="sympy-console">
+              <p class="empty-hint">Exploratory symbolic &amp; numerical REPL steps will stream here when agents compute
+                before committing proposals.</p>
+            </div>
+          </div>
+          <div class="lab-section">
+            <h3>Compressed Blackboard Snapshot (Context-Bloat Prevention)</h3>
+            <pre id="compressed-preview" class="code-block">No active session.</pre>
+          </div>
+        </section>
+
+        <!-- 7. SEMINAR & RUBRIC MODAL -->
+        <section class="modal-panel" data-modal="seminar">
+          <div class="notice-banner notice-banner-ai" role="note">
+            <strong>ℹ AI Can Make Mistakes:</strong> Debate critiques, rebuttals, and rubric votes are AI-generated and
+            can miss subtle errors — they do not replace independent peer review.
+          </div>
+          <div class="seminar-split">
+            <div class="seminar-box">
+              <div class="seminar-box-head">
+                <h3>Live Seminar Stream</h3>
+                <span id="event-counter" class="badge">0 events</span>
+              </div>
+              <div id="event-feed" class="event-feed">
+                <p class="empty-hint">Real-time room transitions, PhD scholar interjections, verification patches, and
+                  peer-review debates stream here.</p>
+              </div>
+            </div>
+            <div class="seminar-box">
+              <div class="seminar-box-head">
+                <h3>4-Axis Rubric Leaderboard &amp; Referee Gate</h3>
+              </div>
+              <div id="leaderboard-container">
+                <p class="empty-hint">Rubric vote tally will appear in Phase 4.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. ARXIV LIBRARY MODAL -->
+        <section class="modal-panel" data-modal="library">
+          <div id="library-add-toolbar" class="library-toolbar">
+            <div>
+              <strong>Add Reference Paper by URL</strong>
+              <div class="subtitle">Paste an arXiv, DOI, or publisher URL — title, authors, date, and abstract are
+                resolved automatically and pinned to this project.</div>
+            </div>
+            <div class="library-add-row">
+              <input id="add-paper-url-input" type="url" maxlength="2048"
+                placeholder="https://arxiv.org/abs/2506.14182 or https://doi.org/10.1103/..." />
+              <button id="btn-add-paper-url" type="button" class="btn btn-primary">➕ Add Paper</button>
+            </div>
+            <div id="add-paper-status" class="subtitle hidden" role="status"></div>
+          </div>
+          <div id="arxiv-list" class="arxiv-list">
+            <div class="empty-state" style="grid-column:1 / -1;">
+              <h3>arXiv Library Standing By</h3>
+              <p>Relevant theoretical &amp; observational preprints and symmetry constraints will populate during Phase
+                1, or add a paper by URL above.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 9. FINAL PUBLICATION MODAL -->
+        <section class="modal-panel" data-modal="report">
+          <div id="report-container" class="report-container">
+            <div class="empty-state">
+              <h3>Dual-Format Publication Pending</h3>
+              <p>At Phase 5 completion, the institute publishes <strong>Part I: Plain Simplified Technical English
+                  (ASD-STE100)</strong> followed by <strong>Part II: Full Technical Physics Paper</strong> with complete
+                derivations and multi-prover verification.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 10. RUN HISTORY MODAL -->
+        <section class="modal-panel" data-modal="sessions">
+          <div class="sessions-toolbar">
+            <div>
+              <strong>Project Run History (SQLite WAL / PostgreSQL)</strong>
+              <div id="sessions-storage-desc" class="subtitle">Rehydrate any previous run, MCTS tree, and exact
+                per-agent budget ledger across restarts.</div>
+            </div>
+            <button id="refresh-sessions-btn" type="button" class="btn btn-ghost">↻ Refresh List</button>
+          </div>
+          <div id="saved-sessions-list" class="saved-sessions-list">
+            <p class="empty-hint">Loading run history...</p>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- DELETE PROJECT CONFIRMATION DIALOG -->
+  <div id="delete-project-dialog" class="confirm-overlay hidden" role="alertdialog" aria-modal="true"
+    aria-labelledby="delete-project-title" aria-describedby="delete-project-warning">
+    <div class="confirm-dialog">
+      <h3 id="delete-project-title">Delete Project</h3>
+      <p id="delete-project-warning" class="confirm-warning">
+        You are about to permanently delete <strong id="delete-project-name"></strong>.
+        <strong>This action cannot be undone and the project cannot be recovered later.</strong>
+      </p>
+      <label class="checkbox-label confirm-cascade-label">
+        <input id="delete-project-cascade-toggle" type="checkbox" />
+        <span>Cascade delete all dependent artifacts (sessions, event logs, MCTS trees, lemma graphs, pinned references
+          &amp; LaTeX extractions)</span>
+      </label>
+      <p class="subtitle" style="margin:6px 0 0 22px;">
+        If unchecked, existing sessions and references are preserved under <em>Unassigned Sessions</em>.
+      </p>
+      <div id="delete-project-error" class="error-banner hidden" role="alert" style="margin-top:10px;"></div>
+      <div class="confirm-actions">
+        <button id="btn-cancel-delete-project" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-delete-project" type="button" class="btn btn-danger">Delete Permanently</button>
+      </div>
+    </div>
+  </div>
+</body>
+
+</html>

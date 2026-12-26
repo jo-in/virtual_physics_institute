@@ -5,7 +5,10 @@ import { ROOM_SLOTS, escapeHtml, formatZoneName, state } from "./state.js";
 export function renderSpatialAvatars() {
   const layer = document.getElementById("avatar-layer");
   const statusList = document.getElementById("map-agent-status-list");
-  const zoneCounts = { library: 0, chalkboard: 0, scholars_commons: 0, compute_lab: 0, podium: 0 };
+  const zoneCounts = {};
+  Object.keys(ROOM_SLOTS).forEach((z) => {
+    zoneCounts[z] = 0;
+  });
 
   if (layer) {
     const liveIds = new Set(Object.values(state.agents).map((ag) => `avatar-${ag.profile.agent_id}`));
@@ -13,12 +16,13 @@ export function renderSpatialAvatars() {
       if (!liveIds.has(node.id)) node.remove();
     });
 
+    const fallbackSlots = ROOM_SLOTS.scholars_commons || Object.values(ROOM_SLOTS)[0] || [{ x: 250, y: 230 }];
     Object.values(state.agents).forEach((ag) => {
       const prof = ag.profile;
       const zone = ag.current_zone || prof.home_zone;
       const idx = zoneCounts[zone] || 0;
       zoneCounts[zone] = idx + 1;
-      const slots = ROOM_SLOTS[zone] || ROOM_SLOTS.scholars_commons;
+      const slots = ROOM_SLOTS[zone] || fallbackSlots;
       const pos = slots[idx % slots.length];
 
       const look = `${prof.avatar_color}|${prof.initials}|${prof.is_scholar}|${prof.name}|${prof.role_title}`;
@@ -82,13 +86,30 @@ export function renderMapPreview() {
   const el = document.getElementById("preview-map");
   if (!el) return;
   const agents = Object.values(state.agents);
-  const byRoom = { library: [], chalkboard: [], scholars_commons: [], compute_lab: [], podium: [] };
+  const byRoom = {};
+  const zoneIds =
+    Array.isArray(state.domainManifest?.zones) && state.domainManifest.zones.length > 0
+      ? state.domainManifest.zones.map((z) => z.zone_id)
+      : ["library", "chalkboard", "scholars_commons", "compute_lab", "podium"];
+  zoneIds.forEach((z) => {
+    byRoom[z] = [];
+  });
   agents.forEach((ag) => {
     const z = ag.current_zone || ag.profile.home_zone;
-    if (byRoom[z]) byRoom[z].push(ag.profile);
+    if (!byRoom[z]) byRoom[z] = [];
+    byRoom[z].push(ag.profile);
   });
 
-  const roomBox = (zone, label, isCommons = false) => {
+  const zoneIcons = state.domainModule?.zoneIcons || {
+    library: "📚",
+    chalkboard: "∑",
+    scholars_commons: "★",
+    compute_lab: "⚙️",
+    podium: "⚖️",
+  };
+  const roomBox = (zone, fallbackLabel, isCommons = false) => {
+    const icon = zoneIcons[zone] ? `${zoneIcons[zone]} ` : "";
+    const label = `${icon}${formatZoneName(zone) || fallbackLabel}`;
     const chips = (byRoom[zone] || [])
       .map(
         (p) =>
@@ -99,7 +120,7 @@ export function renderMapPreview() {
       .join("");
     return `
       <div class="mini-room ${isCommons ? "is-commons" : ""}">
-        <div class="mini-room-title">${label}</div>
+        <div class="mini-room-title">${escapeHtml(label)}</div>
         <div class="mini-room-avatars">${chips || '<span style="font-size:12px;color:var(--text-muted);">—</span>'}</div>
       </div>
     `;
@@ -107,15 +128,15 @@ export function renderMapPreview() {
 
   el.innerHTML = `
     <div class="mini-map-grid">
-      ${roomBox("library", "📚 Library")}
+      ${roomBox(zoneIds[0] || "library", "Library")}
       <div></div>
-      ${roomBox("chalkboard", "∑ Chalkboard")}
+      ${roomBox(zoneIds[1] || "chalkboard", "Chalkboard")}
       <div></div>
-      ${roomBox("scholars_commons", "★ Commons", true)}
+      ${roomBox(zoneIds[2] || "scholars_commons", "Commons", true)}
       <div></div>
-      ${roomBox("compute_lab", "⚙️ Compute Lab")}
+      ${roomBox(zoneIds[3] || "compute_lab", "Compute Lab")}
       <div></div>
-      ${roomBox("podium", "⚖️ Podium")}
+      ${roomBox(zoneIds[4] || "podium", "Podium")}
     </div>
     <div style="font-size:13px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
       <strong>${escapeHtml(state.lastSpeech.speaker)}:</strong> ${escapeHtml(state.lastSpeech.text)}

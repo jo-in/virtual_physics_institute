@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
+
+from .core.env import get_env
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ _DEFAULT_PAID_PRICING = (2.0, 8.0)
 
 
 def _custom_pricing_table() -> dict[str, tuple[float, float]]:
-    raw = os.environ.get("VPI_MODEL_PRICING_JSON", "").strip()
+    raw = get_env("MODEL_PRICING_JSON", "").strip()
     if not raw:
         return {}
     try:

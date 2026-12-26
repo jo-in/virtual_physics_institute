@@ -39,6 +39,8 @@ spec:
               drop:
                 - ALL
           env:
+            - name: ASC_SANDBOX_PLUGIN
+              value: "physics"
             - name: VPI_ENV
               value: "production"
             - name: VPI_SANDBOX_AUTH_TOKEN_FILE

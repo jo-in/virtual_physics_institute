@@ -1,15 +1,18 @@
-"""UCT / PUCT Monte Carlo Tree Search (MCTS) over Physics Derivation Checkpoints."""
+"""Domain-agnostic UCT / PUCT Monte Carlo Tree Search (MCTS) over Derivation Checkpoints."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 from .schemas import MCTSNodeCheckpoint, Proposal, VerificationStatus
 
+RewardScorer = Callable[[Proposal], float]
+
 
 def compute_proposal_reward(proposal: Proposal) -> float:
-    """Map frozen constraint spec + multi-prover verification + trust provenance + rubric into [0, 1]."""
+    """Domain-agnostic baseline reward mapping spec pass rate, trust provenance, and rubric into [0, 1]."""
     if proposal.verification.status == "FAILED":
         return 0.12
     if proposal.verification.status == "UNAVAILABLE":
@@ -28,22 +31,19 @@ def compute_proposal_reward(proposal: Proposal) -> float:
     if proposal.verification.status == "WARNING":
         return round(min(1.0, max(0.15, base - 0.10)), 4)
 
-    prover_bonus = 0.0
-    for chk in proposal.verification.checks:
-        if chk.prover in ("cadabra2", "lean4") and chk.status == "VERIFIED":
-            prover_bonus += 0.03
+    bonus = 0.0
     if proposal.generation >= 2:
-        prover_bonus += 0.03
+        bonus += 0.03
     if proposal.verification.trust_level == "SPEC_VERIFIED":
-        prover_bonus += 0.09
+        bonus += 0.09
     elif proposal.verification.trust_level == "TRIANGULATED_VERIFIED":
-        prover_bonus += 0.07
+        bonus += 0.07
     elif proposal.verification.trust_level == "ADVERSARIALLY_VERIFIED":
-        prover_bonus += 0.04
+        bonus += 0.04
     elif proposal.verification.trust_level == "SELF_VERIFIED_WEAK":
-        return round(min(1.0, max(0.20, base + prover_bonus - 0.06)), 4)
+        return round(min(1.0, max(0.20, base + bonus - 0.06)), 4)
 
-    return round(min(1.0, max(0.0, base + prover_bonus)), 4)
+    return round(min(1.0, max(0.0, base + bonus)), 4)
 
 
 class MCTSDerivationTree:
@@ -57,11 +57,17 @@ class MCTSDerivationTree:
         self,
         session_id: str,
         exploration_c: float = 1.14,
+        reward_scorer: RewardScorer | None = None,
     ) -> None:
         self.session_id = session_id
         self.exploration_c = exploration_c
+        self._reward_scorer: RewardScorer = reward_scorer or compute_proposal_reward
         self.nodes: dict[str, MCTSNodeCheckpoint] = {}
         self._dirty: dict[str, MCTSNodeCheckpoint] = {}
+
+    def score_proposal(self, proposal: Proposal) -> float:
+        """Compute reward in [0, 1] for `proposal` using the configured domain reward scorer."""
+        return self._reward_scorer(proposal)
 
     def drain_dirty(self) -> list[MCTSNodeCheckpoint]:
         """Return (and forget) the nodes changed since the last drain."""
@@ -111,6 +117,7 @@ class MCTSDerivationTree:
         prior_score: float = 0.75,
         is_manual_fork: bool = False,
         fork_directive: str = "",
+        reward_scorer: RewardScorer | None = None,
     ) -> MCTSNodeCheckpoint:
         if parent_node_id not in self.nodes:
             raise KeyError(f"Unknown parent MCTS checkpoint '{parent_node_id}'.")
@@ -133,6 +140,7 @@ class MCTSDerivationTree:
             anc_seen.add(anc_id)
             anc_id = self.nodes[anc_id].parent_node_id
 
+        scorer = reward_scorer or self._reward_scorer
         node = MCTSNodeCheckpoint(
             node_id=node_id,
             session_id=self.session_id,
@@ -145,9 +153,7 @@ class MCTSDerivationTree:
             visits=0,
             total_value=0.0,
             mean_value=0.0,
-            intrinsic_value=(
-                compute_proposal_reward(proposal) if proposal is not None else None
-            ),
+            intrinsic_value=(scorer(proposal) if proposal is not None else None),
             prior_score=prior_score,
             verification_status=verif_status,
             pruned=pruned_flag,
@@ -170,11 +176,14 @@ class MCTSDerivationTree:
         node_id: str,
         proposal: Proposal,
         blackboard_snapshot: dict[str, Any],
+        *,
+        reward_scorer: RewardScorer | None = None,
     ) -> MCTSNodeCheckpoint:
+        scorer = reward_scorer or self._reward_scorer
         node = self.nodes[node_id]
         node.verification_status = proposal.verification.status
         node.pruned = proposal.pruned
-        node.intrinsic_value = compute_proposal_reward(proposal)
+        node.intrinsic_value = scorer(proposal)
         node.blackboard_snapshot = blackboard_snapshot
         node.proposal_snapshot = proposal.model_dump()
         self.recompute_all_uct()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import stat
 from pathlib import Path
 
@@ -18,12 +17,14 @@ def load_env_file(path: Path | None = None) -> Path | None:
     one. `VPI_DISABLE_DOTENV=1` turns loading off (the test suite sets it). Returns the file that was
     loaded, or `None`.
     """
-    if os.environ.get("VPI_DISABLE_DOTENV", "").strip() == "1":
+    from .core.env import get_env
+
+    if get_env("DISABLE_DOTENV", "").strip() == "1":
         return None
     from dotenv import load_dotenv
 
     if path is None:
-        configured = os.environ.get("VPI_ENV_FILE", "").strip()
+        configured = get_env("ENV_FILE", "").strip()
         path = Path(configured) if configured else _PROJECT_ROOT / ".env"
     if not path.is_file():
         return None

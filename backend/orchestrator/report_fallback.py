@@ -1,4 +1,4 @@
-"""Honest custom-problem fallback formatters for Phase 5 reports."""
+"""Domain-agnostic custom-problem fallback formatters for Phase 5 reports."""
 
 from __future__ import annotations
 
@@ -15,19 +15,23 @@ def build_custom_ste100_fallback(
     winner: Proposal,
     final_verif: VerificationArtifact,
 ) -> str:
-    """Assemble an honest ASD-STE100 summary from session state without preset bleed."""
+    """Assemble an honest plain-language summary, delegating to the active DomainPlugin if available."""
+    plugin = getattr(session, "plugin", None)
+    if plugin is not None and hasattr(plugin, "build_ste100_fallback"):
+        return str(plugin.build_ste100_fallback(session, winner, final_verif))
+
     prediction = (
         winner.falsifiable_prediction.strip()
         or "No falsifiable prediction was recorded."
     )
     return (
         "### 1. What Problem We Studied\n"
-        f"The institute studied this problem: {session.problem.strip()}\n\n"
+        f"The team studied this problem: {session.problem.strip()}\n\n"
         "### 2. Selected Solution\n"
         f"The selected proposal is {winner.proposal_id} ({winner.title}).\n"
-        f"It targets this physical regime: {winner.physical_regime}.\n\n"
+        f"Target domain scope: {winner.physical_regime or 'General'}.\n\n"
         "### 3. Verification Status\n"
-        f"Automated multi-prover verification returned `{final_verif.status}`.\n\n"
+        f"Automated verification returned `{final_verif.status}`.\n\n"
         "### 4. How Scientists Can Test It\n"
         f"{prediction}\n"
     )
@@ -38,7 +42,11 @@ def build_custom_paper_fallback(
     winner: Proposal,
     final_verif: VerificationArtifact,
 ) -> str:
-    """Assemble a problem-specific technical paper fallback from session state."""
+    """Assemble a technical report fallback, delegating to the active DomainPlugin if available."""
+    plugin = getattr(session, "plugin", None)
+    if plugin is not None and hasattr(plugin, "build_paper_fallback"):
+        return str(plugin.build_paper_fallback(session, winner, final_verif))
+
     assumptions_md = (
         "\n".join(f"- {a}" for a in winner.assumptions)
         if winner.assumptions
@@ -60,7 +68,7 @@ def build_custom_paper_fallback(
     papers_md = (
         "\n".join(f"- `{p.arxiv_id}` — *{p.title}*" for p in session.papers)
         if session.papers
-        else "- No external arXiv preprints pinned."
+        else "- No external references pinned."
     )
     open_critiques = [c for c in session.critiques if not c.resolved]
     critiques_md = (
@@ -75,17 +83,17 @@ def build_custom_paper_fallback(
     ansatz_block = (
         f"$$\n{winner.core_ansatz_latex}\n$$"
         if winner.core_ansatz_latex
-        else "_No ansatz LaTeX recorded._"
+        else "_No formal expression recorded._"
     )
     return (
         f"### Abstract\n"
         f"Fallback synthesis assembled from verified session state for: {session.problem.strip()}\n\n"
-        f"### 1. Problem Formulation & Regime of Validity\n"
-        f"**Regime:** {winner.physical_regime}\n\n"
+        f"### 1. Problem Formulation & Scope of Validity\n"
+        f"**Scope:** {winner.physical_regime or 'General'}\n\n"
         f"**Assumptions:**\n{assumptions_md}\n\n"
         f"### 2. Literature Context\n{papers_md}\n\n"
-        f"### 3. Governing Ansatz & Derivation Steps\n{ansatz_block}\n\n{steps_md}\n\n"
-        f"**Limiting Cases:**\n{limits_md}\n\n"
+        f"### 3. Formal Solution & Derivation Steps\n{ansatz_block}\n\n{steps_md}\n\n"
+        f"**Boundary / Limiting Cases:**\n{limits_md}\n\n"
         f"### 4. Falsifiable Prediction\n"
         f"{winner.falsifiable_prediction or 'Not specified.'}\n\n"
         f"### 5. Adversarial Audit & Open Limitations\n"

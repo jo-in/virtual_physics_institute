@@ -31,7 +31,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --extra dev
+      - run: uv sync --all-packages --extra dev
       - run: uv run ruff check .
       - run: uv run mypy
 
@@ -48,9 +48,9 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --extra dev --extra postgres
+      - run: uv sync --all-packages --extra dev --extra postgres
       # SAST on application code; intentional findings carry a `# nosec Bxxx` with the reason next to it.
-      - run: uv run bandit -q -r backend sandbox_service -c pyproject.toml
+      - run: uv run bandit -q -r packages backend sandbox_service -c pyproject.toml
       # Known-vulnerability scan of every installed (locked) dependency; any finding fails the job.
       - run: uv run pip-audit --local
 
@@ -71,7 +71,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --extra dev
+      - run: uv sync --all-packages --extra dev
       - run: uv run pytest -n auto --dist worksteal -q
 
   postgres-integration:
@@ -101,7 +101,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --extra dev --extra postgres
+      - run: uv sync --all-packages --extra dev --extra postgres
       - name: Run Postgres integration tests
         env:
           VPI_TEST_POSTGRES_URL: postgresql://vpi:vpi@127.0.0.1:5432/vpi_test
@@ -120,7 +120,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --extra dev
+      - run: uv sync --all-packages --extra dev
       - name: Run integration and e2e suite without verification cache
         env:
           VPI_TEST_REAL_VERIFY: "1"

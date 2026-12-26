@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 
 from ..lemma_graph import build_lemma_prove_prompt, verify_lemma_node_async
 from ..logging_config import bind_session_id
-from ..mcts import compute_proposal_reward
 from ..payloads import (
     LEMMA_PROOF_JSON_SCHEMA,
     LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
@@ -15,7 +14,6 @@ from ..payloads import (
     MCTSScorePayload,
     coerce_payload,
 )
-from ..provers.coupling import apply_verification_strength
 from ..schemas import MCTSNodeCheckpoint, PhaseId, VerificationArtifact, ZoneId
 from .prompts import build_mcts_expansion_prompt, build_mcts_fork_prompt
 
@@ -309,7 +307,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         0,
         None,
     )
-    child_prop.verification = apply_verification_strength(verif, child_prop.core_ansatz_latex)
+    child_prop.verification = session.apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
     verif = child_prop.verification
     session.mcts_rollouts_completed += 1
@@ -368,7 +366,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         blackboard_snapshot=bb_now,
         prior_score=0.88 if author.profile.is_scholar else 0.90,
     )
-    reward = compute_proposal_reward(child_prop)
+    reward = session.mcts.score_proposal(child_prop)
     path = session.mcts.backpropagate(nid, reward)
     session._backpropagated_proposals.add(pid)
     session.active_node_id = nid
@@ -501,7 +499,7 @@ async def fork_from_checkpoint(
                     0,
                     None,
                 )
-                fork_prop.verification = apply_verification_strength(
+                fork_prop.verification = session.apply_verification_strength(
                     verif, fork_prop.core_ansatz_latex
                 )
                 await session._apply_constraint_spec_check(fork_prop)
@@ -553,7 +551,7 @@ async def fork_from_checkpoint(
                     is_manual_fork=True,
                     fork_directive=directive_note,
                 )
-                reward = compute_proposal_reward(fork_prop)
+                reward = session.mcts.score_proposal(fork_prop)
                 path = session.mcts.backpropagate(nid, reward)
                 session._backpropagated_proposals.add(pid)
                 session.active_node_id = nid
@@ -667,7 +665,7 @@ async def _execute_lemma_repair_rollout(
     if all_verified:
         composed_code = graph.compose_final_proposal_code(require_all_verified=True)
         verif = await session._run_verification(composed_code, "", "", None, 0, None)
-        verif = apply_verification_strength(verif, core_ansatz_latex)
+        verif = session.apply_verification_strength(verif, core_ansatz_latex)
     else:
         verif = VerificationArtifact(
             code="",
@@ -754,7 +752,7 @@ async def _execute_lemma_repair_rollout(
         blackboard_snapshot=session._blackboard_dict(),
         prior_score=0.92,
     )
-    reward = compute_proposal_reward(child_prop)
+    reward = session.mcts.score_proposal(child_prop)
     path = session.mcts.backpropagate(nid, reward)
     session._backpropagated_proposals.add(pid)
     session.active_node_id = nid

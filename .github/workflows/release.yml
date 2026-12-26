@@ -1,0 +1,230 @@
+name: Release Packages and Sandbox Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "PyPI target environment"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  validate-and-build:
+    name: Validate purity & build wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync workspace and verify domain purity
+        run: |
+          uv sync --all-packages --extra dev
+          uv run pytest packages/agentic-science-core/tests/unit/test_core_domain_purity.py packages/agentic-science-core/tests/unit/test_deployment_assets.py -q
+
+      - name: Verify tag matches package versions
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          uv run python - "$TAG_VER" <<'PY'
+          import pathlib, sys, tomllib
+          tag_ver = sys.argv[1]
+          for pkg in ("agentic-science-sandbox", "agentic-science-core", "vpi-physics", "vibe-bio", "vci-chemistry"):
+              data = tomllib.loads(pathlib.Path(f"packages/{pkg}/pyproject.toml").read_text("utf-8"))
+              ver = data["project"]["version"]
+              assert ver == tag_ver, f"{pkg} version {ver!r} != tag {tag_ver!r}"
+          print(f"All 5 workspace packages match tag v{tag_ver}")
+          PY
+
+      - name: Build workspace distributions
+        run: |
+          rm -rf dist
+          uv build --package agentic-science-sandbox --out-dir dist
+          uv build --package agentic-science-core --out-dir dist
+          uv build --package vpi-physics --out-dir dist
+          uv build --package vibe-bio --out-dir dist
+          uv build --package vci-chemistry --out-dir dist
+
+      - name: Verify wheel METADATA has zero local paths
+        run: |
+          uv run python - <<'PY'
+          import pathlib, zipfile
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 5, f"Expected 5 wheels, found {len(wheels)}"
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                  assert len(meta_names) == 1
+                  meta = zf.read(meta_names[0]).decode("utf-8")
+                  for line in meta.splitlines():
+                      if line.startswith("Requires-Dist:"):
+                          assert "file://" not in line and "packages/" not in line and " @ " not in line, (
+                              f"Local path leaked into {whl.name} METADATA: {line}"
+                          )
+          print("All 5 wheel METADATA files verified clean.")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-distributions
+          path: dist/
+          retention-days: 7
+
+  publish-sandbox:
+    name: Publish agentic-science-sandbox
+    needs: [validate-and-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-distributions
+          path: dist/
+      - name: Publish agentic-science-sandbox via PyPI Trusted Publishing (OIDC)
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+        run: |
+          if [ "$TARGET" = "testpypi" ]; then
+            uv publish --publish-url https://test.pypi.org/legacy/ dist/agentic_science_sandbox-*
+          else
+            uv publish dist/agentic_science_sandbox-*
+          fi
+
+  publish-core:
+    name: Publish agentic-science-core
+    needs: [publish-sandbox]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-distributions
+          path: dist/
+      - name: Publish agentic-science-core via PyPI Trusted Publishing (OIDC)
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+        run: |
+          if [ "$TARGET" = "testpypi" ]; then
+            uv publish --publish-url https://test.pypi.org/legacy/ dist/agentic_science_core-*
+          else
+            uv publish dist/agentic_science_core-*
+          fi
+
+  publish-domains:
+    name: Publish domain plugins (vpi-physics, vibe-bio, vci-chemistry)
+    needs: [publish-core]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-distributions
+          path: dist/
+      - name: Publish domain plugins via PyPI Trusted Publishing (OIDC)
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+        run: |
+          if [ "$TARGET" = "testpypi" ]; then
+            uv publish --publish-url https://test.pypi.org/legacy/ dist/vpi_physics-* dist/vibe_bio-* dist/vci_chemistry-*
+          else
+            uv publish dist/vpi_physics-* dist/vibe_bio-* dist/vci_chemistry-*
+          fi
+
+  publish-oci-sandboxes:
+    name: Build and publish OCI sandbox images
+    needs: [validate-and-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build asc-sandbox-base
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.sandbox-base
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/asc-sandbox-base:${{ github.ref_name }}
+            asc-sandbox-base:local
+
+      - name: Build vpi-sandbox
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/vpi-physics/Dockerfile.sandbox
+          push: ${{ github.event_name == 'push' }}
+          build-args: |
+            BASE_IMAGE=asc-sandbox-base:local
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/vpi-sandbox:${{ github.ref_name }}
+
+      - name: Build vibe-sandbox
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/vibe-bio/Dockerfile.sandbox
+          push: ${{ github.event_name == 'push' }}
+          build-args: |
+            BASE_IMAGE=asc-sandbox-base:local
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/vibe-sandbox:${{ github.ref_name }}
+
+      - name: Build vci-sandbox
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/vci-chemistry/Dockerfile.sandbox
+          push: ${{ github.event_name == 'push' }}
+          build-args: |
+            BASE_IMAGE=asc-sandbox-base:local
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/vci-sandbox:${{ github.ref_name }}

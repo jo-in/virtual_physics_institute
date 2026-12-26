@@ -60,6 +60,7 @@ services:
     secrets:
       - sandbox_token
     environment:
+      ASC_DOMAIN: ${ASC_DOMAIN:-physics}
       VPI_ENV: production
       VPI_LOG_FORMAT: json
       VPI_ENABLE_DOCS: ${VPI_ENABLE_DOCS:-0}
@@ -167,6 +168,7 @@ services:
     networks:
       - vpi_sandbox_net
     environment:
+      ASC_SANDBOX_PLUGIN: ${ASC_SANDBOX_PLUGIN:-physics}
       VPI_ENV: production
       VPI_ALLOW_INSECURE_VERIFIER_URL: "1"
       VPI_SANDBOX_AUTH_TOKEN_FILE: /run/secrets/sandbox_token
