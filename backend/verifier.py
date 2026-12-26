@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from agentic_science_sandbox.sandbox import (
     _CONTAINER_TMPFS_SPEC,
-    _NATIVE_CADABRA_MEMORY_BYTES,
     _NATIVE_ENV_PASSTHROUGH,
     _NATIVE_FSIZE_BYTES,
     _NATIVE_LAUNCHER,
@@ -35,6 +34,7 @@ from agentic_science_sandbox.sandbox import (
     validate_verification_ast,
     validate_verifier_settings,
 )
+from agentic_science_sandbox.sandbox import _NATIVE_VERIFIER_MEMORY_BYTES as _NATIVE_CADABRA_MEMORY_BYTES
 
 from .provers.cadabra_prover import (
     _FORBIDDEN_CDB_PATTERNS,

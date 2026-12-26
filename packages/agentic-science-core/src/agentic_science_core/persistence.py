@@ -239,7 +239,7 @@ CREATE TABLE IF NOT EXISTS vpi_oidc_login_state (
     expires_at TEXT NOT NULL
 );
 """
-_FALLBACK_QCD_VACUUM_DE_DDL = """
+_FALLBACK_MIGRATION_009_DDL = """
 -- 009: Physics default project seed moved to PhysicsDomainPlugin.seed_defaults().
 """
 _FALLBACK_PROJECT_SEARCH_MODE_DDL = """
@@ -590,7 +590,7 @@ class PersistenceStore:
             ("006_researcher_roles", _FALLBACK_ROLES_DDL),
             ("007_projects", _FALLBACK_PROJECTS_DDL),
             ("008_auth_sessions", _FALLBACK_AUTH_SESSIONS_DDL),
-            ("009_qcd_vacuum_dark_energy", _FALLBACK_QCD_VACUUM_DE_DDL),
+            ("009_qcd_vacuum_dark_energy", _FALLBACK_MIGRATION_009_DDL),
             ("010_project_search_mode", _FALLBACK_PROJECT_SEARCH_MODE_DDL),
             ("011_project_references", _FALLBACK_PROJECT_REFERENCES_DDL),
             ("012_lemma_graph", _FALLBACK_LEMMA_GRAPH_DDL),

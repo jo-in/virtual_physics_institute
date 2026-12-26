@@ -54,3 +54,24 @@ def test_core_package_bundles_migrations_and_vendored_katex() -> None:
     assert (static_dir / "vendor" / "katex" / "katex.min.js").is_file()
     assert (static_dir / "vendor" / "katex" / "katex.min.css").is_file()
     assert not (static_dir / "js" / "domain_physics.js").exists()
+
+
+@pytest.mark.static
+def test_release_workflow_enforces_ordered_oidc_pypi_and_oci_publishing() -> None:
+    wf_path = ROOT / ".github" / "workflows" / "release.yml"
+    assert wf_path.is_file(), "Missing .github/workflows/release.yml"
+    text = wf_path.read_text(encoding="utf-8")
+
+    # Ordered PyPI Trusted Publishing (OIDC) jobs: sandbox -> core -> domains
+    assert "id-token: write" in text
+    assert "uv publish" in text
+    assert "test.pypi.org/legacy/" in text
+    assert "publish-sandbox:" in text
+    assert "publish-core:" in text
+    assert "needs: [publish-sandbox]" in text
+    assert "publish-domains:" in text
+    assert "needs: [publish-core]" in text
+
+    # OCI sandbox image targets
+    for image_name in ("asc-sandbox-base", "vpi-sandbox", "vibe-sandbox", "vci-sandbox"):
+        assert image_name in text, f"Missing OCI target {image_name} in release.yml"

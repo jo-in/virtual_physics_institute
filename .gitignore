@@ -5,6 +5,9 @@ __pycache__/
 data/*.db
 data/*.db-shm
 data/*.db-wal
+**/data/*.db
+**/data/*.db-shm
+**/data/*.db-wal
 .mypy_cache/
 .ruff_cache/
 .DS_Store

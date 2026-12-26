@@ -1603,7 +1603,7 @@ os.execv(sys.argv[4], sys.argv[4:])
 '''
 
 _NATIVE_FSIZE_BYTES = 16 * 1024**2
-_NATIVE_CADABRA_MEMORY_BYTES = 2 * 1024**3
+_NATIVE_VERIFIER_MEMORY_BYTES = 2 * 1024**3
 _NATIVE_LEAN_MEMORY_BYTES = 8 * 1024**3  # Mathlib-backed elaboration is memory hungry (Linux only)
 _NATIVE_ENV_PASSTHROUGH = ("ELAN_HOME", "LANG", "LC_ALL")
 
@@ -1812,7 +1812,7 @@ def _run_native_contained(
     *,
     timeout_seconds: float,
     cwd: str,
-    memory_bytes: int = _NATIVE_CADABRA_MEMORY_BYTES,
+    memory_bytes: int = _NATIVE_VERIFIER_MEMORY_BYTES,
     home_dir: str | None = None,
     readonly_workdir: bool = False,
 ) -> subprocess.CompletedProcess[str]:

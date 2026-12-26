@@ -7,17 +7,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from backend.core.contracts import (
+from agentic_science_core.contracts import (
     DomainManifest,
     RubricAxisSpec,
     SandboxProfile,
     ZoneSpec,
 )
-from backend.core.safety import NoOpSafetyPolicyGate
-from backend.orchestrator import DeliberationSession
-from backend.persistence import PersistenceStore
-from backend.schemas import (
+from agentic_science_core.orchestrator import DeliberationSession
+from agentic_science_core.persistence import PersistenceStore
+from agentic_science_core.safety import NoOpSafetyPolicyGate
+from agentic_science_core.schemas import (
     AgentProfile,
     LiteratureReference,
     PhaseId,
