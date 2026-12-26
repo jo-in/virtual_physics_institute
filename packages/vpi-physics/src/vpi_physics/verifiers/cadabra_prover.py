@@ -8,6 +8,7 @@ import subprocess  # nosec B404
 import tempfile
 import time
 from pathlib import Path
+from typing import Literal
 
 from agentic_science_sandbox.models import ProverCheckResult
 from agentic_science_sandbox.sandbox import (
@@ -35,16 +36,13 @@ _BRIDGE_ONLY_DIRECTIVES = (
     "bianchi_ym_cyclic_check(",
     "fierz_chiral_check(",
     "fierz_lr_check(",
+    "assert_zero(",
 )
 
 
 def _resolve_cadabra_binary() -> str | None:
-    """Return path to native Cadabra2 executable if installed."""
-    for name in ("cadabra2python", "cadabra2"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    """Return path to native Cadabra2 executor if installed (never the cadabra2python transpiler)."""
+    return shutil.which("cadabra2")
 
 
 def _strip_cadabra_comments(cdb_code: str) -> str:
@@ -503,6 +501,29 @@ def run_cadabra_verification(
     uncommented = _strip_cadabra_comments_and_strings(cdb_code)
     has_bridge_directives = any(d in uncommented for d in _BRIDGE_ONLY_DIRECTIVES)
     if cdb_bin and not has_bridge_directives:
+        if re.search(r"(?m)^\s*(?:try\s*:|except\b)", uncommented):
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return ProverCheckResult(
+                prover="cadabra2",
+                engine_used="cadabra2-native",
+                code=cdb_code,
+                status="FAILED",
+                stdout="",
+                stderr="Native Cadabra2 scripts may not use try/except blocks that can swallow failed assertions.",
+                duration_ms=round(elapsed_ms, 2),
+            )
+        has_native_assert = bool(re.search(r"(?<![A-Za-z0-9_])assert(?:\s|\()", uncommented))
+        if not has_native_assert:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return ProverCheckResult(
+                prover="cadabra2",
+                engine_used="cadabra2-native",
+                code=cdb_code,
+                status="FAILED",
+                stdout="",
+                stderr="Native Cadabra2 script must contain at least one explicit assert statement.",
+                duration_ms=round(elapsed_ms, 2),
+            )
         with tempfile.TemporaryDirectory(prefix="vpi-cadabra-") as scratch:
             script_path = Path(scratch) / "check.cdb"
             script_path.write_text(cdb_code)
@@ -515,11 +536,17 @@ def run_cadabra_verification(
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 out = (proc.stdout or "").strip()
                 err = (proc.stderr or "").strip()
+                if proc.returncode == 0:
+                    native_status: Literal["VERIFIED", "WARNING", "FAILED"] = (
+                        "WARNING" if "WARNING:" in out else "VERIFIED"
+                    )
+                else:
+                    native_status = "FAILED"
                 return ProverCheckResult(
                     prover="cadabra2",
                     engine_used="cadabra2-native",
                     code=cdb_code,
-                    status="VERIFIED" if proc.returncode == 0 else "FAILED",
+                    status=native_status,
                     stdout=out[:3000],
                     stderr=err[:3000],
                     duration_ms=round(elapsed_ms, 2),

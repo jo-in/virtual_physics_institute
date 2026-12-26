@@ -1,10 +1,10 @@
-"""Fail-closed ChemSafetyPolicyGate stub for VCI (Virtual Chemistry Institute)."""
+"""Chemical hazard screening gate stub for VCI (Virtual Chemistry Institute)."""
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from agentic_science_core.contracts import SafetyDecision, SafetyVerdict
@@ -13,10 +13,49 @@ _CHEM_REDLINE_RE = re.compile(
     r"\b(nerve\s+agent|sarin|vx\s+synthesis|novichok|mustard\s+gas|chemical\s+weapon)\b",
     re.IGNORECASE,
 )
+_MAX_WALK_DEPTH = 16
+_MAX_EXTRACTED_CHARS = 200_000
+
+
+def _normalize_text(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned: list[str] = []
+    for ch in nfkc:
+        if ch in ("\n", "\r", "\t"):
+            cleaned.append(" ")
+        elif unicodedata.category(ch) in ("Cf", "Cc"):
+            continue
+        else:
+            cleaned.append(ch)
+    return re.sub(r"\s+", " ", "".join(cleaned))
+
+
+def _collect_payload_text(obj: Any, *, depth: int, out: list[str], total_chars: list[int]) -> None:
+    if depth > _MAX_WALK_DEPTH:
+        raise ValueError("Payload nesting depth exceeded safety screening limit.")
+    if isinstance(obj, str):
+        norm = _normalize_text(obj)
+        total_chars[0] += len(norm)
+        if total_chars[0] > _MAX_EXTRACTED_CHARS:
+            raise ValueError("Payload text size exceeded safety screening limit.")
+        out.append(norm)
+        return
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            _collect_payload_text(str(k), depth=depth + 1, out=out, total_chars=total_chars)
+            _collect_payload_text(v, depth=depth + 1, out=out, total_chars=total_chars)
+        return
+    if isinstance(obj, (Sequence, set, frozenset)) and not isinstance(obj, (bytes, bytearray)):
+        for item in obj:
+            _collect_payload_text(item, depth=depth + 1, out=out, total_chars=total_chars)
+        return
+    _collect_payload_text(str(obj), depth=depth + 1, out=out, total_chars=total_chars)
 
 
 class ChemSafetyPolicyGate:
-    """Fail-closed chemical hazard screening gate invoked at Phase 0, Phase 2, and Phase 5."""
+    """Redline chemical hazard screening gate (fails closed on errors or oversized/malformed payloads)."""
 
     def evaluate(
         self,
@@ -26,9 +65,17 @@ class ChemSafetyPolicyGate:
         payload: Mapping[str, Any],
     ) -> SafetyDecision:
         del session_id
-        serialized = json.dumps(payload, default=str)
-        match = _CHEM_REDLINE_RE.search(serialized)
-        if match is not None:
+        try:
+            chunks: list[str] = []
+            _collect_payload_text(payload, depth=0, out=chunks, total_chars=[0])
+            normalized = " ".join(chunks)
+        except Exception as exc:  # noqa: BLE001
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="vci-chemsafety-error",
+                reason=f"Blocked: chemical safety screening failed closed in phase '{phase}' ({type(exc).__name__}).",
+            )
+        if _CHEM_REDLINE_RE.search(normalized) is not None:
             return SafetyDecision(
                 verdict=SafetyVerdict.BLOCK,
                 rule_id="vci-chemsafety-redline",

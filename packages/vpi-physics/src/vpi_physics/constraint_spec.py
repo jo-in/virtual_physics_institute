@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import asyncio
 import keyword
+import math
 import re
+import secrets
 from typing import Any, get_args
 
 from agentic_science_core.orchestrator.prompts import NO_FORMAT_INSTRUCTION
@@ -18,6 +20,11 @@ from agentic_science_sandbox.sandbox import (
 )
 from pydantic import BaseModel, Field, field_validator
 
+from vpi_physics.evals.grader import (
+    _parse_extracted_result,
+    _reject_non_ascii_identifiers,
+    _validate_srepr_expr,
+)
 from vpi_physics.verifiers.suite import get_verification_semaphore
 from vpi_physics.verifiers.sympy_prover import run_sympy_check
 
@@ -326,7 +333,7 @@ def _build_spec_preamble(spec: PhysicsConstraintSpec) -> str:
             seen.add(sym)
             safe_symbols.append(sym)
 
-    lines: list[str] = ["import sympy as _osp"]
+    lines: list[str] = ["import sympy as _osp", "sp = _osp"]
     if safe_symbols:
         lines.append("_oracle_syms = {")
         for sym in safe_symbols:
@@ -343,8 +350,11 @@ def _build_spec_preamble(spec: PhysicsConstraintSpec) -> str:
             "    _cand_expr = _osp.Integer(_cand_raw)",
             "elif isinstance(_cand_raw, float):",
             "    _cand_expr = _osp.Float(_cand_raw)",
+            "elif isinstance(_cand_raw, complex):",
+            "    _cand_expr = _osp.Float(_cand_raw.real) + _osp.I * _osp.Float(_cand_raw.imag)",
             "else:",
             "    _cand_expr = _cand_raw",
+            "assert isinstance(_cand_expr, _osp.Basic), 'Target variable must evaluate to a SymPy Basic or numeric value.'",
             "if isinstance(_cand_expr, _osp.Basic):",
             "    _sym_map = {",
             "        _s: _oracle_syms[_s.name]",
@@ -439,6 +449,81 @@ def _fail_all_checks(spec: PhysicsConstraintSpec, detail: str) -> SpecEvaluation
     )
 
 
+def _build_spec_extract_script(stripped_code: str, target_variable: str, marker: str) -> str:
+    """Build Step-1 isolated candidate script that serializes `target_variable` to stdout."""
+    marker_lit = repr(marker)
+    epilogue = (
+        "\n\n# --- VPI ISOLATED SPEC RESULT EXTRACTOR ---\n"
+        "import sympy as _vpi_ext_sp\n"
+        f"_vpi_ext_res = {target_variable}\n"
+        "if isinstance(_vpi_ext_res, bool):\n"
+        '    raise ValueError("Target variable cannot be bool")\n'
+        "elif isinstance(_vpi_ext_res, int):\n"
+        f"    print('\\n' + {marker_lit} + 'int:' + repr(int(_vpi_ext_res)))\n"
+        "elif isinstance(_vpi_ext_res, float):\n"
+        f"    print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_res)))\n"
+        "elif isinstance(_vpi_ext_res, complex):\n"
+        f"    print('\\n' + {marker_lit} + 'complex:' + repr(complex(_vpi_ext_res)))\n"
+        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
+        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
+        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.MatrixBase):\n"
+        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_sp.ImmutableDenseMatrix(_vpi_ext_res)))\n"
+        "else:\n"
+        "    if repr(_vpi_ext_res) in ('True', 'False', 'np.True_', 'np.False_'):\n"
+        '        raise ValueError("Target variable cannot be bool")\n'
+        "    _vpi_ext_c = complex(_vpi_ext_res)\n"
+        "    if _vpi_ext_c.imag == 0.0:\n"
+        f"        print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_c.real)))\n"
+        "    else:\n"
+        f"        print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_c))\n"
+    )
+    return stripped_code + epilogue
+
+
+def _build_isolated_target_binding(kind: str, payload: str, target_variable: str) -> str:
+    """Validate serialized Step-1 payload and build a clean Step-2 binding for `target_variable`."""
+    if kind == "int":
+        val_int = int(payload)
+        return f"{target_variable} = {val_int!r}\n"
+    if kind == "float":
+        val_float = float(payload)
+        if not math.isfinite(val_float):
+            raise UnsafeVerificationCodeError("Candidate target value is not finite.")
+        return f"{target_variable} = {val_float!r}\n"
+    if kind == "complex":
+        val_complex = complex(payload)
+        if not (math.isfinite(val_complex.real) and math.isfinite(val_complex.imag)):
+            raise UnsafeVerificationCodeError("Candidate target value is not finite.")
+        return f"{target_variable} = {val_complex!r}\n"
+    if kind == "srepr":
+        names = _validate_srepr_expr(payload)
+        import_line = f"from sympy import {', '.join(sorted(names))}\n" if names else ""
+        return f"{import_line}{target_variable} = {payload}\n"
+    raise UnsafeVerificationCodeError(f"Unsupported serialized target kind: {kind!r}")
+
+
+def _unavailable_all_checks(spec: PhysicsConstraintSpec, detail: str) -> SpecEvaluationOutcome:
+    results = [
+        SpecCheckResult(
+            name=chk.name,
+            category=chk.category,
+            required=chk.required,
+            passed=False,
+            status="UNAVAILABLE",
+            detail=detail,
+            duration_ms=0.0,
+        )
+        for chk in spec.checks
+    ]
+    return SpecEvaluationOutcome(
+        spec_pass_rate=0.0,
+        checks_passed=0,
+        checks_total=len(spec.checks),
+        required_all_passed=all(r.passed for r in results if r.required),
+        results=results,
+    )
+
+
 def evaluate_proposal_against_spec(
     spec: PhysicsConstraintSpec,
     candidate_sympy_code: str,
@@ -459,14 +544,20 @@ def evaluate_proposal_against_spec(
         return _fail_all_checks(spec, "Candidate sympy_code is empty.")
 
     try:
+        _reject_non_ascii_identifiers(candidate_sympy_code)
+    except UnsafeVerificationCodeError as exc:
+        return _fail_all_checks(spec, f"Candidate sympy_code rejected by AST sandbox: {exc}")
+
+    try:
         ast.parse(candidate_sympy_code, mode="exec")
     except SyntaxError as exc:
         return _fail_all_checks(spec, f"Candidate sympy_code SyntaxError: {exc}")
 
-    if not _has_target_assignment(candidate_sympy_code, spec.target_variable):
+    target_var = spec.target_variable if _is_safe_identifier(spec.target_variable) else "RESULT_EXPR"
+    if not _has_target_assignment(candidate_sympy_code, target_var):
         return _fail_all_checks(
             spec,
-            f"Candidate sympy_code does not assign required target variable '{spec.target_variable}'.",
+            f"Candidate sympy_code does not assign required target variable '{target_var}'.",
         )
 
     try:
@@ -475,6 +566,32 @@ def evaluate_proposal_against_spec(
         return _fail_all_checks(spec, f"Candidate sympy_code rejected by AST sandbox: {exc}")
 
     stripped = _strip_candidate_assertions(candidate_sympy_code)
+    marker = f"__VPI_SPEC_RES_{secrets.token_hex(8)}__:"
+    extract_script = _build_spec_extract_script(stripped, target_var, marker)
+    extract_res = run_sympy_check(
+        extract_script,
+        timeout_seconds=timeout_seconds,
+        require_assertion=False,
+    )
+    if extract_res.status == "UNAVAILABLE":
+        return _unavailable_all_checks(
+            spec,
+            (extract_res.stderr.strip() or "Verifier sandbox unavailable during candidate extraction.")[:500],
+        )
+    if extract_res.status not in ("VERIFIED", "WARNING"):
+        detail = (
+            extract_res.stderr.strip()
+            or extract_res.stdout.strip()
+            or f"Candidate extraction failed with status {extract_res.status}."
+        )[:500]
+        return _fail_all_checks(spec, detail)
+
+    try:
+        kind, payload = _parse_extracted_result(extract_res.stdout, marker)
+        isolated_binding = _build_isolated_target_binding(kind, payload, target_var)
+    except (ValueError, UnsafeVerificationCodeError) as exc:
+        return _fail_all_checks(spec, f"Invalid extracted '{target_var}': {exc}")
+
     preamble = _build_spec_preamble(spec)
 
     results: list[SpecCheckResult] = []
@@ -494,8 +611,8 @@ def evaluate_proposal_against_spec(
             )
             continue
         combined = (
-            stripped
-            + "\n\n# --- FROZEN CONSTRAINT SPEC CHECK ---\n"
+            isolated_binding
+            + "\n# --- FROZEN CONSTRAINT SPEC CHECK ---\n"
             + preamble
             + "\n"
             + check.sympy_code

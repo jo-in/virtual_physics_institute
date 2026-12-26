@@ -16,6 +16,9 @@ dependencies = [
 [project.entry-points."agentic_science.domains"]
 vibe = "vibe_bio.plugin:VibeDomainPlugin"
 
+[project.entry-points."agentic_science.sandbox_verifiers"]
+vibe = "vibe_bio.sandbox_plugin:register_vibe_verifiers"
+
 [project.scripts]
 vibe-server = "vibe_bio.cli:main"
 

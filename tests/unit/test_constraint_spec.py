@@ -256,8 +256,22 @@ def test_evaluate_proposal_against_spec_aggregates_mocked_results(
         *,
         require_assertion: bool = True,
     ) -> ProverCheckResult:
+        del timeout_seconds
         calls.append(code)
-        assert require_assertion is True
+        if not require_assertion:
+            import re
+
+            m = re.search(r"(__VPI_SPEC_RES_[0-9a-f]+__:)", code)
+            marker = m.group(1) if m else ""
+            return ProverCheckResult(
+                prover="sympy",
+                engine_used="sympy-ast-subprocess",
+                code=code,
+                status="VERIFIED",
+                stdout=f"{marker}srepr:Pow(Symbol('x'), Integer(2))\n",
+                stderr="",
+                duration_ms=5.0,
+            )
         passed = "REQUIRED_MARKER" in code
         return ProverCheckResult(
             prover="sympy",
@@ -292,7 +306,7 @@ def test_evaluate_proposal_against_spec_aggregates_mocked_results(
     candidate = "import sympy as sp\nx = sp.Symbol('x')\nRESULT_EXPR = x**2\nassert False\n"
     outcome = evaluate_proposal_against_spec(spec, candidate)
 
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all("assert False" not in c for c in calls)
     assert outcome.checks_total == 2
     assert outcome.checks_passed == 1

@@ -634,6 +634,7 @@ async def _get_or_restore_session_async(
             session_id=session_id,
             store=STORE,
             event_publisher=publisher,
+            domain_plugin=ACTIVE_DOMAIN_PLUGIN,
         )
         if restored is None:
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
@@ -761,6 +762,11 @@ def _snapshot_for_principal(session: DeliberationSession, principal: Principal) 
     """Return a session snapshot with storage details redacted for non-admin callers."""
     snap = session.snapshot()
     snap["storage"] = _safe_storage_summary(principal)
+    if session.safety_blocked:
+        snap["proposals"] = []
+        snap["critiques"] = []
+        snap["report"] = None
+        snap["mcts_tree"] = {"nodes": {}, "root_id": None, "active_node_id": None}
     return snap
 
 
@@ -1721,9 +1727,16 @@ async def resume_persisted_session(
     session_id: SessionIdPath,
     principal: CurrentPrincipal,
     auto_run: bool = False,
-) -> dict[str, Any]:
+) -> Any:
     """Rehydrate a persisted session after a server restart and optionally resume continuous execution."""
     session = await _get_or_restore_session_async(session_id, principal)
+    if session.safety_blocked and auto_run:
+        return _safety_blocked_response(
+            reason=session.safety_block_reason
+            or "Cannot resume session blocked by safety policy gate.",
+            rule_id=session.safety_block_rule_id,
+            phase=session.phase.value,
+        )
     if session.phase != PhaseId.COMPLETED and (
         session._requires_client_api_key or get_worker_mode() == "external"
     ):
@@ -1749,6 +1762,13 @@ async def resume_persisted_session(
                     session = await _get_or_restore_session_async(
                         session_id, principal, fresh=_is_distributed_mode()
                     )
+                    if session.safety_blocked:
+                        return _safety_blocked_response(
+                            reason=session.safety_block_reason
+                            or "Cannot resume session blocked by safety policy gate.",
+                            rule_id=session.safety_block_rule_id,
+                            phase=session.phase.value,
+                        )
                     if session.phase != PhaseId.COMPLETED:
                         session.failure_reason = None
                         await session._flush_persistence()
@@ -1766,6 +1786,13 @@ async def resume_persisted_session(
                     session = await _get_or_restore_session_async(
                         session_id, principal, fresh=_is_distributed_mode()
                     )
+                    if session.safety_blocked:
+                        return _safety_blocked_response(
+                            reason=session.safety_block_reason
+                            or "Cannot resume session blocked by safety policy gate.",
+                            rule_id=session.safety_block_rule_id,
+                            phase=session.phase.value,
+                        )
                     existing = SESSION_TASKS.get(session_id)
                     if (
                         (existing is None or existing.done())
@@ -1838,14 +1865,26 @@ async def trigger_mcts_rollouts(
     session_id: SessionIdPath,
     req: MCTSRolloutRequest,
     principal: CurrentPrincipal,
-) -> dict[str, Any]:
+) -> Any:
     await _get_or_restore_session_async(session_id, principal)
     async with _session_mutation_lock(session_id):
         session = await _get_or_restore_session_async(
             session_id, principal, fresh=_is_distributed_mode()
         )
+        if session.safety_blocked:
+            return _safety_blocked_response(
+                reason=session.safety_block_reason
+                or "MCTS rollout suppressed: session blocked by safety policy gate.",
+                rule_id=session.safety_block_rule_id,
+                phase=session.phase.value,
+            )
         try:
             nodes = await session.run_extra_mcts_rollouts(count=req.rollouts)
+        except SafetyGateBlockedError as exc:
+            await session._flush_persistence()
+            return _safety_blocked_response(
+                reason=exc.reason, rule_id=exc.rule_id, phase=exc.phase
+            )
         except SandboxUnavailableError as exc:
             raise HTTPException(
                 status_code=503,
@@ -1869,17 +1908,29 @@ async def fork_checkpoint_branch(
     session_id: SessionIdPath,
     req: ForkBranchRequest,
     principal: CurrentPrincipal,
-) -> dict[str, Any]:
+) -> Any:
     await _get_or_restore_session_async(session_id, principal)
     async with _session_mutation_lock(session_id):
         session = await _get_or_restore_session_async(
             session_id, principal, fresh=_is_distributed_mode()
         )
+        if session.safety_blocked:
+            return _safety_blocked_response(
+                reason=session.safety_block_reason
+                or "Checkpoint fork suppressed: session blocked by safety policy gate.",
+                rule_id=session.safety_block_rule_id,
+                phase=session.phase.value,
+            )
         try:
             node = await session.fork_from_checkpoint(
                 parent_node_id=req.parent_node_id,
                 branch_directive=req.branch_directive,
                 author_id=req.author_id,
+            )
+        except SafetyGateBlockedError as exc:
+            await session._flush_persistence()
+            return _safety_blocked_response(
+                reason=exc.reason, rule_id=exc.rule_id, phase=exc.phase
             )
         except SandboxUnavailableError as exc:
             raise HTTPException(
@@ -1910,10 +1961,30 @@ async def post_directive(
     session_id: SessionIdPath,
     req: ChairDirectiveRequest,
     principal: CurrentPrincipal,
-) -> dict[str, Any]:
+) -> Any:
     await _get_or_restore_session_async(session_id, principal)
     async with _session_mutation_lock(session_id):
         session = await _get_or_restore_session_async(session_id, principal, fresh=_is_distributed_mode())
+        if session.safety_blocked:
+            return _safety_blocked_response(
+                reason=session.safety_block_reason
+                or "Directive rejected: session blocked by safety policy gate.",
+                rule_id=session.safety_block_rule_id,
+                phase=session.phase.value,
+            )
+        try:
+            session.evaluate_safety_gate(
+                "directive_intake",
+                {
+                    "directive": req.directive,
+                    "domain_id": session.plugin.manifest.domain_id,
+                },
+            )
+        except SafetyGateBlockedError as exc:
+            await session._flush_persistence()
+            return _safety_blocked_response(
+                reason=exc.reason, rule_id=exc.rule_id, phase=exc.phase
+            )
         session.add_directive(req.directive, flush=False)
         await session._flush_persistence()
         return {"ok": True, "directives": session.directives}
@@ -2039,6 +2110,7 @@ async def stream_session_events(
                 if rec is not None and (
                     rec["phase"] == PhaseId.COMPLETED.value
                     or rec["state"].get("failure_reason") is not None
+                    or rec["state"].get("safety_blocked") is True
                 ):
                     final_missed = await asyncio.to_thread(
                         STORE.load_events, session_id, after_seq=sent_seq

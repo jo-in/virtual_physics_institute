@@ -136,6 +136,9 @@ FORBIDDEN_SUBMODULES = frozenset(
         "sympy.external.importtools",
         "sympy.printing.preview",
         "sympy.utilities.runtests",
+        "sympy.utilities.matchpy_connector",
+        "sympy.testing",
+        "sympy.plotting",
         "sympy.interactive",
     }
 )
@@ -176,6 +179,9 @@ FORBIDDEN_NAMES = {
     "import_module",
     "external",
     "lambdify",
+    "experimental_lambdify",
+    "matchpy_connector",
+    "identify",
     "autowrap",
     "ufuncify",
     "codegen",
@@ -873,10 +879,12 @@ _BLOCKED_EVENTS = frozenset({
     "pty.spawn", "webbrowser.open", "shutil.rmtree", "shutil.copyfile", "shutil.copytree",
     "shutil.move", "shutil.make_archive", "shutil.unpack_archive", "shutil.chown",
     "code.__new__", "sys.settrace", "sys.setprofile",
+    "gc.get_objects", "gc.get_referrers", "gc.get_referents",
+    "signal.pthread_kill", "fcntl.fcntl", "fcntl.ioctl",
 })
 _BLOCKED_PREFIXES = (
     "subprocess.", "socket.", "os.exec", "os.spawn", "os.posix_spawn", "urllib.", "http.client.", "smtplib.",
-    "ftplib.", "telnetlib.", "ssl.", "mmap.", "winreg.",
+    "ftplib.", "telnetlib.", "ssl.", "mmap.", "winreg.", "sys.monitoring.",
 )
 
 
@@ -896,10 +904,13 @@ def _setup_sandbox():
     _forbidden_submodules = frozenset({
         "scipy.io", "scipy.datasets", "numpy.f2py", "numpy.ctypeslib", "numpy.testing",
         "sympy.external", "sympy.external.importtools",
-        "sympy.printing.preview", "sympy.utilities.runtests", "sympy.interactive",
+        "sympy.printing.preview", "sympy.utilities.runtests", "sympy.utilities.matchpy_connector",
+        "sympy.testing", "sympy.plotting.experimental_lambdify", "sympy.interactive",
     })
     _always_blocked_submodules = frozenset({
         "scipy.io", "scipy.datasets", "sympy.utilities.runtests",
+        "sympy.utilities.matchpy_connector", "sympy.testing",
+        "sympy.plotting.experimental_lambdify",
     })
     _lazy_loader_suffixes = (
         "scipy/__init__.py", "scipy\\__init__.py",
@@ -918,10 +929,54 @@ def _setup_sandbox():
             return False
         return any(real == a or real.startswith(a + _os.sep) for a in _allowed_read) or real == _os.devnull
 
+    def _is_untrusted_frame(fname):
+        if not fname or fname in ("<verification>", "<string-eval>", "<string>"):
+            return True
+        if fname.startswith("<frozen "):
+            return False
+        return not _under_allowed(fname)
+
+    def _is_scipy_clone_module_frame(frame):
+        if frame is None or (frame.f_code.co_filename or "") != "<string>":
+            return False
+        parent = frame.f_back
+        if parent is None:
+            return False
+        pfile = (parent.f_code.co_filename or "").replace("\\", "/")
+        return parent.f_code.co_name == "clone_module" and pfile.endswith("array_api_compat/_internal.py")
+
+    def _caller_is_untrusted():
+        try:
+            frame = _getframe(2)
+        except ValueError:
+            return False
+        while frame is not None:
+            fname = frame.f_code.co_filename or ""
+            if (
+                "importlib" in fname
+                or frame.f_code.co_name in ("find_spec", "_audit", "_safe_import", "_guarded_getattr")
+            ):
+                frame = frame.f_back
+                continue
+            if _is_scipy_clone_module_frame(frame):
+                return False
+            return _is_untrusted_frame(fname)
+        return False
+
     def _audit(event, args):
         if event in _blocked_events or event.startswith(_blocked_prefixes):
             raise PermissionError("sandbox: blocked audit event " + event)
-        if event == "ctypes.dlopen":
+        if event == "import" and _in_user_exec[0] and args and isinstance(args[0], str):
+            norm = _unicodedata.normalize("NFKC", args[0])
+            if any(norm == bad or norm.startswith(bad + ".") for bad in _always_blocked_submodules):
+                raise PermissionError(f"sandbox: submodule import '{args[0]}' is blocked")
+            if _caller_is_untrusted():
+                root = norm.split(".")[0]
+                if root not in _allowed_roots:
+                    raise PermissionError(f"sandbox: import of '{args[0]}' is blocked")
+                if any(norm == bad or norm.startswith(bad + ".") for bad in _forbidden_submodules):
+                    raise PermissionError(f"sandbox: submodule import '{args[0]}' is blocked")
+        elif event == "ctypes.dlopen":
             if args and args[0] is not None:
                 raise PermissionError("sandbox: native library loading is blocked")
         elif event.startswith("ctypes."):
@@ -956,12 +1011,14 @@ def _setup_sandbox():
                 fname = frame.f_code.co_filename or ""
                 if (
                     "importlib" in fname
-                    or fname.endswith(_lazy_loader_suffixes)
-                    or frame.f_code.co_name == "find_spec"
+                    or (fname.endswith(_lazy_loader_suffixes) and frame.f_code.co_name == "__getattr__")
+                    or frame.f_code.co_name in ("find_spec", "_guarded_getattr")
                 ):
                     frame = frame.f_back
                     continue
-                if fname in ("<verification>", "<string-eval>"):
+                if _is_scipy_clone_module_frame(frame):
+                    break
+                if _is_untrusted_frame(fname):
                     root = norm.split(".")[0]
                     if root not in _allowed_roots:
                         raise PermissionError(f"sandbox: import of '{fullname}' is blocked")
@@ -1115,7 +1172,17 @@ def _setup_sandbox():
     }
     _orig_mod_getattrs = {}
 
+    def _blocked_mpmath_identify(*_a, **_kw):
+        raise PermissionError("sandbox: mpmath.identify is blocked")
+
     def _scrub_forbidden_module_attrs():
+        for _mp_mod_name in ("mpmath", "mpmath.identification"):
+            _mp_mod = _sys.modules.get(_mp_mod_name)
+            if _mp_mod is not None and hasattr(_mp_mod, "identify"):
+                try:
+                    setattr(_mp_mod, "identify", _blocked_mpmath_identify)
+                except Exception:
+                    pass
         for _root_name, _blocked_attrs in _guarded_root_attrs.items():
             _root_mod = _sys.modules.get(_root_name)
             if _root_mod is None:

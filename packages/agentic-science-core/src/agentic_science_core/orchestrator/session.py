@@ -818,6 +818,10 @@ class DeliberationSession:
                 phase=phase,
                 payload=payload,
             )
+            if not isinstance(decision, SafetyDecision):
+                raise TypeError(
+                    f"SafetyPolicyGate returned {type(decision).__name__} instead of SafetyDecision"
+                )
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "SafetyPolicyGate raised %s in phase %s; failing closed",
@@ -1027,7 +1031,26 @@ class DeliberationSession:
         created_nodes: list[MCTSNodeCheckpoint] = []
         with bind_session_id(self.session_id):
             async with self._lock:
+                if self.safety_blocked:
+                    raise SafetyGateBlockedError(
+                        SafetyDecision(
+                            verdict=SafetyVerdict.BLOCK,
+                            rule_id=self.safety_block_rule_id or "safety_blocked",
+                            reason=self.safety_block_reason
+                            or "Session already blocked by safety policy gate.",
+                        ),
+                        session_id=self.session_id,
+                        phase=self.phase.value,
+                    )
                 try:
+                    self.evaluate_safety_gate(
+                        "mcts_rollout_intake",
+                        {
+                            "problem": self.problem,
+                            "directives": list(self.directives),
+                            "domain_id": self.plugin.manifest.domain_id,
+                        },
+                    )
                     self.mcts.ensure_root(self.problem, self._blackboard_dict())
                     for _ in range(count):
                         node = await self._execute_single_mcts_rollout()

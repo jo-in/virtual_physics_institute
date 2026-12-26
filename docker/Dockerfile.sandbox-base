@@ -10,11 +10,18 @@ USER 0
 WORKDIR /app
 
 COPY --from=uv_bin /uv /usr/local/bin/uv
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock README.md ./
+COPY packages/agentic-science-core/pyproject.toml ./packages/agentic-science-core/pyproject.toml
+COPY packages/vpi-physics/pyproject.toml ./packages/vpi-physics/pyproject.toml
+COPY packages/vibe-bio/pyproject.toml ./packages/vibe-bio/pyproject.toml
+COPY packages/vci-chemistry/pyproject.toml ./packages/vci-chemistry/pyproject.toml
 COPY packages/agentic-science-sandbox ./packages/agentic-science-sandbox
-# Base sandbox installs ONLY minimal agentic-science-sandbox (pydantic, starlette, uvicorn; no httpx, fastapi, or dotenv).
+# Base sandbox installs ONLY locked minimal agentic-science-sandbox (pydantic, starlette, uvicorn; no httpx, fastapi, or dotenv).
 RUN uv venv /app/.venv && \
-    uv pip install --python /app/.venv/bin/python --no-cache ./packages/agentic-science-sandbox
+    uv export --frozen --package agentic-science-sandbox --no-dev --no-emit-workspace -o /tmp/sandbox-base-reqs.txt && \
+    uv pip install --python /app/.venv/bin/python --no-cache -r /tmp/sandbox-base-reqs.txt && \
+    uv pip install --python /app/.venv/bin/python --no-deps --no-cache ./packages/agentic-science-sandbox && \
+    rm -f /tmp/sandbox-base-reqs.txt
 
 
 FROM ${BASE_IMAGE} AS asc-sandbox-base

@@ -462,6 +462,14 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
     tpl_by_id = {t["proposal_id"]: t for t in session._blueprint["proposals_gen1"]}
     active = [p for p in session.proposals if not p.pruned and p.generation == session.generation]
 
+    session.evaluate_safety_gate(
+        "formalize_and_verify",
+        {
+            "generation": session.generation,
+            "proposals": [p.model_dump() for p in active],
+        },
+    )
+
     for prop in active:
         if prop.verification.checks and (
             prop.verification.status in ("VERIFIED", "WARNING")

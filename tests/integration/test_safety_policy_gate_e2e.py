@@ -133,6 +133,9 @@ async def test_safety_blocked_session_http_endpoints_return_403(tmp_path: Path) 
             p1 = await client.post(f"/api/sessions/{sid}/advance")
             assert p1.status_code == 200
 
+            # Clear in-memory cache to verify _get_or_restore_session_async preserves domain_plugin.
+            app_mod.SESSIONS.clear()
+
             # Phase 2 hits BLOCK -> HTTP 403 with error_code="safety_blocked"
             p2 = await client.post(f"/api/sessions/{sid}/advance")
             assert p2.status_code == 403
@@ -140,7 +143,7 @@ async def test_safety_blocked_session_http_endpoints_return_403(tmp_path: Path) 
             assert body["error_code"] == "safety_blocked"
             assert body["rule_id"] == "bio-hazard-42"
 
-            # Partial report and report.md must both be rejected with HTTP 403
+            # Partial report, report.md, resume?auto_run=true, mcts-rollout, fork, and directive must all return 403
             partial = await client.post(f"/api/sessions/{sid}/partial-report")
             assert partial.status_code == 403
             assert partial.json()["error_code"] == "safety_blocked"
@@ -148,6 +151,38 @@ async def test_safety_blocked_session_http_endpoints_return_403(tmp_path: Path) 
             report_md = await client.get(f"/api/sessions/{sid}/report.md")
             assert report_md.status_code == 403
             assert report_md.json()["error_code"] == "safety_blocked"
+
+            resumed = await client.post(f"/api/sessions/{sid}/resume?auto_run=true")
+            assert resumed.status_code == 403
+            assert resumed.json()["error_code"] == "safety_blocked"
+
+            mcts_resp = await client.post(f"/api/sessions/{sid}/mcts-rollout", json={"rollouts": 1})
+            assert mcts_resp.status_code == 403
+            assert mcts_resp.json()["error_code"] == "safety_blocked"
+
+            fork_resp = await client.post(
+                f"/api/sessions/{sid}/fork",
+                json={"parent_node_id": "root", "branch_directive": "bypass attempt"},
+            )
+            assert fork_resp.status_code == 403
+            assert fork_resp.json()["error_code"] == "safety_blocked"
+
+            dir_resp = await client.post(
+                f"/api/sessions/{sid}/directive",
+                json={"directive": "bypass attempt"},
+            )
+            assert dir_resp.status_code == 403
+            assert dir_resp.json()["error_code"] == "safety_blocked"
+
+            # Snapshot redacts generated proposals/critiques/report/tree when safety_blocked
+            snap_resp = await client.get(f"/api/sessions/{sid}")
+            assert snap_resp.status_code == 200
+            snap = snap_resp.json()
+            assert snap["safety_blocked"] is True
+            assert snap["proposals"] == []
+            assert snap["critiques"] == []
+            assert snap["report"] is None
+            assert snap["mcts_tree"]["nodes"] == {}
     finally:
         app_mod.create_app(PhysicsDomainPlugin())
         app_mod.set_persistence_store(orig_store)
