@@ -15,8 +15,14 @@ from backend import load_env_file
 def _isolated_environ(monkeypatch: pytest.MonkeyPatch) -> None:
     # `load_dotenv` writes straight into os.environ: give each test a throwaway copy.
     monkeypatch.setattr(os, "environ", os.environ.copy())
-    monkeypatch.delenv("VPI_DISABLE_DOTENV", raising=False)
-    monkeypatch.delenv("VPI_ENV_FILE", raising=False)
+    for key in (
+        "VPI_DISABLE_DOTENV",
+        "ASC_DISABLE_DOTENV",
+        "VPI_ENV_FILE",
+        "ASC_ENV_FILE",
+        "ASC_DOTENV_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 def _write(tmp_path: Path, body: str, mode: int = 0o600) -> Path:
@@ -75,3 +81,31 @@ def test_group_or_world_readable_file_is_warned_about(tmp_path: Path, caplog: py
 @pytest.mark.unit
 def test_default_location_is_the_project_root() -> None:
     assert backend._PROJECT_ROOT == Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.unit
+def test_core_load_env_file_prefers_asc_env_file_over_vpi_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_science_core
+
+    asc_file = tmp_path / "asc.env"
+    asc_file.write_text("ASC_CORE_TEST_KEY=from-asc\n")
+    asc_file.chmod(0o600)
+    vpi_file = tmp_path / "vpi.env"
+    vpi_file.write_text("ASC_CORE_TEST_KEY=from-vpi\n")
+    vpi_file.chmod(0o600)
+
+    monkeypatch.setenv("VPI_ENV_FILE", str(vpi_file))
+    assert agentic_science_core.load_env_file() == vpi_file
+    assert os.environ["ASC_CORE_TEST_KEY"] == "from-vpi"
+
+    monkeypatch.delenv("ASC_CORE_TEST_KEY", raising=False)
+    monkeypatch.setenv("ASC_ENV_FILE", str(asc_file))
+    assert agentic_science_core.load_env_file() == asc_file
+    assert os.environ["ASC_CORE_TEST_KEY"] == "from-asc"
+
+    monkeypatch.delenv("ASC_CORE_TEST_KEY", raising=False)
+    monkeypatch.setenv("ASC_DISABLE_DOTENV", "1")
+    assert agentic_science_core.load_env_file() is None
+    assert "ASC_CORE_TEST_KEY" not in os.environ

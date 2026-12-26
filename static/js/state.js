@@ -24,7 +24,7 @@ export const ROOM_SLOTS = {
 };
 
 export const ZONE_LABELS = {
-  library: "arXiv Library",
+  library: "Literature Library",
   chalkboard: "Chalkboard Hall",
   compute_lab: "Compute Lab",
   podium: "Seminar Podium",
@@ -58,7 +58,7 @@ export const TILE_META = [
   { id: "mcts", icon: "🌳", title: "MCTS Tree & Checkpoints" },
   { id: "lab", icon: "⚙️", title: "Compute Lab" },
   { id: "seminar", icon: "⚖️", title: "Seminar & Rubric" },
-  { id: "library", icon: "📚", title: "arXiv Library" },
+  { id: "library", icon: "📚", title: "Literature Library" },
   { id: "report", icon: "📄", title: "Final Publication" },
   { id: "sessions", icon: "💾", title: "Run History" },
 ];

@@ -1,60 +1,29 @@
 # Multi-stage hardened container image for vpi-sandbox service.
 # Layers physics compute verifiers (SymPy/SciPy/mpmath + optional Lean 4/Cadabra2) on top of
-# the domain-agnostic asc-sandbox-base layout (see docker/Dockerfile.sandbox-base).
-ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-311@sha256:a0bdb55576fc5b8d6704279307817828ef027e1065533ceba133fe9516003a6c
+# the domain-agnostic asc-sandbox-base image (see docker/Dockerfile.sandbox-base).
+ARG BASE_IMAGE=asc-sandbox-base:latest
 
 FROM ghcr.io/astral-sh/uv:0.6.2@sha256:01ddc2a91588f1210396433c79c9f58848ad668ea05bda895f5a1a31f2e5b64f AS uv_bin
-
-FROM ${BASE_IMAGE} AS builder
-
-USER 0
-WORKDIR /app
-
-# Copy static uv binary for locked dependency sync
-COPY --from=uv_bin /uv /usr/local/bin/uv
-
-COPY pyproject.toml uv.lock ./
-COPY packages/agentic-science-sandbox ./packages/agentic-science-sandbox
-RUN uv sync --frozen --no-default-groups --no-install-project --only-group sandbox
-
 
 FROM ${BASE_IMAGE} AS sympy
 
 USER 0
-RUN mkdir -p /work && chmod 755 /work && mkdir -p /app && chown -R 0:0 /app
-
 WORKDIR /app
 
-# Own /app as 0:0 (read-only to runtime UID 65532) so sandbox code cannot modify application files.
-COPY --from=builder --chown=0:0 /app/.venv /app/.venv
-COPY --chown=0:0 packages/agentic-science-sandbox/src/agentic_science_sandbox /app/agentic_science_sandbox
-COPY --chown=0:0 packages/vpi-physics/src/vpi_physics/verifiers /app/vpi_physics/verifiers
-COPY --chown=0:0 sandbox_service /app/sandbox_service
-COPY --chown=0:0 backend/core /app/backend/core
-COPY --chown=0:0 backend/domains /app/backend/domains
-COPY --chown=0:0 backend/provers /app/backend/provers
-COPY --chown=0:0 backend/schemas.py backend/metrics.py /app/backend/
-COPY --chown=0:0 sandbox_service/backend_init_stub.py /app/backend/__init__.py
+COPY --from=uv_bin /uv /usr/local/bin/uv
+COPY packages/vpi-physics /tmp/vpi-physics
 
-RUN rm -f /app/backend/provers/remote_client.py && chmod -R a+rX /app
+RUN uv pip install --python /app/.venv/bin/python --no-cache \
+      "sympy>=1.12" "numpy>=1.26.0" "scipy>=1.13.0" "mpmath>=1.3.0" && \
+    uv pip install --python /app/.venv/bin/python --no-deps --no-cache /tmp/vpi-physics && \
+    rm -rf /tmp/vpi-physics /usr/local/bin/uv && \
+    chown -R 0:0 /app && chmod -R a+rX /app
 
-ENV PATH="/app/.venv/bin:${PATH}" \
-    PYTHONPATH=/app \
-    PYTHONSAFEPATH=1 \
-    HOME=/tmp \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    ASC_SANDBOX_PLUGIN=physics \
-    OPENBLAS_MAIN_FREE=1 \
-    VECLIB_MAXIMUM_THREADS=1 \
-    OPENBLAS_NUM_THREADS=1 \
-    OMP_NUM_THREADS=1 \
-    MKL_NUM_THREADS=1 \
-    NUMEXPR_NUM_THREADS=1
+ENV ASC_SANDBOX_PLUGIN=physics
 
-# Build-time verification checks (zero httpx/fastapi/dotenv invariant preserved)
-RUN python -c "import scipy, mpmath, backend.provers, backend.domains.physics.verifiers, sandbox_service.server"
-RUN python -c "import importlib.util as u, sys; sys.exit(1 if u.find_spec('httpx') or u.find_spec('fastapi') or u.find_spec('dotenv') else 0)"
+# Build-time verification checks (zero httpx/fastapi/dotenv/core invariant preserved)
+RUN python -c "import scipy, mpmath, vpi_physics.verifiers.sandbox_plugin, agentic_science_sandbox.server, sandbox_service.server; from agentic_science_sandbox.registry import SandboxVerifierRegistry; r = SandboxVerifierRegistry(); r.load_plugin('physics'); assert set(r.registered_names()) == {'sympy', 'cadabra2', 'lean4'}"
+RUN python -c "import importlib.util as u, sys; sys.exit(1 if u.find_spec('httpx') or u.find_spec('fastapi') or u.find_spec('dotenv') or u.find_spec('agentic_science_core') else 0)"
 RUN python3 --version
 
 USER 65532:65532
@@ -62,9 +31,9 @@ WORKDIR /tmp
 EXPOSE 8091
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-    CMD ["python", "-m", "sandbox_service", "--healthcheck"]
+    CMD ["python", "-m", "agentic_science_sandbox", "--healthcheck"]
 
-CMD ["python", "-m", "sandbox_service"]
+CMD ["asc-sandbox"]
 
 
 FROM sympy AS full

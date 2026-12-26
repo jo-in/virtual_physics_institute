@@ -133,14 +133,22 @@ def test_noop_safety_gate_and_blocked_error() -> None:
 async def test_standalone_create_app_serves_manifest_and_static(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import agentic_science_core.app as core_app
+
     monkeypatch.setenv("ASC_DB_PATH", str(tmp_path / "toy_app.db"))
+    prev_plugin = core_app.ACTIVE_DOMAIN_PLUGIN
     plugin = _ToyStandalonePlugin()
-    app = create_app(plugin)
-    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5000))
-    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-        resp = await client.get("/api/domain/manifest")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["domain_id"] == "toy"
-        assert body["namespace_prefix"] == "toy"
-        assert len(body["zones"]) == 2
+    try:
+        app = create_app(plugin)
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            resp = await client.get("/api/domain/manifest")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["domain_id"] == "toy"
+            assert body["namespace_prefix"] == "toy"
+            assert len(body["zones"]) == 2
+    finally:
+        core_app.ACTIVE_DOMAIN_PLUGIN = prev_plugin
+        if prev_plugin is not None:
+            core_app._apply_domain_namespace(prev_plugin)

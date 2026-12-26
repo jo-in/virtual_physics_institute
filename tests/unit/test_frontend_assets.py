@@ -194,6 +194,8 @@ def test_physics_domain_ui_controls_and_module_wired() -> None:
 
     assert 'export const DOMAIN_ID = "physics";' in physics_js
     assert "export function initDomainModule(" in physics_js
+    assert '"/static/js/state.js"' in physics_js
+    assert '"./state.js"' not in physics_js
     assert "data-inspect-extraction=" in chalkboard_js
     assert "data-extract-latex=" in chalkboard_js
     assert 'closest("[data-inspect-extraction]")' in main_js

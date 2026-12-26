@@ -55,3 +55,17 @@ async def test_api_responses_are_not_cacheable_but_static_assets_are_untouched()
     assert ok.headers["cache-control"] == "no-store"
     assert auth_status.headers["cache-control"] == "no-store"
     assert "no-store" not in index.headers.get("cache-control", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_domain_module_and_state_module_are_served_with_valid_import() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        domain_mod = await client.get("/static/domain/domain_physics.js")
+        state_mod = await client.get("/static/js/state.js")
+
+    assert domain_mod.status_code == 200
+    assert state_mod.status_code == 200
+    assert '"/static/js/state.js"' in domain_mod.text
+    assert '"./state.js"' not in domain_mod.text

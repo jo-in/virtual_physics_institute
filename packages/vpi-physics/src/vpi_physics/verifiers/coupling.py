@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import ast
 import re
+from typing import TYPE_CHECKING
 
-from agentic_science_core.schemas import VerificationArtifact
 from agentic_science_sandbox.sandbox import count_meaningful_assertions
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from agentic_science_core.schemas import VerificationArtifact
+else:
+    try:
+        from agentic_science_core.schemas import VerificationArtifact
+    except ImportError:
+        from agentic_science_sandbox.models import VerificationArtifact
 
 _SYMBOLIC_PRIMITIVES = frozenset(
     {

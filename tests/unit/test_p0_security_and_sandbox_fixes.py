@@ -654,7 +654,14 @@ def test_p0_17_effective_scope_scheme_honors_trusted_proxy_only(monkeypatch: pyt
 
 @pytest.mark.static
 def test_p0_17_app_wires_effective_request_scheme_and_compose_sets_trusted_proxies() -> None:
-    app_src = (ROOT / "backend" / "app.py").read_text(encoding="utf-8")
+    app_src = (
+        ROOT
+        / "packages"
+        / "agentic-science-core"
+        / "src"
+        / "agentic_science_core"
+        / "app.py"
+    ).read_text(encoding="utf-8")
     assert "cookie_secure_flag(effective_request_scheme(request))" in app_src
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "VPI_TRUSTED_PROXIES: ${VPI_TRUSTED_PROXIES:-${VPI_NGINX_IP:-172.28.0.10}}" in compose

@@ -291,6 +291,14 @@ def set_scale_backends(
     EVENT_PUBSUB = pubsub
 
 
+def _active_default_roster() -> list[AgentProfile]:
+    if ACTIVE_DOMAIN_PLUGIN is not None and hasattr(ACTIVE_DOMAIN_PLUGIN, "default_roster"):
+        roster = list(ACTIVE_DOMAIN_PLUGIN.default_roster())
+        if roster:
+            return roster
+    return list(DEFAULT_ROSTER)
+
+
 def get_max_cached_sessions() -> int:
     """Return configured LRU cap for in-memory cached sessions (ASC_MAX_CACHED_SESSIONS / VPI_MAX_CACHED_SESSIONS)."""
     raw = get_env("MAX_CACHED_SESSIONS", "")
@@ -992,7 +1000,7 @@ async def list_researchers(
     researchers = (
         await asyncio.to_thread(STORE.list_researchers, include_inactive=include_inactive)
         if STORE
-        else DEFAULT_ROSTER
+        else _active_default_roster()
     )
     return {"researchers": [r.model_dump() for r in researchers]}
 
@@ -1302,7 +1310,7 @@ async def get_presets(principal: CurrentPrincipal) -> dict[str, Any]:
     active_roster = (
         await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
         if STORE
-        else DEFAULT_ROSTER
+        else _active_default_roster()
     )
     scenarios_list = (
         list(ACTIVE_DOMAIN_PLUGIN.preset_scenarios().values())
@@ -1375,10 +1383,10 @@ async def test_llm_endpoint(
         roster = (
             await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
             if STORE
-            else DEFAULT_ROSTER
+            else _active_default_roster()
         )
         if not roster:
-            roster = DEFAULT_ROSTER
+            roster = _active_default_roster()
         resolved = resolve_agent_llm_configs(
             default_config=req.llm_config,
             decorrelation_preset=req.decorrelation_preset,
@@ -1455,7 +1463,7 @@ async def create_session(
         active_roster = (
             await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
             if STORE
-            else DEFAULT_ROSTER
+            else _active_default_roster()
         )
         active_agent_ids = {a.agent_id for a in active_roster}
         has_live_override = any(
@@ -1482,7 +1490,7 @@ async def create_session(
                 active_roster = (
                     await asyncio.to_thread(STORE.list_researchers, include_inactive=False)
                     if STORE
-                    else DEFAULT_ROSTER
+                    else _active_default_roster()
                 )
             preview_configs = resolve_agent_llm_configs(
                 req.llm_config,

@@ -35,7 +35,7 @@ from .schemas import (
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_SQLITE_PATH = BASE_DIR / "data" / "physics_institute.db"
-MIGRATIONS_DIR = BASE_DIR / "migrations"
+MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 DEFAULT_DB_POOL_MIN = 2
 DEFAULT_DB_POOL_MAX = 10
 DEFAULT_TABLE_PREFIX = "vpi_"
@@ -658,6 +658,13 @@ class PersistenceStore:
             )
             return [str(r[0]) for r in cur.fetchall()]
 
+    def _default_roster(self) -> list[AgentProfile]:
+        if self._domain_plugin is not None and hasattr(self._domain_plugin, "default_roster"):
+            roster = list(self._domain_plugin.default_roster())
+            if roster:
+                return roster
+        return list(DEFAULT_ROSTER)
+
     def init_db(self) -> None:
         self.apply_migrations()
         if not self._seed_defaults:
@@ -667,9 +674,13 @@ class PersistenceStore:
                 self._domain_plugin.seed_defaults(self)
             return
         if self.table_prefix == DEFAULT_TABLE_PREFIX:
-            from .registry import load_domain_plugin
+            from .registry import PluginNotFoundError, load_domain_plugin
 
-            plugin = load_domain_plugin()
+            try:
+                plugin = load_domain_plugin()
+            except PluginNotFoundError:
+                return
+            self._domain_plugin = plugin
             if hasattr(plugin, "seed_defaults"):
                 plugin.seed_defaults(self)
 
@@ -979,7 +990,7 @@ class PersistenceStore:
             rows = cur.fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
-                agent_count = int(r[17]) if r[17] is not None and int(r[17]) > 0 else len(DEFAULT_ROSTER)
+                agent_count = int(r[17]) if r[17] is not None and int(r[17]) > 0 else len(self._default_roster())
                 out.append(
                     {
                         "session_id": r[0],
@@ -1190,7 +1201,7 @@ class PersistenceStore:
                             for p in self._domain_plugin.default_roster()
                             if include_inactive or p.is_active
                         ]
-                    return [p for p in DEFAULT_ROSTER if include_inactive or p.is_active]
+                    return [p for p in self._default_roster() if include_inactive or p.is_active]
                 return [
                     AgentProfile(
                         agent_id=str(r[0]),
@@ -1211,7 +1222,7 @@ class PersistenceStore:
             msg = str(exc).lower()
             if "no such table" in msg or "does not exist" in msg:
                 logger.warning("vpi_researchers table not initialized yet; falling back to DEFAULT_ROSTER")
-                return [p for p in DEFAULT_ROSTER if include_inactive or p.is_active]
+                return [p for p in self._default_roster() if include_inactive or p.is_active]
             raise
 
     def get_researcher(self, agent_id: str) -> AgentProfile | None:

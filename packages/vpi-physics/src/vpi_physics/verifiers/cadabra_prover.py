@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from agentic_science_core.schemas import ProverCheckResult
+from agentic_science_sandbox.models import ProverCheckResult
 from agentic_science_sandbox.sandbox import (
     SandboxOutputLimitError,
     UnsafeVerificationCodeError,

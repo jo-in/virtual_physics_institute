@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from agentic_science_core.schemas import ProverCheckResult, VerificationArtifact
+from typing import TYPE_CHECKING
+
+from agentic_science_sandbox.models import ProverCheckResult
 from agentic_science_sandbox.sandbox import (
     UnsafeVerificationCodeError,
     _execute_python_sandbox,
@@ -11,6 +13,14 @@ from agentic_science_sandbox.sandbox import (
     resolve_verifier_hook,
     validate_verification_ast,
 )
+
+if TYPE_CHECKING:
+    from agentic_science_core.schemas import VerificationArtifact
+else:
+    try:
+        from agentic_science_core.schemas import VerificationArtifact
+    except ImportError:
+        from agentic_science_sandbox.models import VerificationArtifact
 
 
 def run_sympy_check(

@@ -13,8 +13,8 @@ from backend.core.contracts import SafetyVerdict
 from backend.core.safety import SafetyAuditRecord
 from backend.persistence import (
     _FALLBACK_DOMAIN_ID_AND_SAFETY_AUDIT_DDL,
+    _FALLBACK_MIGRATION_009_DDL,
     _FALLBACK_PROJECTS_DDL,
-    _FALLBACK_QCD_VACUUM_DE_DDL,
     _FALLBACK_ROLES_DDL,
     _FALLBACK_ROSTER_DDL,
     _FALLBACK_TIER2_LIVE_PROJECTS_DDL,
@@ -246,7 +246,7 @@ def test_fallback_ddl_matches_updated_migration_files() -> None:
         ("005_researcher_roster.sql", _FALLBACK_ROSTER_DDL),
         ("006_researcher_roles.sql", _FALLBACK_ROLES_DDL),
         ("007_projects.sql", _FALLBACK_PROJECTS_DDL),
-        ("009_qcd_vacuum_dark_energy.sql", _FALLBACK_QCD_VACUUM_DE_DDL),
+        ("009_qcd_vacuum_dark_energy.sql", _FALLBACK_MIGRATION_009_DDL),
         ("015_tier2_live_projects.sql", _FALLBACK_TIER2_LIVE_PROJECTS_DDL),
         ("017_domain_id_and_safety_audit.sql", _FALLBACK_DOMAIN_ID_AND_SAFETY_AUDIT_DDL),
     ]

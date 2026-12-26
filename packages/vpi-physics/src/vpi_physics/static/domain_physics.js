@@ -1,6 +1,6 @@
 /* Physics domain UI module loaded dynamically from GET /api/domain/manifest. */
 
-import { state } from "./state.js";
+import { state } from "/static/js/state.js";
 
 export const DOMAIN_ID = "physics";
 

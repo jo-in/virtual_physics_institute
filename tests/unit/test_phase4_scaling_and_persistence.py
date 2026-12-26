@@ -35,7 +35,7 @@ from backend.worker import (
         ("006_researcher_roles.sql", persistence._FALLBACK_ROLES_DDL),
         ("007_projects.sql", persistence._FALLBACK_PROJECTS_DDL),
         ("008_auth_sessions.sql", persistence._FALLBACK_AUTH_SESSIONS_DDL),
-        ("009_qcd_vacuum_dark_energy.sql", persistence._FALLBACK_QCD_VACUUM_DE_DDL),
+        ("009_qcd_vacuum_dark_energy.sql", persistence._FALLBACK_MIGRATION_009_DDL),
     ],
 )
 def test_fallback_ddl_matches_migration_files(filename: str, fallback_ddl: str) -> None:
