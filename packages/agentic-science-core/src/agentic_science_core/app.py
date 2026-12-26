@@ -2014,7 +2014,7 @@ async def download_report_markdown(
     principal: CurrentPrincipal,
 ) -> Any:
     session = await _get_or_restore_session_async(session_id, principal)
-    if session.safety_blocked:
+    if getattr(session, "safety_blocked", False):
         return _safety_blocked_response(
             reason=session.safety_block_reason
             or "Report download suppressed: session blocked by safety policy gate.",
@@ -2052,7 +2052,7 @@ async def stream_session_events(
     after_seq: int = Query(default=0, ge=0),
 ) -> Any:
     session = await _get_or_restore_session_async(session_id, principal)
-    if session.safety_blocked:
+    if getattr(session, "safety_blocked", False):
         return _safety_blocked_response(
             reason=session.safety_block_reason
             or "Event stream suppressed: session blocked by safety policy gate.",
