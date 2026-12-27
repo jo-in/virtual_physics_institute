@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import subprocess  # nosec B404 - static syntax check runs fixed `sh -n` on local Dockerfile text
@@ -187,3 +188,31 @@ def test_sandbox_dockerfiles_full_stage_case_syntax_and_ci_smoke_coverage() -> N
         "docker build -f packages/vci-chemistry/Dockerfile.sandbox ",
     ):
         assert required_snippet in ci_wf, f"CI docker-sandbox-smoke missing: {required_snippet}"
+
+
+@pytest.mark.static
+def test_domain_plugin_init_modules_stay_sandbox_importable() -> None:
+    """Domain plugin __init__.py must not eagerly import core-dependent modules at top level."""
+    for init_rel in (
+        "packages/vibe-bio/src/vibe_bio/__init__.py",
+        "packages/vci-chemistry/src/vci_chemistry/__init__.py",
+        "packages/vpi-physics/src/vpi_physics/__init__.py",
+    ):
+        tree = ast.parse((ROOT / init_rel).read_text(encoding="utf-8"), filename=init_rel)
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("agentic_science_core"), (
+                        f"{init_rel} eagerly imports {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod not in {"plugin", "safety"} and not mod.startswith("agentic_science_core"), (
+                    f"{init_rel} eagerly imports from {mod!r}"
+                )
+
+    from vci_chemistry import ChemistryDomainPlugin, ChemSafetyPolicyGate
+    from vibe_bio import BiosafetyPolicyGate, VibeDomainPlugin
+
+    assert VibeDomainPlugin is not None and BiosafetyPolicyGate is not None
+    assert ChemistryDomainPlugin is not None and ChemSafetyPolicyGate is not None
