@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess  # nosec B404 - static syntax check runs fixed `sh -n` on local Dockerfile text
 from pathlib import Path
 
 import pytest
@@ -153,3 +156,34 @@ def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> N
     rel_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "\n            asc-sandbox-base:local\n" not in rel_wf
     assert "BASE_IMAGE=asc-sandbox-base:local" not in rel_wf
+
+
+@pytest.mark.static
+def test_sandbox_dockerfiles_full_stage_case_syntax_and_ci_smoke_coverage() -> None:
+    """Prevent shell syntax regressions in the full sandbox stage and keep CI smoke coverage complete."""
+    sh_bin = shutil.which("sh")
+    for df_rel in ("Dockerfile.sandbox", "packages/vpi-physics/Dockerfile.sandbox"):
+        text = (ROOT / df_rel).read_text(encoding="utf-8")
+        assert 'Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1; };' not in text, df_rel
+        assert '*) echo "ERROR: Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1 ;;' in text, df_rel
+
+        if sh_bin:
+            match = re.search(
+                r'RUN (if \[ "\$\{INSTALL_LEAN4\}" = "1" \]; then.*?^\s*fi)\s*$',
+                text,
+                flags=re.MULTILINE | re.DOTALL,
+            )
+            assert match is not None, f"Missing INSTALL_LEAN4 RUN block in {df_rel}"
+            script = re.sub(r"\\\r?\n", "\n", match.group(1))
+            # nosec B603 - fixed local `sh -n` syntax check with no shell=True
+            subprocess.run([sh_bin, "-n"], input=script, text=True, check=True)
+
+    ci_wf = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    for required_snippet in (
+        "docker build -f Dockerfile ",
+        "docker build -f Dockerfile.sandbox --target full ",
+        "docker build -f packages/vpi-physics/Dockerfile.sandbox --target full ",
+        "docker build -f packages/vibe-bio/Dockerfile.sandbox ",
+        "docker build -f packages/vci-chemistry/Dockerfile.sandbox ",
+    ):
+        assert required_snippet in ci_wf, f"CI docker-sandbox-smoke missing: {required_snippet}"
