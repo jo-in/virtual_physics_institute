@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import subprocess  # nosec B404
@@ -171,10 +172,58 @@ _CADABRA_RUNTIME_GUARD_PREAMBLE = (
     "_vpi_sys.addaudithook(_vpi_cdb_audit)\n"
     "_vpi_sys.meta_path[:] = [m for m in _vpi_sys.meta_path if getattr(m, '__name__', '') != 'PathFinder']\n"
     "_vpi_b = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)\n"
-    "for _vpi_k in ('exec', 'eval', 'compile', 'open', 'input', 'breakpoint', 'help', 'dir', 'vars', 'globals', 'locals', 'getattr', 'setattr', 'delattr'):\n"
+    "for _vpi_k in ('__import__', 'exec', 'eval', 'compile', 'open', 'input', 'breakpoint', 'help', 'type', 'super', 'object', 'dir', 'vars', 'globals', 'locals', 'getattr', 'setattr', 'delattr'):\n"
     "    _vpi_b.pop(_vpi_k, None)\n"
     "del _vpi_sys, _vpi_cdb_audit, _vpi_b, _vpi_k\n\n"
 )
+
+
+def _is_constant_expr(node: ast.expr) -> bool:
+    """Return True if an AST expression contains only literal constants/operators."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp):
+        return _is_constant_expr(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_constant_expr(node.left) and _is_constant_expr(node.right)
+    if isinstance(node, ast.BoolOp):
+        return all(_is_constant_expr(v) for v in node.values)
+    if isinstance(node, ast.Compare):
+        return _is_constant_expr(node.left) and all(_is_constant_expr(c) for c in node.comparators)
+    return False
+
+
+def _strip_balanced_outer_parens(expr: str) -> str:
+    """Strip outer parentheses only when the opening `(` matches the final `)`."""
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _has_top_level_comma(expr: str) -> bool:
+    depth = 0
+    for ch in expr:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            return True
+    return False
 
 
 def _has_nontrivial_top_level_assert(uncommented: str) -> bool:
@@ -182,19 +231,30 @@ def _has_nontrivial_top_level_assert(uncommented: str) -> bool:
     for raw_line in uncommented.splitlines():
         if not raw_line or raw_line[0] in (" ", "\t"):
             continue
-        m = re.match(r"^assert(?:\s+|\()(.+)$", raw_line.strip())
+        stripped = raw_line.strip()
+        m = re.match(r"^assert(?:\s+|\()(.+)$", stripped)
         if not m:
             continue
-        body = m.group(1).strip()
-        if raw_line.strip().startswith("assert(") and body.endswith(")"):
-            body = body[:-1].strip()
-        cond = body.split(",", 1)[0].strip()
-        while cond.startswith("(") and cond.endswith(")"):
-            cond = cond[1:-1].strip()
-        norm = re.sub(r"\s+", " ", cond).lower()
-        if not norm or norm in _TRIVIAL_ASSERT_CONDITIONS or norm.isdigit():
-            continue
-        return True
+        try:
+            tree = ast.parse(stripped)
+        except SyntaxError:
+            body = m.group(1).strip()
+            if stripped.startswith("assert(") and body.endswith(")"):
+                inner = body[:-1].strip()
+                if _has_top_level_comma(inner):
+                    continue
+                cond = _strip_balanced_outer_parens(inner)
+            else:
+                cond = _strip_balanced_outer_parens(body.split(",", 1)[0].strip())
+            norm = re.sub(r"\s+", " ", cond).lower()
+            if not norm or norm in _TRIVIAL_ASSERT_CONDITIONS or norm.isdigit():
+                continue
+            return True
+        if len(tree.body) == 1 and isinstance(tree.body[0], ast.Assert):
+            test = tree.body[0].test
+            if isinstance(test, ast.Tuple) or _is_constant_expr(test):
+                continue
+            return True
     return False
 
 

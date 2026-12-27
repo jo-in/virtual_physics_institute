@@ -370,6 +370,7 @@ class RedisJobQueue:
     )
     _REQUEUE_ITEM_LUA = (
         "if redis.call('LREM', KEYS[1], 1, ARGV[1]) > 0 then "
+        "redis.call('HDEL', KEYS[4], ARGV[3]) "
         "local items = redis.call('LRANGE', KEYS[3], 0, -1) "
         "for _, item in ipairs(items) do "
         "local ok, decoded = pcall(cjson.decode, item) "
@@ -493,16 +494,16 @@ class RedisJobQueue:
                 if hasattr(client, "eval"):
                     requeued = await client.eval(
                         self._REQUEUE_ITEM_LUA,
-                        3,
+                        4,
                         self.PROCESSING_KEY,
                         self.QUEUED_SET_KEY,
                         self.QUEUE_KEY,
+                        self.CLAIMED_AT_KEY,
                         raw,
                         job.session_id,
+                        job.job_id,
                     )
                     if requeued:
-                        if hasattr(client, "hdel"):
-                            await client.hdel(self.CLAIMED_AT_KEY, job.job_id)
                         count += 1
                     continue
                 removed = await client.lrem(self.PROCESSING_KEY, 1, raw)
@@ -536,6 +537,8 @@ class RedisJobQueue:
             try:
                 job = DeliberationJob.from_json(raw)
                 await client.sadd(self.QUEUED_SET_KEY, job.session_id)
+                if hasattr(client, "hdel"):
+                    await client.hdel(self.CLAIMED_AT_KEY, job.job_id)
             except (ValueError, KeyError, TypeError):
                 pass
             count += 1

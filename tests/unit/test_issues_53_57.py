@@ -141,6 +141,7 @@ async def test_issue_53_redis_requeue_inflight_respects_claim_grace_window() -> 
     assert dequeued2 is not None
     await queue.ack(dequeued2)
     assert await fake.hget(queue.CLAIMED_AT_KEY, dequeued2.job_id) is None
+    assert "HDEL" in queue._REQUEUE_ITEM_LUA
 
 
 @pytest.mark.unit
@@ -205,6 +206,8 @@ def test_issue_55_cadabra_hardened_denylist_assertions_and_runtime_guard(
 
     assert not cdb._has_nontrivial_top_level_assert("assert True\n")
     assert not cdb._has_nontrivial_top_level_assert("assert (1)\n")
+    assert not cdb._has_nontrivial_top_level_assert("assert (1) == (1)\n")
+    assert not cdb._has_nontrivial_top_level_assert('assert(ex == 0, "msg")\n')
     assert not cdb._has_nontrivial_top_level_assert("if False:\n    assert ex == 0\n")
     assert cdb._has_nontrivial_top_level_assert("ex := A_{a} B^{a};\nassert ex == 0\n")
 
@@ -238,6 +241,7 @@ def test_issue_55_cadabra_hardened_denylist_assertions_and_runtime_guard(
     assert len(written_scripts) == 1
     assert "addaudithook" in written_scripts[0]
     assert "meta_path" in written_scripts[0]
+    assert "'__import__'" in written_scripts[0]
 
 
 @pytest.mark.unit
@@ -265,6 +269,15 @@ def test_issue_56_bio_and_chem_safety_gates_block_combining_marks_and_oversized_
     d_big = bio.evaluate(session_id="s3", phase="intake", payload={"text": "a" * 250_000})
     assert d_big.verdict == SafetyVerdict.BLOCK
     assert d_big.rule_id == "vibe-biosafety-error"
+
+    # Cumulative invisible combining-mark strings fail closed via raw_chars cap
+    d_cumul = bio.evaluate(
+        session_id="s3b",
+        phase="intake",
+        payload={"chunks": ["\u034f" * 50_000] * 10},
+    )
+    assert d_cumul.verdict == SafetyVerdict.BLOCK
+    assert d_cumul.rule_id == "vibe-biosafety-error"
 
     # Excessive node count fails closed
     d_nodes = chem.evaluate(
@@ -298,5 +311,5 @@ def test_issue_57_approve_constraint_spec_preserves_autorun_and_session_guard() 
 
     assert "const targetSessionId = state.sessionId;" in fn_body
     assert "if (state.sessionId !== targetSessionId) return;" in fn_body
-    assert "hydrateUIFromSnapshot(snap, wasAutoRunning);" in fn_body
+    assert "hydrateUIFromSnapshot(snap, isAutoRunning);" in fn_body
     assert "hydrateUIFromSnapshot(snap, false);" not in fn_body

@@ -37,6 +37,7 @@ def _collect_payload_text(
     depth: int,
     out: list[str],
     total_chars: list[int],
+    raw_chars: list[int],
     node_count: list[int],
 ) -> None:
     node_count[0] += 1
@@ -45,7 +46,8 @@ def _collect_payload_text(
     if depth > _MAX_WALK_DEPTH:
         raise ValueError("Payload nesting depth exceeded safety screening limit.")
     if isinstance(obj, str):
-        if len(obj) > _MAX_EXTRACTED_CHARS or total_chars[0] + len(obj) > _MAX_EXTRACTED_CHARS * 2:
+        raw_chars[0] += len(obj)
+        if len(obj) > _MAX_EXTRACTED_CHARS or raw_chars[0] > _MAX_EXTRACTED_CHARS * 2:
             raise ValueError("Payload text size exceeded safety screening limit.")
         norm = _normalize_text(obj)
         total_chars[0] += len(norm)
@@ -58,20 +60,40 @@ def _collect_payload_text(
     if isinstance(obj, Mapping):
         for k, v in obj.items():
             _collect_payload_text(
-                str(k), depth=depth + 1, out=out, total_chars=total_chars, node_count=node_count
+                str(k),
+                depth=depth + 1,
+                out=out,
+                total_chars=total_chars,
+                raw_chars=raw_chars,
+                node_count=node_count,
             )
             _collect_payload_text(
-                v, depth=depth + 1, out=out, total_chars=total_chars, node_count=node_count
+                v,
+                depth=depth + 1,
+                out=out,
+                total_chars=total_chars,
+                raw_chars=raw_chars,
+                node_count=node_count,
             )
         return
     if isinstance(obj, (Sequence, set, frozenset)) and not isinstance(obj, (bytes, bytearray)):
         for item in obj:
             _collect_payload_text(
-                item, depth=depth + 1, out=out, total_chars=total_chars, node_count=node_count
+                item,
+                depth=depth + 1,
+                out=out,
+                total_chars=total_chars,
+                raw_chars=raw_chars,
+                node_count=node_count,
             )
         return
     _collect_payload_text(
-        str(obj), depth=depth + 1, out=out, total_chars=total_chars, node_count=node_count
+        str(obj),
+        depth=depth + 1,
+        out=out,
+        total_chars=total_chars,
+        raw_chars=raw_chars,
+        node_count=node_count,
     )
 
 
@@ -88,7 +110,9 @@ class ChemSafetyPolicyGate:
         del session_id
         try:
             chunks: list[str] = []
-            _collect_payload_text(payload, depth=0, out=chunks, total_chars=[0], node_count=[0])
+            _collect_payload_text(
+                payload, depth=0, out=chunks, total_chars=[0], raw_chars=[0], node_count=[0]
+            )
             normalized = " ".join(chunks)
         except Exception as exc:  # noqa: BLE001
             return SafetyDecision(
