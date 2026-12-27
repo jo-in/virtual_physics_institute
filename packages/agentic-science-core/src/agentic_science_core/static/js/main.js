@@ -1018,24 +1018,31 @@ async function sendDirective() {
 
 async function approveConstraintSpec(btn) {
   if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
+  const cancelBtn = document.getElementById("cancel-btn");
+  const wasAutoRunning = Boolean(cancelBtn && !cancelBtn.classList.contains("hidden"));
   if (btn) btn.disabled = true;
   try {
-    const resp = await fetch(`/api/sessions/${encodeURIComponent(state.sessionId)}/constraint-spec/approve`, {
+    const resp = await fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}/constraint-spec/approve`, {
       method: "POST",
     });
+    if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       try {
         const err = await resp.json();
         if (typeof err.detail === "string") detail = err.detail;
       } catch (_) {}
+      if (state.sessionId !== targetSessionId) return;
       appendFeedItem("Failed to approve Phase 0 spec", detail, false);
       if (btn) btn.disabled = false;
       return;
     }
     const snap = await resp.json();
-    hydrateUIFromSnapshot(snap, false);
+    if (state.sessionId !== targetSessionId) return;
+    hydrateUIFromSnapshot(snap, wasAutoRunning);
   } catch (_) {
+    if (state.sessionId !== targetSessionId) return;
     appendFeedItem("Failed to approve Phase 0 spec", "Network error", false);
     if (btn) btn.disabled = false;
   }

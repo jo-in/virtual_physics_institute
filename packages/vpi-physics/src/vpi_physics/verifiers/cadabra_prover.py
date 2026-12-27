@@ -26,6 +26,7 @@ _FORBIDDEN_CDB_PATTERNS = re.compile(
     r"__"
     r"|(?<![A-Za-z0-9_])(?:import|from|open|eval|exec|compile|getattr|setattr|delattr|globals|locals|"
     r"vars|input|breakpoint|exit|quit|memoryview|os|sys|subprocess|system|popen|importlib|builtins|pickle|"
+    r"help|type|super|object|dir|match|case|"
     r"ctypes|ctypeslib|f2py|socket|lambda|"
     r"gi_frame|gi_code|cr_frame|cr_code|ag_frame|ag_code|"
     r"f_builtins|f_globals|f_locals|f_back|f_code|tb_frame|tb_next|co_consts|"
@@ -153,6 +154,48 @@ def _strip_cadabra_comments_and_strings(cdb_code: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+_TRIVIAL_ASSERT_CONDITIONS = frozenset({"true", "1", "not false", "0 == 0", "1 == 1", "0==0", "1==1"})
+
+# Runtime sandbox guard prepended to temporary native Cadabra2 `.cdb` scripts.
+_CADABRA_RUNTIME_GUARD_PREAMBLE = (
+    "import sys as _vpi_sys\n"
+    "def _vpi_cdb_audit(event, args):\n"
+    "    if event.startswith(('subprocess.', 'socket.', 'ctypes.')) or event in (\n"
+    "        'os.system', 'os.popen', 'code.__new__', 'sys.settrace', 'sys.setprofile'\n"
+    "    ) or event.startswith('os.posix_spawn'):\n"
+    "        raise PermissionError('sandbox: blocked event ' + event)\n"
+    "    if event == 'open' and len(args) >= 2 and isinstance(args[1], str) and any(m in args[1] for m in 'wax+'):\n"
+    "        raise PermissionError('sandbox: file write blocked')\n"
+    "_vpi_sys.addaudithook(_vpi_cdb_audit)\n"
+    "_vpi_sys.meta_path[:] = [m for m in _vpi_sys.meta_path if getattr(m, '__name__', '') != 'PathFinder']\n"
+    "_vpi_b = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)\n"
+    "for _vpi_k in ('exec', 'eval', 'compile', 'open', 'input', 'breakpoint', 'help', 'dir', 'vars', 'globals', 'locals', 'getattr', 'setattr', 'delattr'):\n"
+    "    _vpi_b.pop(_vpi_k, None)\n"
+    "del _vpi_sys, _vpi_cdb_audit, _vpi_b, _vpi_k\n\n"
+)
+
+
+def _has_nontrivial_top_level_assert(uncommented: str) -> bool:
+    """Return True iff `uncommented` has at least one top-level, non-tautological `assert`."""
+    for raw_line in uncommented.splitlines():
+        if not raw_line or raw_line[0] in (" ", "\t"):
+            continue
+        m = re.match(r"^assert(?:\s+|\()(.+)$", raw_line.strip())
+        if not m:
+            continue
+        body = m.group(1).strip()
+        if raw_line.strip().startswith("assert(") and body.endswith(")"):
+            body = body[:-1].strip()
+        cond = body.split(",", 1)[0].strip()
+        while cond.startswith("(") and cond.endswith(")"):
+            cond = cond[1:-1].strip()
+        norm = re.sub(r"\s+", " ", cond).lower()
+        if not norm or norm in _TRIVIAL_ASSERT_CONDITIONS or norm.isdigit():
+            continue
+        return True
+    return False
 
 
 def validate_cadabra_code(cdb_code: str) -> None:
@@ -512,7 +555,7 @@ def run_cadabra_verification(
                 stderr="Native Cadabra2 scripts may not use try/except blocks that can swallow failed assertions.",
                 duration_ms=round(elapsed_ms, 2),
             )
-        has_native_assert = bool(re.search(r"(?<![A-Za-z0-9_])assert(?:\s|\()", uncommented))
+        has_native_assert = _has_nontrivial_top_level_assert(uncommented)
         if not has_native_assert:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             return ProverCheckResult(
@@ -521,12 +564,12 @@ def run_cadabra_verification(
                 code=cdb_code,
                 status="FAILED",
                 stdout="",
-                stderr="Native Cadabra2 script must contain at least one explicit assert statement.",
+                stderr="Native Cadabra2 script must contain at least one top-level non-trivial assert statement.",
                 duration_ms=round(elapsed_ms, 2),
             )
         with tempfile.TemporaryDirectory(prefix="vpi-cadabra-") as scratch:
             script_path = Path(scratch) / "check.cdb"
-            script_path.write_text(cdb_code)
+            script_path.write_text(_CADABRA_RUNTIME_GUARD_PREAMBLE + cdb_code)
             try:
                 proc = _run_native_contained(
                     [cdb_bin, str(script_path)],

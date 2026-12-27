@@ -1831,10 +1831,22 @@ def _run_bounded_subprocess(
 _EXTRA_SECRET_MOUNT_DIRS: set[str] = set()
 
 
+def _is_shared_temp_dir(path: str) -> bool:
+    """Return True when `path` is `/` or the system temp root (`/tmp`, `tempfile.gettempdir()`)."""
+    raw = str(path).strip()
+    if not raw or raw == "/":
+        return True
+    real = os.path.realpath(raw)
+    temp_roots = {os.path.realpath(tempfile.gettempdir())}
+    if os.name == "posix":
+        temp_roots.add(os.path.realpath("/tmp"))  # nosec B108 - comparing against system /tmp root
+    return real in temp_roots or real == "/"
+
+
 def register_secret_mount_dir(path: str | Path) -> None:
     """Register a secret mount directory to mask with tmpfs when bubblewrap is usable."""
     raw = str(path).strip()
-    if raw and raw != "/":
+    if raw and not _is_shared_temp_dir(raw):
         _EXTRA_SECRET_MOUNT_DIRS.add(raw)
 
 
@@ -1853,6 +1865,8 @@ def _bwrap_is_usable(bwrap_bin: str) -> bool:
                 "/dev",
                 "--proc",
                 "/proc",
+                "--unshare-pid",
+                "--unshare-net",
                 # Mounts a private in-memory tmpfs over /tmp inside the bwrap probe namespace (bandit B108).
                 "--tmpfs",
                 "/tmp",  # nosec B108
@@ -1886,7 +1900,7 @@ def _secret_mount_dirs() -> list[str]:
                 candidates.append(parent)
     existing: list[str] = []
     for path in dict.fromkeys(candidates):
-        if os.path.isdir(path):
+        if os.path.isdir(path) and not _is_shared_temp_dir(path):
             existing.append(os.path.realpath(path))
     return list(dict.fromkeys(existing))
 
@@ -1957,7 +1971,7 @@ def _run_native_contained(
     ]
     effective_home = home_dir or cwd
     secret_dirs = _secret_mount_dirs() if os.name == "posix" else []
-    if os.name == "posix" and secret_dirs:
+    if os.name == "posix":
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin and _bwrap_is_usable(bwrap_bin):
             cwd_real = os.path.realpath(cwd)
@@ -1978,6 +1992,11 @@ def _run_native_contained(
                 "/dev",
                 "--proc",
                 "/proc",
+                "--unshare-pid",
+                "--unshare-net",
+                # Mounts a private in-memory tmpfs over /tmp inside the bwrap namespace (bandit B108).
+                "--tmpfs",
+                "/tmp",  # nosec B108
             ]
             for sd in secret_dirs:
                 bwrap_argv.extend(["--tmpfs", sd])
