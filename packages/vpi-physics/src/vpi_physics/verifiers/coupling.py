@@ -380,7 +380,6 @@ def analyze_verification_strength(
         core_ansatz_latex.strip()
         and sympy_code.strip()
         and len(latex_syms) >= 2
-        and code_syms
         and not overlap
     ):
         warnings.append(

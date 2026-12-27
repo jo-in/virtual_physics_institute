@@ -25,7 +25,7 @@ from agentic_science_core.safety import (
     SafetyAuditRecord,
     SafetyGateBlockedError,
 )
-from agentic_science_core.schemas import AgentProfile
+from agentic_science_core.schemas import AgentProfile, ZoneId
 
 
 class _ToyStandalonePlugin:
@@ -69,8 +69,10 @@ class _ToyStandalonePlugin:
                 name="Dr. Toy Lead",
                 role_title="Lead",
                 specialty="General",
-                home_zone="desk",
-                role_kind="formal_theorist",
+                home_zone=ZoneId.CHALKBOARD,
+                avatar_color="#3b82f6",
+                initials="TL",
+                role="formal_theorist",
             )
         ]
 
@@ -131,15 +133,20 @@ def test_noop_safety_gate_and_blocked_error() -> None:
 @pytest.mark.asyncio
 @pytest.mark.unit
 async def test_standalone_create_app_serves_manifest_and_static(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     import agentic_science_core.app as core_app
 
-    monkeypatch.setenv("ASC_DB_PATH", str(tmp_path / "toy_app.db"))
     prev_plugin = core_app.ACTIVE_DOMAIN_PLUGIN
+    prev_store = core_app.STORE
     plugin = _ToyStandalonePlugin()
+    assert len(plugin.default_roster()) == 1
+    toy_store = PersistenceStore(
+        f"sqlite:///{(tmp_path / 'toy_app.db').as_posix()}",
+        domain_plugin=plugin,
+    )
     try:
-        app = create_app(plugin)
+        app = create_app(plugin, store=toy_store)
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5000))
         async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             resp = await client.get("/api/domain/manifest")
@@ -149,6 +156,8 @@ async def test_standalone_create_app_serves_manifest_and_static(
             assert body["namespace_prefix"] == "toy"
             assert len(body["zones"]) == 2
     finally:
+        core_app.set_persistence_store(prev_store)
         core_app.ACTIVE_DOMAIN_PLUGIN = prev_plugin
         if prev_plugin is not None:
             core_app._apply_domain_namespace(prev_plugin)
+        toy_store.close()
