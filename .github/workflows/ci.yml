@@ -125,3 +125,42 @@ jobs:
         env:
           VPI_TEST_REAL_VERIFY: "1"
         run: uv run pytest tests/integration -n auto --dist worksteal -q
+
+  wheel-isolation:
+    name: Core+Sandbox Wheel Isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Build Core and Sandbox wheels
+        run: |
+          rm -rf dist
+          uv build --package agentic-science-sandbox --out-dir dist
+          uv build --package agentic-science-core --out-dir dist
+      - name: Run standalone Core tests outside repo root (zero domain plugins)
+        run: |
+          uv venv /tmp/core-wheel-venv
+          uv pip install --python /tmp/core-wheel-venv/bin/python \
+            dist/agentic_science_sandbox-*.whl \
+            dist/agentic_science_core-*.whl \
+            pytest pytest-asyncio
+          cp "$PWD/packages/agentic-science-core/tests/unit/test_core_standalone.py" /tmp/test_core_standalone.py
+          (cd /tmp && /tmp/core-wheel-venv/bin/pytest /tmp/test_core_standalone.py -v)
+
+  docker-sandbox-smoke:
+    name: Sandbox Dockerfiles Smoke Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build asc-sandbox-base
+        run: docker build -f docker/Dockerfile.sandbox-base -t asc-sandbox-base:ci .
+      - name: Build vpi-sandbox (sympy target)
+        run: docker build -f Dockerfile.sandbox --target sympy -t vpi-sandbox:ci .

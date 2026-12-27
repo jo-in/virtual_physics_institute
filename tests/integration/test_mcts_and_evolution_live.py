@@ -176,7 +176,13 @@ async def test_d2_live_mcts_batch_runs_peer_rubric_vote_before_converging(
                 "steps": [{"step_number": 1, "statement": "Mode sum", "latex": r"\zeta(-3)=1/120"}],
                 "limiting_cases": ["a -> inf"],
                 "falsifiable_prediction": "F/A = -pi^2/(240 a^4)",
-                "sympy_code": "import sympy as sp\nassert sp.zeta(-3) == sp.Rational(1, 120)",
+                "sympy_code": (
+                    "import sympy as sp\n"
+                    "a = sp.Symbol('a', positive=True)\n"
+                    "E = -sp.pi**2 / (720 * a**3)\n"
+                    "assert sp.zeta(-3) == sp.Rational(1, 120)\n"
+                    "assert sp.simplify(sp.diff(E, a) - sp.pi**2 / (240 * a**4)) == 0\n"
+                ),
             }
         )
 

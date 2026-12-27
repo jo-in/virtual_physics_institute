@@ -136,30 +136,56 @@ def _validate_lean_attributes(stripped: str) -> None:
 _LEAN_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _LEAN_DECL_NAME_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_.']*)")
 _LEAN_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.']*)")
+_LEAN_SECTION_RE = re.compile(r"^\s*section(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$")
 _LEAN_END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$")
 
 
 def _extract_qualified_lean_decls(code: str) -> list[str]:
-    """Extract declared theorem/lemma names qualified by enclosing `namespace ... end` blocks."""
-    ns_stack: list[str] = []
+    """Extract declared theorem/lemma names qualified by enclosing `namespace ... end` blocks.
+
+    Tracks both `namespace` and `section` scopes on a unified stack so bare `end` closing a
+    `section` inside a `namespace` never pops the enclosing `namespace` prematurely.
+    """
+    scope_stack: list[tuple[str, str | None]] = []
     decls: list[str] = []
     for line in code.splitlines():
         ns_m = _LEAN_NAMESPACE_RE.match(line)
         if ns_m:
-            ns_stack.append(ns_m.group(1))
+            for part in ns_m.group(1).split("."):
+                if part:
+                    scope_stack.append(("namespace", part))
+            continue
+        sec_m = _LEAN_SECTION_RE.match(line)
+        if sec_m:
+            scope_stack.append(("section", sec_m.group(1)))
             continue
         end_m = _LEAN_END_RE.match(line)
-        if end_m and ns_stack:
+        if end_m and scope_stack:
             target = end_m.group(1)
-            if target is None or ns_stack[-1] == target:
-                ns_stack.pop()
+            if target is None:
+                scope_stack.pop()
+            else:
+                for seg in reversed([p for p in target.split(".") if p]):
+                    if not scope_stack:
+                        break
+                    if scope_stack[-1][1] == seg:
+                        scope_stack.pop()
+                    else:
+                        for idx in range(len(scope_stack) - 1, -1, -1):
+                            if scope_stack[idx][1] == seg:
+                                del scope_stack[idx:]
+                                break
             continue
         for decl_m in _LEAN_DECL_NAME_RE.finditer(line):
             name = decl_m.group(1)
-            full_name = ".".join([*ns_stack, name]) if ns_stack else name
+            ns_parts = [s_name for kind, s_name in scope_stack if kind == "namespace" and s_name]
+            full_name = ".".join([*ns_parts, name]) if ns_parts else name
             decls.append(full_name)
     return decls
+
+
 _LEAN_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
+_LEAN_NO_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+does not depend on any axioms\s*$")
 _LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
 
 _GREEK_TO_ASCII = {
@@ -521,13 +547,20 @@ def run_lean4_verification(
                 err = (proc.stderr or "").strip()
                 if proc.returncode == 0:
                     bad_axioms: list[str] = []
+                    reported_theorems: set[str] = set()
                     for line in out.splitlines():
-                        m = _LEAN_AXIOMS_LINE_RE.match(line.strip())
+                        stripped_line = line.strip()
+                        m = _LEAN_AXIOMS_LINE_RE.match(stripped_line)
                         if m:
+                            reported_theorems.add(m.group(1))
                             used = [a.strip() for a in m.group(2).split(",") if a.strip()]
                             for ax in used:
                                 if ax not in _LEAN_STANDARD_AXIOMS:
                                     bad_axioms.append(f"{m.group(1)} uses disallowed axiom '{ax}'")
+                            continue
+                        m_no = _LEAN_NO_AXIOMS_LINE_RE.match(stripped_line)
+                        if m_no:
+                            reported_theorems.add(m_no.group(1))
                     if bad_axioms:
                         return ProverCheckResult(
                             prover="lean4",
@@ -536,6 +569,22 @@ def run_lean4_verification(
                             status="FAILED",
                             stdout=out[:3000],
                             stderr="Lean 4 Soundness Rejection: " + "; ".join(bad_axioms),
+                            duration_ms=round(elapsed_ms, 2),
+                        )
+                    missing_reports = [
+                        thm for thm in declared_theorems if thm not in reported_theorems
+                    ]
+                    if missing_reports:
+                        return ProverCheckResult(
+                            prover="lean4",
+                            engine_used=engine_label,
+                            code=lean_code,
+                            status="FAILED",
+                            stdout=out[:3000],
+                            stderr=(
+                                "Lean 4 Soundness Rejection: missing #print axioms report for "
+                                + ", ".join(missing_reports)
+                            ),
                             duration_ms=round(elapsed_ms, 2),
                         )
                     return ProverCheckResult(

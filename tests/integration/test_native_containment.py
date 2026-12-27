@@ -29,6 +29,17 @@ print(json.dumps({
 }))
 """
 
+_LEAN_REPORT_SCRIPT = _REPORT_SCRIPT + """\
+import pathlib, re
+for _arg in sys.argv[1:]:
+    _p = pathlib.Path(_arg)
+    if _p.suffix == ".lean" and _p.is_file():
+        for _ln in _p.read_text(encoding="utf-8").splitlines():
+            _m = re.match(r"^#print\\s+axioms\\s+(\\S+)\\s*$", _ln.strip())
+            if _m:
+                print(f"'{_m.group(1)}' does not depend on any axioms")
+"""
+
 
 def _fake_binary(tmp_path: Path, name: str, body: str) -> str:
     path = tmp_path / name
@@ -127,7 +138,7 @@ def test_cadabra_native_timeout_is_reported_as_failure(
 def test_lean_native_runs_in_scratch_dir_with_scrubbed_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret_env: None
 ) -> None:
-    binary = _fake_binary(tmp_path, "lean", _REPORT_SCRIPT)
+    binary = _fake_binary(tmp_path, "lean", _LEAN_REPORT_SCRIPT)
     monkeypatch.setattr(verifier, "_resolve_lean4_binary", lambda: (binary, None))
     monkeypatch.delenv("PHYSLEAN_PROJECT_DIR", raising=False)
     lean = get_benchmark_blueprint("qcd_k_string", "x")["gen2_refined_proposal"]["lean4_code"]
@@ -136,7 +147,7 @@ def test_lean_native_runs_in_scratch_dir_with_scrubbed_env(
 
     assert result.status == "VERIFIED", result.stderr
     assert result.engine_used == "lean4-native"
-    report = json.loads(result.stdout)
+    report = json.loads(result.stdout.splitlines()[0])
     assert Path(report["cwd"]).name.startswith("vpi-lean-")
     assert report["scratch_listing"] == ["Check.lean"]
     _assert_no_secrets(report["env_keys"])
@@ -152,7 +163,7 @@ def test_lean_with_physlean_project_keeps_project_cwd_but_scrubs_env(
     (project / "lakefile.lean").write_text("-- fake lakefile\n")
     lean_bin = _fake_binary(tmp_path, "lean", "")
     # `lake env lean <file>` is the command line for the PhysLean case; the fake lake reports its state.
-    lake_bin = _fake_binary(tmp_path, "lake", _REPORT_SCRIPT)
+    lake_bin = _fake_binary(tmp_path, "lake", _LEAN_REPORT_SCRIPT)
     monkeypatch.setattr(verifier, "_resolve_lean4_binary", lambda: (lean_bin, lake_bin))
     monkeypatch.setenv("PHYSLEAN_PROJECT_DIR", str(project))
     lean = get_benchmark_blueprint("qcd_k_string", "x")["gen2_refined_proposal"]["lean4_code"]
@@ -161,7 +172,7 @@ def test_lean_with_physlean_project_keeps_project_cwd_but_scrubs_env(
 
     assert result.status == "VERIFIED", result.stderr
     assert result.engine_used == "lean4-lake-physlean"
-    report: dict[str, Any] = json.loads(result.stdout)
+    report: dict[str, Any] = json.loads(result.stdout.splitlines()[0])
     assert report["cwd"] == os.path.realpath(project)
     assert report["argv"][:2] == ["env", "lean"]
     _assert_no_secrets(report["env_keys"])

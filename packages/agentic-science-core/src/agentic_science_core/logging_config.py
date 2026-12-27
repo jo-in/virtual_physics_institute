@@ -7,7 +7,7 @@ import logging
 import re
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -38,7 +38,7 @@ _HEADER_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _COOKIE_SECRET_RE = re.compile(
-    r"\b((?:vpi_session|vpi_oidc_bind)=)[^\s;\"']+",
+    r"\b([a-z][a-z0-9_]{0,15}_(?:session|oidc_bind|token)=)[^\s;\"']+",
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
@@ -205,30 +205,72 @@ def _resolved_log_level() -> int:
     return level if isinstance(level, int) else logging.INFO
 
 
-def configure_logging(*, force: bool = False) -> logging.Logger:
-    """Configure the `backend` logger hierarchy with redaction and duplicate-log prevention."""
-    pkg_logger = logging.getLogger("backend")
-    pkg_logger.setLevel(_resolved_log_level())
-    # Keep propagation enabled under pytest so caplog captures records; disable outside pytest to
-    # avoid duplicate unredacted lines when uvicorn/root handlers are also attached.
-    pkg_logger.propagate = "pytest" in sys.modules
+_WORKSPACE_LOGGER_ROOTS: tuple[str, ...] = (
+    "backend",
+    "agentic_science_core",
+    "agentic_science_sandbox",
+    "sandbox_service",
+)
 
-    if not any(isinstance(f, _RedactingFilter) for f in pkg_logger.filters):
-        pkg_logger.addFilter(_RedactingFilter())
 
-    if pkg_logger.handlers and not force:
-        return pkg_logger
+def _attach_redacting_filter(target: logging.Logger | logging.Handler) -> None:
+    if not any(isinstance(f, _RedactingFilter) for f in target.filters):
+        target.addFilter(_RedactingFilter())
 
-    if force:
-        for handler in list(pkg_logger.handlers):
-            pkg_logger.removeHandler(handler)
 
-    handler = logging.StreamHandler()
-    handler.addFilter(_RedactingFilter())
+def configure_logging(
+    *,
+    force: bool = False,
+    extra_roots: Iterable[str] = (),
+) -> logging.Logger:
+    """Configure workspace logger hierarchies with redaction and duplicate-log prevention."""
+    level = _resolved_log_level()
+    propagate = "pytest" in sys.modules
     fmt = _resolved_log_format()
-    handler.setFormatter(JsonLogFormatter() if fmt == "json" else TextLogFormatter())
-    pkg_logger.addHandler(handler)
-    return pkg_logger
+    formatter: logging.Formatter = JsonLogFormatter() if fmt == "json" else TextLogFormatter()
+
+    # Defense-in-depth: attach redaction to root logger, any existing root handlers, and
+    # logging.lastResort so unhandled WARNING/ERROR records cannot leak secrets.
+    root_logger = logging.getLogger()
+    _attach_redacting_filter(root_logger)
+    for root_handler in root_logger.handlers:
+        _attach_redacting_filter(root_handler)
+    if isinstance(logging.lastResort, logging.Handler):
+        _attach_redacting_filter(logging.lastResort)
+
+    logger_roots: list[str] = list(_WORKSPACE_LOGGER_ROOTS)
+    for extra in extra_roots:
+        cleaned = str(extra).strip()
+        if cleaned and cleaned not in logger_roots:
+            logger_roots.append(cleaned)
+
+    primary_logger: logging.Logger | None = None
+    for logger_name in logger_roots:
+        pkg_logger = logging.getLogger(logger_name)
+        pkg_logger.setLevel(level)
+        # Keep propagation enabled under pytest so caplog captures records; disable outside pytest to
+        # avoid duplicate unredacted lines when uvicorn/root handlers are also attached.
+        pkg_logger.propagate = propagate
+        _attach_redacting_filter(pkg_logger)
+
+        if primary_logger is None:
+            primary_logger = pkg_logger
+
+        if pkg_logger.handlers and not force:
+            for existing_handler in pkg_logger.handlers:
+                _attach_redacting_filter(existing_handler)
+            continue
+
+        if force:
+            for existing in list(pkg_logger.handlers):
+                pkg_logger.removeHandler(existing)
+
+        handler = logging.StreamHandler()
+        handler.addFilter(_RedactingFilter())
+        handler.setFormatter(formatter)
+        pkg_logger.addHandler(handler)
+
+    return primary_logger or logging.getLogger("backend")
 
 
 class RequestCorrelationMiddleware:

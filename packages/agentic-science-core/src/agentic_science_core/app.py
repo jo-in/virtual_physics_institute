@@ -165,7 +165,12 @@ CurrentPrincipal = Annotated[Principal, Depends(require_api_access)]
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Configure logging, optional scaling backends, then clean up on shutdown."""
     global EVENT_PUBSUB, JOB_QUEUE, SESSION_LOCK
-    configure_logging()
+    extra_log_roots = (
+        (type(ACTIVE_DOMAIN_PLUGIN).__module__.split(".", 1)[0],)
+        if ACTIVE_DOMAIN_PLUGIN is not None
+        else ()
+    )
+    configure_logging(extra_roots=extra_log_roots)
     validate_api_tokens_settings()  # fail closed: malformed API_TOKENS must not start in open dev mode
     validate_oidc_settings()  # fail closed: a half-configured SSO setup must not start (and fall open)
     validate_verifier_settings()  # fail closed: misconfigured sandbox must fail startup
