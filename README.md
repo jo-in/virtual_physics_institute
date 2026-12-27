@@ -36,8 +36,6 @@ A self-contained multi-agent virtual world for frontier theoretical & observatio
 | [`docs/KUBERNETES.md`](docs/KUBERNETES.md) | Reference manifests for Kubernetes / OpenShift (untested on a live cluster; read the constraints first) |
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Using the UI and running a research session |
 | [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) | Tracked code quality and architecture review items |
-| [`docs/AGENTIC_SCIENCE_CORE_SPLIT_TASKS.md`](docs/AGENTIC_SCIENCE_CORE_SPLIT_TASKS.md) | Core/domain `uv` workspace split task tracker |
-| [`docs/AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md`](docs/AGENTIC_SCIENCE_CORE_SPLIT_PHASE0_BASELINE.md) | Pre-split baseline & env/API contract snapshot |
 | [`docs/requirements_specification.md`](docs/requirements_specification.md) | Functional & non-functional requirements reference |
 | [`benchmarks/README.md`](benchmarks/README.md) | Standalone opt-in paid LLM ablation harness (outside `pytest`, cost-/call-matched against a single model) |
 
