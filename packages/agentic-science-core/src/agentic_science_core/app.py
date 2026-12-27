@@ -607,6 +607,27 @@ def _is_distributed_mode() -> bool:
     return get_worker_mode() == "external" or EVENT_PUBSUB is not None
 
 
+def _preserve_client_api_keys(
+    source: DeliberationSession | None,
+    target: DeliberationSession,
+) -> None:
+    """Re-apply non-persisted in-memory client API keys when rehydrating an active session."""
+    if (
+        source is None
+        or not getattr(source, "_requires_client_api_key", False)
+        or target.phase == PhaseId.COMPLETED
+    ):
+        return
+    if source.llm_config.api_key and not target.llm_config.api_key:
+        target.llm_config.api_key = source.llm_config.api_key
+    if source.llm.default_config.api_key and not target.llm.default_config.api_key:
+        target.llm.default_config.api_key = source.llm.default_config.api_key
+    for aid, src_cfg in source.llm.agent_configs.items():
+        dst_cfg = target.llm.agent_configs.get(aid)
+        if dst_cfg is not None and src_cfg.api_key and not dst_cfg.api_key:
+            dst_cfg.api_key = src_cfg.api_key
+
+
 async def _get_or_restore_session_async(
     session_id: str,
     principal: Principal | None = None,
@@ -653,6 +674,7 @@ async def _get_or_restore_session_async(
             existing_after._lock.locked() or _has_active_run_task(session_id)
         ):
             return existing_after
+        _preserve_client_api_keys(existing_after or existing, restored)
         _cache_session(session_id, restored)
         return restored
 
@@ -1863,8 +1885,15 @@ async def compile_partial_report(
 async def get_mcts_tree(
     session_id: SessionIdPath,
     principal: CurrentPrincipal,
-) -> dict[str, Any]:
+) -> Any:
     session = await _get_or_restore_session_async(session_id, principal)
+    if getattr(session, "safety_blocked", False):
+        return _safety_blocked_response(
+            reason=session.safety_block_reason
+            or "Derivation tree suppressed: session blocked by safety policy gate.",
+            rule_id=session.safety_block_rule_id,
+            phase=session.phase.value,
+        )
     return session.mcts.summary_dict()
 
 

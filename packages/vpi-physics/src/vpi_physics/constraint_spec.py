@@ -497,8 +497,13 @@ def _build_isolated_target_binding(kind: str, payload: str, target_variable: str
         return f"{target_variable} = {val_complex!r}\n"
     if kind == "srepr":
         names = _validate_srepr_expr(payload)
-        import_line = f"from sympy import {', '.join(sorted(names))}\n" if names else ""
-        return f"{import_line}{target_variable} = {payload}\n"
+        top_level_names = sorted(n for n in names if n != "ExprCondPair")
+        import_lines: list[str] = []
+        if top_level_names:
+            import_lines.append(f"from sympy import {', '.join(top_level_names)}\n")
+        if "ExprCondPair" in names:
+            import_lines.append("from sympy.functions.elementary.piecewise import ExprCondPair\n")
+        return f"{''.join(import_lines)}{target_variable} = {payload}\n"
     raise UnsafeVerificationCodeError(f"Unsupported serialized target kind: {kind!r}")
 
 

@@ -229,7 +229,8 @@ async def test_scratchpad_respects_turn_cap_and_closing_reserve(
     # 1 initial turn + 2 follow-up turns = 3 total LLM calls (2 sandbox executions).
     assert calls == 3
     assert session.budget.used("theorist") == 3
-    assert res.data["action"] == "compute"
+    assert res.fallback_reason == "scratchpad_ended_without_final_payload"
+    assert res.data == {}
     assert len([e for e in session.events if e.event_type == "scratchpad_executed"]) == 2
 
     # 2. BudgetGuard closing reserve prevents burning the reserved call on scratchpad loops.
