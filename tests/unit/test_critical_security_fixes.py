@@ -213,7 +213,7 @@ def test_issue21_native_cadabra_rejects_assertionless_and_try_except_and_surface
         )
 
     monkeypatch.setattr(cadabra_prover, "_run_native_contained", _fake_native)
-    with_assert = "{\\mu, \\nu}::Indices.\nex := A_{\\mu};\ncanonicalise(ex);\nassert 1 == 1\n"
+    with_assert = "{\\mu, \\nu}::Indices.\nex := A_{\\mu};\ncanonicalise(ex);\nassert ex == 0\n"
     res_warn = cadabra_prover.run_cadabra_verification(with_assert, timeout_seconds=5.0)
     assert res_warn.status == "WARNING"
     assert res_warn.engine_used == "cadabra2-native"

@@ -2009,6 +2009,33 @@ def _run_native_contained(
                 )
             ):
                 bwrap_argv.extend(["--bind", home_real, home_real])
+            # Re-expose any host cmd paths under /tmp (e.g. PhysLean scratch scripts or test binaries)
+            # read-only inside the private --tmpfs /tmp namespace.
+            tmp_roots = (
+                os.path.realpath("/tmp"),  # nosec B108
+                os.path.realpath(tempfile.gettempdir()),
+            )
+            ro_bound: set[str] = set()
+            for arg in cmd:
+                if not arg or arg.startswith("-"):
+                    continue
+                if not os.path.exists(arg):
+                    continue
+                arg_real = os.path.realpath(arg)
+                if arg_real in ro_bound:
+                    continue
+                if not any(arg_real.startswith(root + os.sep) for root in tmp_roots):
+                    continue
+                if (
+                    arg_real == cwd_real
+                    or arg_real.startswith(cwd_real + os.sep)
+                    or arg_real == home_real
+                    or arg_real.startswith(home_real + os.sep)
+                    or any(arg_real == sd or arg_real.startswith(sd + os.sep) for sd in secret_dirs)
+                ):
+                    continue
+                ro_bound.add(arg_real)
+                bwrap_argv.extend(["--ro-bind", arg_real, arg_real])
             bwrap_argv.extend(["--chdir", cwd_real, "--die-with-parent", "--", *argv])
             argv = bwrap_argv
     bounded_runner = resolve_verifier_hook("_run_bounded_subprocess", _run_bounded_subprocess)

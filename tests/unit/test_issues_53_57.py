@@ -174,13 +174,19 @@ def test_issue_54_bwrap_runs_without_secret_dirs_and_ignores_tmp_root(
         lambda name, default: _fake_bounded if name == "_run_bounded_subprocess" else default,
     )
 
-    sb._run_native_contained(["/usr/bin/true"], timeout_seconds=5.0, cwd=str(tmp_path))
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    ext_script = tmp_path / "input.lean"
+    ext_script.write_text("-- test\n", encoding="utf-8")
+
+    sb._run_native_contained(["/usr/bin/true", str(ext_script)], timeout_seconds=5.0, cwd=str(workdir))
     assert len(captured) == 1
     argv = captured[0]
     assert argv[0] == "/usr/bin/bwrap"
     assert "--unshare-pid" in argv
     assert "--unshare-net" in argv
     assert "--tmpfs" in argv and "/tmp" in argv
+    assert str(ext_script.resolve()) in argv
 
     # Registering tempfile.gettempdir() must NOT add it to _EXTRA_SECRET_MOUNT_DIRS
     before = set(sb._EXTRA_SECRET_MOUNT_DIRS)
