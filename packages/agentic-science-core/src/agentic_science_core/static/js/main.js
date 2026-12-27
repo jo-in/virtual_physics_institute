@@ -968,7 +968,8 @@ async function stepNextPhase() {
 }
 
 async function sendDirective() {
-  if (!state.sessionId) return;
+  const targetSessionId = state.sessionId;
+  if (!targetSessionId || state.safetyBlocked) return;
   const input = document.getElementById("directive-input");
   const btn = document.getElementById("directive-btn");
   const val = input.value.trim();
@@ -976,20 +977,42 @@ async function sendDirective() {
   input.value = "";
   if (btn) btn.disabled = true;
   try {
-    const resp = await fetch(`/api/sessions/${state.sessionId}/directive`, {
+    const resp = await fetch(`/api/sessions/${targetSessionId}/directive`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ directive: val }),
     });
+    if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      let errorCode = null;
+      try {
+        const err = await resp.json();
+        if (typeof err.detail === "string") detail = err.detail;
+        if (typeof err.error_code === "string") errorCode = err.error_code;
+      } catch (_) {}
+      if (state.sessionId !== targetSessionId) return;
+      if (resp.status === 403 && errorCode === "safety_blocked") {
+        state.safetyBlocked = true;
+        state.failureReason = detail;
+        input.disabled = true;
+        const stepBtn = document.getElementById("step-btn");
+        if (stepBtn) stepBtn.disabled = true;
+        setMctsControlsEnabled(false);
+        updateRecoveryControls(false);
+        setLaunchError(detail);
+        appendFeedItem("🛑 Blocked by Safety Policy Gate", detail, true);
+        return;
+      }
       input.value = val;
-      appendFeedItem("Directive failed", `HTTP ${resp.status}`, false);
+      appendFeedItem("Directive failed", detail, false);
     }
   } catch (err) {
+    if (state.sessionId !== targetSessionId) return;
     input.value = val;
     appendFeedItem("Directive failed", err?.message || "Network error", false);
   } finally {
-    if (btn && state.sessionId) btn.disabled = false;
+    if (btn && state.sessionId === targetSessionId && !state.safetyBlocked) btn.disabled = false;
   }
 }
 

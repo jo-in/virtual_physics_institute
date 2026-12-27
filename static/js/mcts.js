@@ -1,7 +1,7 @@
 /* MCTS tree renderer, preview tile, rollout requests, and manual checkpoint branch forking. */
 
 import { formatVerificationStatus } from "./chalkboard.js";
-import { escapeHtml, state } from "./state.js";
+import { escapeHtml, state, updateRecoveryControls } from "./state.js";
 
 export function setMctsControlsEnabled(enabled) {
   ["mcts-rollout-btn", "fork-parent-select", "fork-author-select", "fork-directive-input", "fork-branch-btn"].forEach(
@@ -122,11 +122,23 @@ export async function runOneMctsRollout() {
     if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `Rollout blocked (HTTP ${resp.status})`;
+      let errorCode = null;
       try {
         const err = await resp.json();
         if (err?.detail) detail = err.detail;
+        if (typeof err?.error_code === "string") errorCode = err.error_code;
       } catch (_) {}
       if (state.sessionId !== targetSessionId) return;
+      if (resp.status === 403 && errorCode === "safety_blocked") {
+        state.safetyBlocked = true;
+        state.failureReason = detail;
+        setMctsControlsEnabled(false);
+        ["step-btn", "directive-input", "directive-btn"].forEach((elId) => {
+          const el = document.getElementById(elId);
+          if (el) el.disabled = true;
+        });
+        updateRecoveryControls(false);
+      }
       const prefix = resp.status === 429 || /quota|budget/i.test(detail) ? "Quota Guard" : "Error";
       document.getElementById("mcts-status-note").textContent = `${prefix}: ${detail}`;
     } else {
@@ -164,11 +176,23 @@ export async function forkSelectedCheckpoint() {
     if (state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `Fork blocked (HTTP ${resp.status})`;
+      let errorCode = null;
       try {
         const err = await resp.json();
         if (err?.detail) detail = err.detail;
+        if (typeof err?.error_code === "string") errorCode = err.error_code;
       } catch (_) {}
       if (state.sessionId !== targetSessionId) return;
+      if (resp.status === 403 && errorCode === "safety_blocked") {
+        state.safetyBlocked = true;
+        state.failureReason = detail;
+        setMctsControlsEnabled(false);
+        ["step-btn", "directive-input", "directive-btn"].forEach((elId) => {
+          const el = document.getElementById(elId);
+          if (el) el.disabled = true;
+        });
+        updateRecoveryControls(false);
+      }
       const prefix = resp.status === 429 || /quota|budget/i.test(detail) ? "Quota Guard" : "Error";
       document.getElementById("mcts-status-note").textContent = `${prefix}: ${detail}`;
     } else {

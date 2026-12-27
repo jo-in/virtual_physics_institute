@@ -197,22 +197,22 @@ async def _safe_fetch(
     client = http_client if http_client is not None else get_shared_http_client()
     current = validate_public_reference_url(url)
 
-    for _ in range(_MAX_REDIRECTS + 1):
-        host = (urlsplit(current).hostname or "").lower().rstrip(".")
-        pinned_ips = await _assert_public_host(host)
-        req_kwargs: dict[str, Any] = {
-            "headers": {
-                "User-Agent": _USER_AGENT,
-                "Accept": accept,
-                "Accept-Encoding": "identity",
-            },
-            "timeout": timeout,
-            "follow_redirects": False,
-        }
-        if pinned_ips and isinstance(client, httpx.AsyncClient):
-            req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
-        try:
-            async with asyncio.timeout(timeout):
+    try:
+        async with asyncio.timeout(timeout):
+            for _ in range(_MAX_REDIRECTS + 1):
+                host = (urlsplit(current).hostname or "").lower().rstrip(".")
+                pinned_ips = await _assert_public_host(host)
+                req_kwargs: dict[str, Any] = {
+                    "headers": {
+                        "User-Agent": _USER_AGENT,
+                        "Accept": accept,
+                        "Accept-Encoding": "identity",
+                    },
+                    "timeout": timeout,
+                    "follow_redirects": False,
+                }
+                if pinned_ips and isinstance(client, httpx.AsyncClient):
+                    req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
                 async with client.stream("GET", current, **req_kwargs) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         location = resp.headers.get("location", "").strip()
@@ -231,12 +231,12 @@ async def _safe_fetch(
                     except LookupError:
                         decoded = raw_bytes.decode("utf-8", errors="replace")
                     return decoded, current
-        except PaperResolutionError:
-            raise
-        except TimeoutError as exc:
-            raise PaperResolutionError("Timed out while fetching URL.") from exc
-        except httpx.HTTPError as exc:
-            raise PaperResolutionError(f"Failed to fetch URL: {type(exc).__name__}.") from exc
+    except PaperResolutionError:
+        raise
+    except TimeoutError as exc:
+        raise PaperResolutionError("Timed out while fetching URL.") from exc
+    except httpx.HTTPError as exc:
+        raise PaperResolutionError(f"Failed to fetch URL: {type(exc).__name__}.") from exc
 
     raise PaperResolutionError("Too many redirects while resolving URL.")
 

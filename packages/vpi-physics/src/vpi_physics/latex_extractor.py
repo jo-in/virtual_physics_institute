@@ -502,27 +502,27 @@ async def _safe_fetch_bytes(
     except PaperResolutionError as exc:
         raise LatexExtractionError(str(exc)) from exc
 
-    for _ in range(_MAX_REDIRECTS + 1):
-        host = (urlsplit(current).hostname or "").lower().rstrip(".")
-        try:
-            pinned_ips = await _assert_public_host(host)
-        except PaperResolutionError as exc:
-            raise LatexExtractionError(str(exc)) from exc
+    try:
+        async with asyncio.timeout(timeout):
+            for _ in range(_MAX_REDIRECTS + 1):
+                host = (urlsplit(current).hostname or "").lower().rstrip(".")
+                try:
+                    pinned_ips = await _assert_public_host(host)
+                except PaperResolutionError as exc:
+                    raise LatexExtractionError(str(exc)) from exc
 
-        req_kwargs: dict[str, Any] = {
-            "headers": {
-                "User-Agent": _USER_AGENT,
-                "Accept": "application/x-eprint-tar, application/gzip, application/x-tex, */*",
-                "Accept-Encoding": "identity",
-            },
-            "timeout": timeout,
-            "follow_redirects": False,
-        }
-        if pinned_ips and isinstance(client, httpx.AsyncClient):
-            req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
+                req_kwargs: dict[str, Any] = {
+                    "headers": {
+                        "User-Agent": _USER_AGENT,
+                        "Accept": "application/x-eprint-tar, application/gzip, application/x-tex, */*",
+                        "Accept-Encoding": "identity",
+                    },
+                    "timeout": timeout,
+                    "follow_redirects": False,
+                }
+                if pinned_ips and isinstance(client, httpx.AsyncClient):
+                    req_kwargs["extensions"] = {"vpi_pinned_ip": pinned_ips[0]}
 
-        try:
-            async with asyncio.timeout(timeout):
                 async with client.stream("GET", current, **req_kwargs) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         location = resp.headers.get("location", "").strip()
@@ -547,12 +547,12 @@ async def _safe_fetch_bytes(
                         return await _read_response_bounded(resp, max_bytes, truncate=False)
                     except PaperResolutionError as exc:
                         raise LatexExtractionError("Archive exceeds maximum allowed size.") from exc
-        except LatexExtractionError:
-            raise
-        except TimeoutError as exc:
-            raise LatexExtractionError("Timed out while fetching arXiv source.") from exc
-        except httpx.HTTPError as exc:
-            raise LatexExtractionError(f"Failed to fetch arXiv source: {type(exc).__name__}.") from exc
+    except LatexExtractionError:
+        raise
+    except TimeoutError as exc:
+        raise LatexExtractionError("Timed out while fetching arXiv source.") from exc
+    except httpx.HTTPError as exc:
+        raise LatexExtractionError(f"Failed to fetch arXiv source: {type(exc).__name__}.") from exc
 
     raise LatexExtractionError("Too many redirects while fetching arXiv source.")
 

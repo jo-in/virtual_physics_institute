@@ -371,7 +371,7 @@ class PersistenceStore:
             database_url
             or get_env("DATABASE_URL")
             or os.environ.get("DATABASE_URL")
-            or f"sqlite:///{DEFAULT_SQLITE_PATH}"
+            or f"sqlite:///{_default_sqlite_path()}"
         ).strip()
         self.database_url = raw_url
         self._domain_plugin = domain_plugin

@@ -2046,7 +2046,7 @@ def _execute_python_sandbox(
             {
                 "allowed": sorted(profile.allowed_modules),
                 "forbidden": sorted(FORBIDDEN_SUBMODULES | profile.forbidden_submodules),
-                "extra_always_blocked": sorted(profile.forbidden_submodules),
+                "extra_always_blocked": sorted(profile.forbidden_submodules - FORBIDDEN_SUBMODULES),
             }
         )
         if profile is not None

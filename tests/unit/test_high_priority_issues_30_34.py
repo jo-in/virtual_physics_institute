@@ -258,3 +258,44 @@ def test_issue34_sandbox_profile_propagates_allowed_and_forbidden_modules_to_run
         profile=narrow_profile,
     )
     assert res_blocked.status == "FAILED"
+
+
+@pytest.mark.unit
+def test_issue34_physics_domain_sandbox_profile_allows_sympy_and_scipy() -> None:
+    from vpi_physics.plugin import PhysicsDomainPlugin
+
+    physics_profile = PhysicsDomainPlugin().sandbox_profile
+    code = (
+        "import sympy as sp\n"
+        "from scipy import integrate\n"
+        "x = sp.Symbol('x', real=True)\n"
+        "assert sp.simplify(sp.sin(x)**2 + sp.cos(x)**2 - 1) == 0\n"
+        "val, _ = integrate.quad(lambda t: t, 0.0, 1.0)\n"
+        "assert abs(val - 0.5) < 1e-9\n"
+    )
+    res = _execute_python_sandbox(
+        code,
+        prover="sympy",
+        engine_used="sympy",
+        display_code=code,
+        timeout_seconds=10.0,
+        require_assertion=True,
+        profile=physics_profile,
+    )
+    assert res.status == "VERIFIED", res.stderr
+
+
+@pytest.mark.unit
+def test_issue31_persistence_store_respects_dynamic_asc_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ASC_DATABASE_URL", raising=False)
+    monkeypatch.delenv("VPI_DATABASE_URL", raising=False)
+    data_dir = tmp_path / "dynamic_data_dir"
+    monkeypatch.setenv("ASC_DATA_DIR", str(data_dir))
+    store = persistence.PersistenceStore(seed_defaults=False)
+    try:
+        assert store.database_url == f"sqlite:///{data_dir / 'agentic_science.db'}"
+    finally:
+        store.close()
