@@ -64,6 +64,41 @@ def test_issue36_configure_logging_redacts_workspace_and_plugin_loggers(
     assert "dbpass99" not in joined
 
 
+@pytest.mark.unit
+def test_issue36_extra_roots_redacts_plugin_logger_without_root_handlers() -> None:
+    import io
+
+    from agentic_science_core.logging_config import _RedactingFilter
+
+    root_logger = logging.getLogger()
+    saved_root_handlers = list(root_logger.handlers)
+    for h in saved_root_handlers:
+        root_logger.removeHandler(h)
+    try:
+        configure_logging(force=True, extra_roots=("vpi_physics",))
+        assert isinstance(logging.lastResort, logging.Handler)
+        assert any(isinstance(f, _RedactingFilter) for f in logging.lastResort.filters)
+        assert logging.getLogger("sandbox_service").handlers
+
+        buf = io.StringIO()
+        plugin_root = logging.getLogger("vpi_physics")
+        assert plugin_root.handlers
+        for h in plugin_root.handlers:
+            if isinstance(h, logging.StreamHandler):
+                h.setStream(buf)
+
+        logging.getLogger("vpi_physics.arxiv_client").error(
+            "Upstream error sk-plugin-secret-999 vibe_session=tok-xyz-777"
+        )
+        output = buf.getvalue()
+        assert "sk-plugin-secret-999" not in output
+        assert "tok-xyz-777" not in output
+        assert "[REDACTED]" in output
+    finally:
+        for h in saved_root_handlers:
+            root_logger.addHandler(h)
+
+
 # ---------------------------------------------------------------------------
 # Issue #37: Root conftest.py & PR CI wheel-isolation / docker-sandbox-smoke jobs
 # ---------------------------------------------------------------------------
@@ -123,6 +158,24 @@ def test_issue38_lean4_extract_qualified_decls_handles_section_inside_namespace(
     )
     decls = lean4_prover._extract_qualified_lean_decls(code)
     assert decls == ["Foo.A", "Foo.B", "Foo.C", "Foo.D", "Top"]
+
+    multi_ns = (
+        "namespace A.B\n"
+        "  theorem T1 : 1 = 1 := rfl\n"
+        "end B\n"
+        "theorem T2 : 2 = 2 := rfl\n"
+        "end A\n"
+        "namespace X.Y\n"
+        "  theorem T3 : 3 = 3 := rfl\n"
+        "end X.Y\n"
+        "theorem T4 : 4 = 4 := rfl\n"
+    )
+    assert lean4_prover._extract_qualified_lean_decls(multi_ns) == [
+        "A.B.T1",
+        "A.T2",
+        "X.Y.T3",
+        "T4",
+    ]
 
 
 @pytest.mark.unit

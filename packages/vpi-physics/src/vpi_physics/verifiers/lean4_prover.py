@@ -151,7 +151,9 @@ def _extract_qualified_lean_decls(code: str) -> list[str]:
     for line in code.splitlines():
         ns_m = _LEAN_NAMESPACE_RE.match(line)
         if ns_m:
-            scope_stack.append(("namespace", ns_m.group(1)))
+            for part in ns_m.group(1).split("."):
+                if part:
+                    scope_stack.append(("namespace", part))
             continue
         sec_m = _LEAN_SECTION_RE.match(line)
         if sec_m:
@@ -160,13 +162,19 @@ def _extract_qualified_lean_decls(code: str) -> list[str]:
         end_m = _LEAN_END_RE.match(line)
         if end_m and scope_stack:
             target = end_m.group(1)
-            if target is None or scope_stack[-1][1] == target:
+            if target is None:
                 scope_stack.pop()
             else:
-                for idx in range(len(scope_stack) - 1, -1, -1):
-                    if scope_stack[idx][1] == target:
-                        del scope_stack[idx:]
+                for seg in reversed([p for p in target.split(".") if p]):
+                    if not scope_stack:
                         break
+                    if scope_stack[-1][1] == seg:
+                        scope_stack.pop()
+                    else:
+                        for idx in range(len(scope_stack) - 1, -1, -1):
+                            if scope_stack[idx][1] == seg:
+                                del scope_stack[idx:]
+                                break
             continue
         for decl_m in _LEAN_DECL_NAME_RE.finditer(line):
             name = decl_m.group(1)

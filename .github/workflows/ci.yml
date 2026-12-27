@@ -151,8 +151,8 @@ jobs:
             dist/agentic_science_sandbox-*.whl \
             dist/agentic_science_core-*.whl \
             pytest pytest-asyncio
-          TEST_FILE="$PWD/packages/agentic-science-core/tests/unit/test_core_standalone.py"
-          (cd /tmp && /tmp/core-wheel-venv/bin/pytest "$TEST_FILE" -v)
+          cp "$PWD/packages/agentic-science-core/tests/unit/test_core_standalone.py" /tmp/test_core_standalone.py
+          (cd /tmp && /tmp/core-wheel-venv/bin/pytest /tmp/test_core_standalone.py -v)
 
   docker-sandbox-smoke:
     name: Sandbox Dockerfiles Smoke Build

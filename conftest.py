@@ -18,6 +18,7 @@ import tempfile
 import pytest
 
 # A developer's local .env must never influence test runs (set before any package is imported).
+os.environ["ASC_DISABLE_DOTENV"] = "1"
 os.environ["VPI_DISABLE_DOTENV"] = "1"
 os.environ.setdefault("ASC_DOMAIN", "physics")
 os.environ.setdefault("ASC_SANDBOX_PLUGIN", "physics")
@@ -25,7 +26,12 @@ os.environ.setdefault("ASC_SANDBOX_PLUGIN", "physics")
 # Under pytest-xdist, give each worker its own isolated default SQLite database before app
 # modules instantiate their module-level `PersistenceStore()`, preventing SQLite lock contention.
 _xdist_worker = os.environ.get("PYTEST_XDIST_WORKER")
-if _xdist_worker and not os.environ.get("VPI_DATABASE_URL") and not os.environ.get("DATABASE_URL"):
+if (
+    _xdist_worker
+    and not os.environ.get("ASC_DATABASE_URL")
+    and not os.environ.get("VPI_DATABASE_URL")
+    and not os.environ.get("DATABASE_URL")
+):
     _worker_dir = tempfile.mkdtemp(prefix=f"vpi_pytest_{_xdist_worker}_")
     atexit.register(shutil.rmtree, _worker_dir, ignore_errors=True)
     os.environ["VPI_DATABASE_URL"] = f"sqlite:///{_worker_dir}/vpi_sessions.db"
