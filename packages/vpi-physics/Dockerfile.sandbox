@@ -59,7 +59,7 @@ RUN if [ "${INSTALL_LEAN4}" = "1" ]; then \
       case "${TARGETARCH}" in \
         arm64) ELAN_ARCH="aarch64-unknown-linux-gnu" ;; \
         amd64|"") ELAN_ARCH="x86_64-unknown-linux-gnu" ;; \
-        *) echo "ERROR: Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1; }; \
+        *) echo "ERROR: Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1 ;; \
       esac && \
       curl -fsSL -o /tmp/elan.tar.gz "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-${ELAN_ARCH}.tar.gz" && \
       echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum -c - && \
