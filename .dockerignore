@@ -10,10 +10,10 @@
 .ruff_cache
 **/__pycache__
 **/*.pyc
-data/
-*.db
-*.db-shm
-*.db-wal
+**/data/
+**/*.db
+**/*.db-shm
+**/*.db-wal
 .DS_Store
 .bob
 tests/

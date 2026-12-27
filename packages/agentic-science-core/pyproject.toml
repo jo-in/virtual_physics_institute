@@ -40,3 +40,6 @@ artifacts = [
     "src/agentic_science_core/migrations/*.sql",
     "src/agentic_science_core/static/**",
 ]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["src/data/**"]

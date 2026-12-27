@@ -425,8 +425,25 @@ export async function handleWorldEvent(ev) {
       break;
 
     case "safety_gate_blocked":
+      state.safetyBlocked = true;
       state.failureReason = p.reason || "Session blocked by domain safety policy gate";
       state.report = null;
+      {
+        const reportEl = document.getElementById("report-container");
+        if (reportEl) {
+          reportEl.innerHTML =
+            '<div class="empty-state">Report suppressed: session blocked by safety policy gate.</div>';
+        }
+        const tickerReportBtn = document.getElementById("ticker-report-btn");
+        if (tickerReportBtn) tickerReportBtn.classList.add("hidden");
+        ["step-btn", "directive-input", "directive-btn", "mcts-rollout-btn", "fork-branch-btn"].forEach(
+          (elId) => {
+            const el = document.getElementById(elId);
+            if (el) el.disabled = true;
+          }
+        );
+      }
+      renderReportPreview();
       setCancelButtonState(false);
       updatePhaseStepper(p.phase || state.phase, { running: false, failedPhase: p.phase || state.phase });
       updateRecoveryControls(false);

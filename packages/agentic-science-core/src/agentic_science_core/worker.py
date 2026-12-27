@@ -368,9 +368,15 @@ class RedisJobQueue:
     )
     _REQUEUE_ITEM_LUA = (
         "if redis.call('LREM', KEYS[1], 1, ARGV[1]) > 0 then "
-        "if redis.call('SADD', KEYS[2], ARGV[2]) == 1 then "
+        "local items = redis.call('LRANGE', KEYS[3], 0, -1) "
+        "for _, item in ipairs(items) do "
+        "local ok, decoded = pcall(cjson.decode, item) "
+        "if ok and type(decoded) == 'table' and decoded['session_id'] == ARGV[2] then "
+        "redis.call('SADD', KEYS[2], ARGV[2]) "
+        "return 0 end end "
+        "redis.call('SADD', KEYS[2], ARGV[2]) "
         "redis.call('LPUSH', KEYS[3], ARGV[1]) "
-        "return 1 end end return 0"
+        "return 1 end return 0"
     )
 
     def __init__(self, redis_url: str | None = None, client: Any | None = None) -> None:
@@ -471,8 +477,18 @@ class RedisJobQueue:
                 removed = await client.lrem(self.PROCESSING_KEY, 1, raw)
                 if not removed:
                     continue
-                added = await client.sadd(self.QUEUED_SET_KEY, job.session_id)
-                if added:
+                queued_items = await client.lrange(self.QUEUE_KEY, 0, -1)
+                already_queued = False
+                for q_raw in queued_items:
+                    try:
+                        q_job = DeliberationJob.from_json(q_raw)
+                        if q_job.session_id == job.session_id:
+                            already_queued = True
+                            break
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                await client.sadd(self.QUEUED_SET_KEY, job.session_id)
+                if not already_queued:
                     try:
                         await client.lpush(self.QUEUE_KEY, raw)
                     except Exception:

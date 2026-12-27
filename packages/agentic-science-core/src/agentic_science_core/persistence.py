@@ -34,7 +34,16 @@ from .schemas import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_SQLITE_PATH = BASE_DIR / "data" / "physics_institute.db"
+
+
+def _default_sqlite_path() -> Path:
+    data_dir = get_env("DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir).expanduser() / "agentic_science.db"
+    return Path.cwd() / "data" / "physics_institute.db"
+
+
+DEFAULT_SQLITE_PATH = _default_sqlite_path()
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 DEFAULT_DB_POOL_MIN = 2
 DEFAULT_DB_POOL_MAX = 10
@@ -362,7 +371,7 @@ class PersistenceStore:
             database_url
             or get_env("DATABASE_URL")
             or os.environ.get("DATABASE_URL")
-            or f"sqlite:///{DEFAULT_SQLITE_PATH}"
+            or f"sqlite:///{_default_sqlite_path()}"
         ).strip()
         self.database_url = raw_url
         self._domain_plugin = domain_plugin
