@@ -1325,15 +1325,13 @@ class DeliberationSession:
                 return schemas[key]
         return default
 
-    def _plugin_block_fields(
-        self, key: str, default: Sequence[str] | None
-    ) -> Sequence[str] | None:
-        """Resolve domain-overridable delimited block fields from the active DomainPlugin."""
-        hook = getattr(self.plugin, "block_fields", None)
-        if callable(hook):
-            blocks = hook()
-            if isinstance(blocks, Mapping) and key in blocks:
-                return blocks[key]
+    def _block_fields(self, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+        """Resolve delimited-block field names from the active DomainPlugin with a safe fallback."""
+        getter = getattr(self.plugin, "block_fields", None)
+        plugin_map = getter() if callable(getter) else {}
+        fields = plugin_map.get(key) if isinstance(plugin_map, Mapping) else None
+        if fields:
+            return tuple(fields)
         return default
 
     async def _call_agent_with_scratchpad(
@@ -1362,7 +1360,7 @@ class DeliberationSession:
             )
         if block_fields is None:
             if schema_name == "vpi_lemma_proof":
-                effective_blocks: Sequence[str] | None = self._plugin_block_fields(
+                effective_blocks: Sequence[str] | None = self._block_fields(
                     "lemma_proof", LEMMA_PROOF_BLOCK_FIELDS
                 )
                 effective_step_blocks = False
@@ -1370,8 +1368,7 @@ class DeliberationSession:
                 PROPOSAL_JSON_SCHEMA,
                 PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
             ):
-                base_blocks = self._plugin_block_fields("proposal", PROPOSAL_BLOCK_FIELDS)
-                effective_blocks = (*base_blocks, "code") if base_blocks else ("code",)
+                effective_blocks = (*self._block_fields("proposal", PROPOSAL_BLOCK_FIELDS), "code")
                 effective_step_blocks = True
             else:
                 effective_blocks = None
@@ -1443,10 +1440,14 @@ class DeliberationSession:
 
             if res.fallback_reason is not None or not is_compute_action(res.data):
                 return res
-            if turn >= self.max_scratchpad_turns:
-                return res
-            if not self.budget.can_spend(agent_id, allow_reserve=allow_reserve):
-                return res
+            if turn >= self.max_scratchpad_turns or not self.budget.can_spend(
+                agent_id, allow_reserve=allow_reserve
+            ):
+                return LLMCallResult(
+                    data={},
+                    record=res.record,
+                    fallback_reason="scratchpad_ended_without_final_payload",
+                )
 
             code = str(res.data["code"])
             note = str(res.data.get("note", "")).strip()[:200]

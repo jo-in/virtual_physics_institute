@@ -575,10 +575,20 @@ _JSON_OBJ_START_RE = re.compile(r'\{\s*"')
 _STEP_LATEX_BLOCK_RE = re.compile(r"^step_(\d+)_latex$", re.IGNORECASE)
 
 # Default delimited block field sets for structured LLM outputs (overridable via DomainPlugin.block_fields()).
-PROPOSAL_BLOCK_FIELDS: tuple[str, ...] = ("core_ansatz_latex", "sympy_code")
-REPAIR_BLOCK_FIELDS: tuple[str, ...] = ("new_ansatz_latex", "patched_sympy_code")
+PROPOSAL_BLOCK_FIELDS: tuple[str, ...] = (
+    "core_ansatz_latex",
+    "sympy_code",
+    "cadabra_code",
+    "lean4_code",
+)
+REPAIR_BLOCK_FIELDS: tuple[str, ...] = (
+    "new_ansatz_latex",
+    "patched_sympy_code",
+    "patched_cadabra_code",
+    "patched_lean4_code",
+)
 CRITIQUE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_fix_latex",)
-BRIDGE_BLOCK_FIELDS: tuple[str, ...] = ("core_ansatz_latex", "sympy_code")
+BRIDGE_BLOCK_FIELDS: tuple[str, ...] = ("suggested_ansatz_latex",)
 LEMMA_PROOF_BLOCK_FIELDS: tuple[str, ...] = ("latex", "sympy_code")
 STE100_BLOCK_FIELDS: tuple[str, ...] = ("ste100_markdown",)
 TECHNICAL_PAPER_BLOCK_FIELDS: tuple[str, ...] = ("technical_paper_markdown",)

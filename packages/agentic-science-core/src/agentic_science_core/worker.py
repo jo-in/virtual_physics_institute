@@ -361,6 +361,8 @@ class RedisJobQueue:
     QUEUE_KEY = "vpi:jobs:deliberation"
     PROCESSING_KEY = "vpi:jobs:deliberation:processing"
     QUEUED_SET_KEY = "vpi:jobs:deliberation:queued"
+    CLAIMED_AT_KEY = "vpi:jobs:deliberation:claimed_at"
+    DEFAULT_RECLAIM_GRACE_SECONDS = 20.0
     _ENQUEUE_LUA = (
         "if redis.call('SADD', KEYS[1], ARGV[1]) == 1 then "
         "redis.call('RPUSH', KEYS[2], ARGV[2]) "
@@ -368,6 +370,7 @@ class RedisJobQueue:
     )
     _REQUEUE_ITEM_LUA = (
         "if redis.call('LREM', KEYS[1], 1, ARGV[1]) > 0 then "
+        "redis.call('HDEL', KEYS[4], ARGV[3]) "
         "local items = redis.call('LRANGE', KEYS[3], 0, -1) "
         "for _, item in ipairs(items) do "
         "local ok, decoded = pcall(cjson.decode, item) "
@@ -440,6 +443,8 @@ class RedisJobQueue:
             await client.lrem(self.PROCESSING_KEY, 1, raw)
             return None
         await client.srem(self.QUEUED_SET_KEY, job.session_id)
+        if hasattr(client, "hset"):
+            await client.hset(self.CLAIMED_AT_KEY, job.job_id, f"{time.time():.6f}")
         self._raw_inflight[job.job_id] = raw
         return job
 
@@ -447,10 +452,22 @@ class RedisJobQueue:
         raw = self._raw_inflight.pop(job.job_id, job.to_json())
         client = self._redis()
         await client.lrem(self.PROCESSING_KEY, 1, raw)
+        if hasattr(client, "hdel"):
+            await client.hdel(self.CLAIMED_AT_KEY, job.job_id)
 
-    async def requeue_inflight(self, lock: SessionLockBackend | None = None) -> int:
+    async def requeue_inflight(
+        self,
+        lock: SessionLockBackend | None = None,
+        *,
+        grace_seconds: float | None = None,
+    ) -> int:
         client = self._redis()
         count = 0
+        effective_grace = (
+            self.DEFAULT_RECLAIM_GRACE_SECONDS
+            if grace_seconds is None
+            else max(0.0, float(grace_seconds))
+        )
         if lock is not None:
             items = await client.lrange(self.PROCESSING_KEY, 0, -1)
             for raw in reversed(items):
@@ -461,15 +478,30 @@ class RedisJobQueue:
                     continue
                 if await lock.is_locked(job.session_id):
                     continue
+                if effective_grace > 0.0 and hasattr(client, "hget"):
+                    raw_claimed = await client.hget(self.CLAIMED_AT_KEY, job.job_id)
+                    if raw_claimed is not None:
+                        try:
+                            claimed_ts = float(
+                                raw_claimed.decode("utf-8")
+                                if isinstance(raw_claimed, (bytes, bytearray))
+                                else raw_claimed
+                            )
+                            if (time.time() - claimed_ts) < effective_grace:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                 if hasattr(client, "eval"):
                     requeued = await client.eval(
                         self._REQUEUE_ITEM_LUA,
-                        3,
+                        4,
                         self.PROCESSING_KEY,
                         self.QUEUED_SET_KEY,
                         self.QUEUE_KEY,
+                        self.CLAIMED_AT_KEY,
                         raw,
                         job.session_id,
+                        job.job_id,
                     )
                     if requeued:
                         count += 1
@@ -477,6 +509,8 @@ class RedisJobQueue:
                 removed = await client.lrem(self.PROCESSING_KEY, 1, raw)
                 if not removed:
                     continue
+                if hasattr(client, "hdel"):
+                    await client.hdel(self.CLAIMED_AT_KEY, job.job_id)
                 queued_items = await client.lrange(self.QUEUE_KEY, 0, -1)
                 already_queued = False
                 for q_raw in queued_items:
@@ -503,6 +537,8 @@ class RedisJobQueue:
             try:
                 job = DeliberationJob.from_json(raw)
                 await client.sadd(self.QUEUED_SET_KEY, job.session_id)
+                if hasattr(client, "hdel"):
+                    await client.hdel(self.CLAIMED_AT_KEY, job.job_id)
             except (ValueError, KeyError, TypeError):
                 pass
             count += 1

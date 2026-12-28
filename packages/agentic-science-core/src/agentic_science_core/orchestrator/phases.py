@@ -589,7 +589,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         allow_reserve=False,
                         json_schema=session._plugin_json_schema("repair_patch", REPAIR_PATCH_JSON_SCHEMA),
                         schema_name="vpi_repair_patch",
-                        block_fields=session._plugin_block_fields("repair", REPAIR_BLOCK_FIELDS),
+                        block_fields=session._block_fields("repair", REPAIR_BLOCK_FIELDS),
                     )
                     if patch_call.fallback_reason is not None:
                         session._emit(
@@ -681,7 +681,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         ),
                         fallback_payload=repair_patch,
                         allow_reserve=False,
-                        block_fields=REPAIR_BLOCK_FIELDS,
+                        block_fields=session._block_fields("repair", REPAIR_BLOCK_FIELDS),
                     )
                     if patch_call.fallback_reason is not None:
                         session._emit(
@@ -1248,7 +1248,7 @@ async def run_phase3_adversarial_debate(session: DeliberationSession) -> None:
                     allow_reserve=False,
                     json_schema=CRITIQUE_JSON_SCHEMA,
                     schema_name="vpi_critique",
-                    block_fields=CRITIQUE_BLOCK_FIELDS,
+                    block_fields=session._block_fields("critique", CRITIQUE_BLOCK_FIELDS),
                 )
                 if call_res.fallback_reason is not None:
                     reviewer.status_text = f"Critique failed ({call_res.fallback_reason})"
@@ -1721,7 +1721,7 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             allow_reserve=False,
             json_schema=BRIDGE_JSON_SCHEMA,
             schema_name="vpi_scholar_bridge",
-            block_fields=BRIDGE_BLOCK_FIELDS,
+            block_fields=session._block_fields("bridge", BRIDGE_BLOCK_FIELDS),
         )
         if scholar_live and bridge_call.fallback_reason is not None:
             session.agents[scholar_id].status_text = (
@@ -1782,7 +1782,7 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
         allow_reserve=False,
         json_schema=PROPOSAL_JSON_SCHEMA,
         schema_name="vpi_proposal",
-        block_fields=PROPOSAL_BLOCK_FIELDS,
+        block_fields=session._block_fields("proposal", PROPOSAL_BLOCK_FIELDS),
         include_step_latex_blocks=True,
     )
     if theorist_live and synth_call.fallback_reason is not None:
@@ -2095,7 +2095,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             allow_reserve=True,
             json_schema=STE100_JSON_SCHEMA,
             schema_name="vpi_ste100_report",
-            block_fields=STE100_BLOCK_FIELDS,
+            block_fields=session._block_fields("ste100", STE100_BLOCK_FIELDS),
         )
         if ste_call.fallback_reason is not None:
             session._check_live_llm_breaker("Phase 5 STE-100 report")
@@ -2158,7 +2158,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             allow_reserve=True,
             json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
             schema_name="vpi_technical_paper",
-            block_fields=TECHNICAL_PAPER_BLOCK_FIELDS,
+            block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
         )
         if paper_call.fallback_reason is not None:
             session._check_live_llm_breaker("Phase 5 technical paper")
@@ -2487,7 +2487,7 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
                 allow_reserve=False,
                 json_schema=session._plugin_json_schema("lemma_proof", LEMMA_PROOF_JSON_SCHEMA),
                 schema_name="vpi_lemma_proof",
-                block_fields=session._plugin_block_fields("lemma_proof", LEMMA_PROOF_BLOCK_FIELDS),
+                block_fields=session._block_fields("lemma_proof", LEMMA_PROOF_BLOCK_FIELDS),
             )
             if rep_res.fallback_reason is not None or not isinstance(rep_res.data, dict):
                 session._check_live_llm_breaker(f"Phase 1 lemma repair {lid}")
