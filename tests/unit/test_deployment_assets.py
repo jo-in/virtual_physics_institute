@@ -179,3 +179,48 @@ def test_cost_and_rate_limit_settings_are_wired_and_documented() -> None:
     ):
         assert f"{name}: ${{{name}:-}}" in compose, f"{name} must reach the app container"
         assert name in guide and name in example
+
+
+@pytest.mark.static
+def test_vibe_compose_override_is_hardened_and_targets_vibe_sandbox() -> None:
+    override = (ROOT / "docker-compose.vibe.yml").read_text(encoding="utf-8")
+    vibe_dockerfile = (ROOT / "packages" / "vibe-bio" / "Dockerfile.sandbox").read_text(encoding="utf-8")
+
+    assert "ASC_DOMAIN: vibe" in override
+    assert "ASC_SANDBOX_PLUGIN: vibe" in override
+    assert "dockerfile: packages/vibe-bio/Dockerfile.sandbox" in override
+    assert "target: vibe-sandbox" in override
+    assert "FROM ${BASE_IMAGE} AS vibe-sandbox" in vibe_dockerfile
+    assert "image: vibe-sandbox:latest" in override
+    assert "agentic_science_core.app:create_app --factory" in override
+    assert '["CMD", "python", "-m", "agentic_science_sandbox", "--healthcheck"]' in override
+    assert "VPI_SANDBOX_AUTH_TOKEN_FILE: /run/secrets/sandbox_token" in override
+    assert "dockerfile: docker/Dockerfile.sandbox-base" in override
+
+
+@pytest.mark.static
+def test_vibe_k8s_sandbox_manifest_matches_hardening_invariants() -> None:
+    manifest = (ROOT / "deploy" / "k8s" / "vibe-sandbox.yaml").read_text(encoding="utf-8")
+
+    assert "namespace: vibe" in manifest
+    assert "name: vibe-sandbox" in manifest
+    assert "image: vibe-sandbox:latest" in manifest
+    assert 'value: "vibe"' in manifest
+    assert "runAsNonRoot: true" in manifest
+    assert "runAsUser: 65532" in manifest
+    assert "readOnlyRootFilesystem: true" in manifest
+    assert "allowPrivilegeEscalation: false" in manifest
+    assert "type: RuntimeDefault" in manifest
+    assert "automountServiceAccountToken: false" in manifest
+    assert "enableServiceLinks: false" in manifest
+    assert "terminationGracePeriodSeconds: 195" in manifest
+    assert "ephemeral-storage:" in manifest
+    assert "VPI_SANDBOX_TLS_CERT_FILE" in manifest
+    assert "VPI_SANDBOX_TLS_KEY_FILE" in manifest
+    assert "agentic_science_sandbox" in manifest
+    assert "--liveness" in manifest and "--readiness" in manifest
+    assert "kind: NetworkPolicy" in manifest
+    assert "values: [vibe-app, vibe-worker]" in manifest
+    assert "egress: []" in manifest
+    assert "kind: PodDisruptionBudget" in manifest
+    assert "minAvailable: 1" in manifest

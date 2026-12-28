@@ -67,10 +67,12 @@ async def test_vibe_phase0_spec_parse_rejects_unsafe_and_evaluates() -> None:
     assert passing.checks_passed == 1
     assert passing.checks_total == 1
     assert passing.spec_pass_rate == 1.0
+    assert passing.required_all_passed is True
 
     failing = await plugin.evaluate_constraint_spec_async(spec, "RESULT_METRIC = 0.5\nassert RESULT_METRIC > 0")
     assert failing.checks_passed == 0
     assert failing.spec_pass_rate == 0.0
+    assert failing.required_all_passed is False
 
 
 @pytest.mark.unit
@@ -187,6 +189,7 @@ async def test_vibe_verify_proposal_returns_core_verification_artifact() -> None
     plugin = VibeDomainPlugin()
     artifact = await plugin.verify_proposal("RESULT_METRIC = 2.0\nassert RESULT_METRIC > 0")
     assert isinstance(artifact, CoreVerificationArtifact)
+    assert artifact.status in ("VERIFIED", "WARNING")
     assert artifact.cadabra_code == ""
     assert artifact.lean4_code == ""
 
@@ -249,6 +252,156 @@ async def test_vibe_fetch_literature_ex_europepmc_and_pubmed_fallback() -> None:
     assert len(fb_res.papers) == 1
     assert fb_res.papers[0].arxiv_id == "PMID:87654321"
     assert fb_res.papers[0].authors == ["Lee C"]
+
+
+@pytest.mark.unit
+def test_vibe_high_impact_hooks_entity_spec_strength_reward() -> None:
+    from agentic_science_core.schemas import VerificationArtifact as CoreVA
+    from agentic_science_sandbox.models import ProverCheckResult
+    from vibe_bio.verifiers.bio_kb_verifier import extract_canonical_entities_from_text
+
+    plugin = VibeDomainPlugin()
+
+    # 1. Auto-extraction of canonical bio entities
+    extracted = extract_canonical_entities_from_text(
+        "# Ref: UniProt:P03211 (EBNA1 B95-8), HGNC:7553 (MYC), NCBI_Tax:10376\n# Dup: UniProt:P03211"
+    )
+    assert [(e.registry, e.accession) for e in extracted] == [
+        ("UniProt", "P03211"),
+        ("HGNC", "HGNC:7553"),
+        ("NCBI_Tax", "10376"),
+    ]
+
+    # 2. validate_constraint_spec + deserialize_constraint_spec round-trip
+    raw_spec = {
+        "title": "Round-trip Bio Spec",
+        "conventions": {"strain": "B95-8"},
+        "checks": [
+            {
+                "name": "positive_fold_change",
+                "category": "positivity_causality",
+                "description": "Positive selectivity ratio",
+                "sympy_code": "assert RESULT_METRIC > 1.0",
+                "required": True,
+            }
+        ],
+    }
+    validated = plugin.validate_constraint_spec(raw_spec)
+    restored = plugin.deserialize_constraint_spec(validated.model_dump())
+    assert restored.title == "Round-trip Bio Spec"
+    assert len(restored.checks) == 1
+
+    with pytest.raises(ValueError, match="AST-safe"):
+        plugin.validate_constraint_spec(
+            {"title": "Unsafe", "checks": [{"name": "bad", "sympy_code": "import os\nassert True"}]}
+        )
+
+    # 3. Verification strength downgrades trivial assertions
+    weak = CoreVA(code="assert True", status="VERIFIED", trust_level="SELF_VERIFIED")
+    downgraded = plugin.apply_verification_strength(weak)
+    assert downgraded.trust_level == "SELF_VERIFIED_WEAK"
+    assert downgraded.verification_warnings
+
+    strong = CoreVA(code="ratio = 2.5\nassert ratio > 1.0", status="VERIFIED", trust_level="SELF_VERIFIED")
+    assert plugin.apply_verification_strength(strong).trust_level == "SELF_VERIFIED"
+
+    # 4. Bio-specific proposal reward prefers KB+rigor verified & counter-screen aware proposals
+    rich_prop = SimpleNamespace(
+        title="EBNA1 selective inhibitor",
+        falsifiable_prediction="Matched isogenic counter-screen with abort threshold at IC50 ratio < 1.5x",
+        assumptions=["Control for MYC dosage confounder"],
+        domain_payload={},
+        average_score=9.5,
+        verification=CoreVA(
+            code="RESULT_METRIC = 3.0\nassert RESULT_METRIC > 1.0",
+            status="VERIFIED",
+            trust_level="SPEC_VERIFIED",
+            spec_pass_rate=1.0,
+            checks=[
+                ProverCheckResult(prover="bio_kb", engine_used="gw", code="", status="VERIFIED"),
+                ProverCheckResult(prover="bio_rigor", engine_used="rigor", code="", status="VERIFIED"),
+            ],
+        ),
+    )
+    failed_prop = SimpleNamespace(
+        title="Weak guess",
+        falsifiable_prediction="",
+        assumptions=[],
+        domain_payload={},
+        average_score=2.0,
+        verification=CoreVA(code="", status="FAILED", trust_level="UNVERIFIED"),
+    )
+    assert plugin.score_proposal_reward(rich_prop) > plugin.score_proposal_reward(failed_prop)
+    assert plugin.score_proposal_reward(rich_prop) >= 0.95
+
+
+@pytest.mark.unit
+async def test_vibe_medium_impact_hooks_grounding_evals_and_schemas() -> None:
+    from agentic_science_core.schemas import LiteratureReference
+
+    plugin = VibeDomainPlugin()
+
+    # 1. Structured output schemas & block fields
+    assert "proposal" in plugin.json_schemas()
+    assert "proposal" in plugin.block_fields()
+
+    # 2. Reference extraction, deserialization & grounding formatting
+    paper = LiteratureReference(
+        arxiv_id="PMID:12345678",
+        title="EBNA1 (UniProt:P03211) in Burkitt lymphoma",
+        authors=["Smith A"],
+        published="2024",
+        primary_category="bio:MED",
+        summary="MYC (HGNC:7553) translocation confounds EBNA1 dependency assays.",
+        url="https://pubmed.ncbi.nlm.nih.gov/12345678/",
+        reference_id="12345678",
+    )
+    ext = await plugin.extract_reference_source(paper)
+    assert ext is not None
+    assert "UniProt:P03211" in ext.extracted_entities
+    assert "HGNC:HGNC:7553" in ext.extracted_entities
+    rt = plugin.deserialize_reference_extraction(ext.model_dump())
+    grounding = plugin.format_literature_grounding([rt], "EBNA1 BL vs cHL")
+    assert "Pinned Biological Literature Grounding" in grounding
+    assert "PMID:12345678" in grounding
+
+    # 3. Domain evals grader (Core runner contract: (case, submission) -> GradeOutcome)
+    good_sub = SimpleNamespace(
+        combined_text=lambda: (
+            "EBNA1 (UniProt:P03211) with isogenic counter-screen, MYC confounder control, "
+            "and abort threshold at IC50 ratio < 1.5x."
+        ),
+        sympy_code="RESULT_METRIC = 2.5\nassert RESULT_METRIC > 1.0",
+    )
+    bad_sub = SimpleNamespace(combined_text=lambda: "No details.", sympy_code="")
+    dummy_case = SimpleNamespace(case_id="vibe-test-case")
+    good_grade = await plugin.grade_eval_submission_async(dummy_case, good_sub)
+    bad_grade = await plugin.grade_eval_submission_async(dummy_case, bad_sub)
+    assert good_grade.ground_truth_passed is True
+    assert good_grade.criteria_score == 1.0
+    assert good_grade.symbolic_oracle_status == "PASSED"
+    assert bad_grade.ground_truth_passed is False
+    assert bad_grade.criteria_score == 0.0
+
+
+@pytest.mark.unit
+def test_vibe_extra_routers_and_migrations_parity() -> None:
+    plugin = VibeDomainPlugin()
+    assert plugin.extra_migrations() == []
+    routers = plugin.extra_routers(
+        get_store=lambda: None,
+        require_admin=lambda _p: None,
+        require_api_access=lambda: None,
+    )
+    assert len(routers) == 1
+    paths = {route.path for route in routers[0].routes}
+    assert "/api/vibe/health" in paths
+    assert "/api/vibe/scenarios" in paths
+    assert "/api/projects/{project_id}/references/{reference_id}/extraction" in paths
+    assert "/api/projects/{project_id}/references/{reference_id}/extract" in paths
+
+
+
 
 
 

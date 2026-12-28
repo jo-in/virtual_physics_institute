@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import keyword
+import math
 import re
+import secrets
 from typing import Any, get_args
 
 from agentic_science_core.orchestrator.prompts import NO_FORMAT_INSTRUCTION
@@ -13,6 +16,7 @@ from agentic_science_sandbox.sandbox import (
     FORBIDDEN_BUILTINS,
     FORBIDDEN_NAMES,
     UnsafeVerificationCodeError,
+    get_verification_semaphore,
     validate_verification_ast,
 )
 from pydantic import BaseModel, Field, field_validator
@@ -133,6 +137,7 @@ class BioSpecEvaluationOutcome(BaseModel):
     spec_pass_rate: float = 0.0
     checks_passed: int = 0
     checks_total: int = 0
+    required_all_passed: bool = True
     results: list[SpecCheckResult] = Field(default_factory=list)
 
 
@@ -270,28 +275,123 @@ def parse_bio_constraint_spec_payload(
     )
 
 
+def validate_bio_constraint_spec(raw: dict[str, Any]) -> VibeConstraintSpec:
+    """Validate and AST-check a client- or DB-supplied biological constraint spec dict."""
+    if not isinstance(raw, dict):
+        raise ValueError("Constraint spec payload must be a JSON object.")
+    parsed = parse_bio_constraint_spec_payload(
+        raw,
+        authored_by=str(raw.get("authored_by") or "user"),
+    )
+    if parsed is None:
+        raise ValueError(
+            "Constraint spec must contain at least one AST-safe executable check."
+        )
+    parsed.approved_by_user = bool(raw.get("approved_by_user", False))
+    parsed.frozen = True
+    return parsed
+
+
+async def _extract_candidate_metric_isolated(
+    candidate_code: str,
+    target_var: str,
+    *,
+    timeout_seconds: float,
+) -> tuple[bool, str, str]:
+    """Run candidate_code in an isolated sandbox to serialize `target_var` as a numeric/JSON literal."""
+    token = f"__VIBE_SPEC_{secrets.token_hex(12)}__="
+    extract_script = (
+        f"{candidate_code.strip()}\n\n"
+        "import json as _vibe_json\n"
+        f"_vibe_val = {target_var}\n"
+        "if isinstance(_vibe_val, (int, float, bool)):\n"
+        "    _vibe_out = float(_vibe_val)\n"
+        "else:\n"
+        "    _vibe_out = float(_vibe_val)\n"
+        f"print('{token}' + _vibe_json.dumps(_vibe_out))\n"
+    )
+    sem = get_verification_semaphore()
+    async with sem:
+        res = await asyncio.to_thread(
+            run_bio_compute,
+            extract_script,
+            timeout_seconds=timeout_seconds,
+            require_assertion=False,
+        )
+    if res.status == "UNAVAILABLE":
+        return False, "UNAVAILABLE", res.stderr or "Sandbox unavailable."
+    if res.status != "VERIFIED" or not res.stdout:
+        return False, "FAILED", (res.stderr or f"Candidate script failed to compute `{target_var}`.").strip()
+    for line in reversed(res.stdout.splitlines()):
+        if line.startswith(token):
+            raw_val = line[len(token) :].strip()
+            try:
+                parsed = json.loads(raw_val)
+                fval = float(parsed)
+                if not math.isfinite(fval):
+                    return False, "FAILED", f"Candidate `{target_var}` is non-finite ({raw_val})."
+                return True, repr(fval), ""
+            except (ValueError, TypeError):
+                return False, "FAILED", f"Could not parse numeric `{target_var}` value."
+    return False, "FAILED", f"Candidate script did not assign finite numeric `{target_var}`."
+
+
 async def evaluate_bio_proposal_against_spec_async(
     spec: VibeConstraintSpec,
     candidate_code: str,
     *,
     timeout_seconds: float | None = None,
 ) -> BioSpecEvaluationOutcome:
-    """Evaluate a candidate proposal's quantitative script against each check in `spec`."""
+    """Evaluate a candidate proposal's quantitative script against each check in `spec` using two-process isolation."""
     if not spec.checks:
         return BioSpecEvaluationOutcome()
 
     timeout = float(timeout_seconds) if timeout_seconds is not None else 15.0
-    loop = asyncio.get_running_loop()
+    target_var = spec.target_variable or "RESULT_METRIC"
+    ok, extracted_or_status, extract_err = await _extract_candidate_metric_isolated(
+        candidate_code, target_var, timeout_seconds=timeout
+    )
+
     results: list[SpecCheckResult] = []
     passed = 0
 
+    if not ok:
+        fail_status = "UNAVAILABLE" if extracted_or_status == "UNAVAILABLE" else "FAILED"
+        for chk in spec.checks:
+            results.append(
+                SpecCheckResult(
+                    name=chk.name,
+                    category=chk.category,
+                    required=chk.required,
+                    passed=False,
+                    status=fail_status,  # type: ignore[arg-type]
+                    detail=extract_err[:500],
+                    duration_ms=0.0,
+                )
+            )
+        req_ok = all(r.passed for r in results if r.required)
+        return BioSpecEvaluationOutcome(
+            spec_pass_rate=0.0,
+            checks_passed=0,
+            checks_total=len(results),
+            required_all_passed=req_ok,
+            results=results,
+        )
+
+    sem = get_verification_semaphore()
     for chk in spec.checks:
-        combined = f"{candidate_code.strip()}\n\n# --- Frozen Spec Check: {chk.name} ---\n{chk.sympy_code.strip()}\n"
-
-        def _run_check(code: str = combined) -> Any:
-            return run_bio_compute(code, timeout_seconds=timeout, require_assertion=True)
-
-        check_res = await loop.run_in_executor(None, _run_check)
+        isolated_check = (
+            f"{target_var} = {extracted_or_status}\n\n"
+            f"# --- Frozen Spec Check: {chk.name} ---\n"
+            f"{chk.sympy_code.strip()}\n"
+        )
+        async with sem:
+            check_res = await asyncio.to_thread(
+                run_bio_compute,
+                isolated_check,
+                timeout_seconds=timeout,
+                require_assertion=True,
+            )
         if check_res.status == "VERIFIED":
             status = "VERIFIED"
             is_passed = True
@@ -306,6 +406,7 @@ async def evaluate_bio_proposal_against_spec_async(
             SpecCheckResult(
                 name=chk.name,
                 category=chk.category,
+                required=chk.required,
                 passed=is_passed,
                 status=status,  # type: ignore[arg-type]
                 detail=(check_res.stderr or check_res.stdout or "").strip()[:500],
@@ -315,9 +416,11 @@ async def evaluate_bio_proposal_against_spec_async(
 
     total = len(results)
     rate = round(passed / total, 4) if total > 0 else 0.0
+    req_all_passed = all(r.passed for r in results if r.required)
     return BioSpecEvaluationOutcome(
         spec_pass_rate=rate,
         checks_passed=passed,
         checks_total=total,
+        required_all_passed=req_all_passed,
         results=results,
     )

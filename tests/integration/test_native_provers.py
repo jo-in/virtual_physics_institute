@@ -57,7 +57,7 @@ def test_reasoning_tiered_preset_assigns_frontier_reasoning_and_fast_summarizers
         assert client.agent_configs[high_role].reasoning_effort == "high"
 
     assert client.agent_configs["phenomenologist"].effective_model() == "gpt-4o-mini"
-    assert client.agent_configs["scholar_2"].effective_model() == "gemini-2.5-flash"
+    assert client.agent_configs["scholar_2"].effective_model() == "gemini-3.8-flash"
     assert client.decorrelation_summary.referee_decorrelated is True
 
 

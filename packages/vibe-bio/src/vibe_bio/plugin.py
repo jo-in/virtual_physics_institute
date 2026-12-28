@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from importlib import resources
 from pathlib import Path
@@ -14,7 +14,10 @@ from agentic_science_core.contracts import (
     SandboxProfile,
     ZoneSpec,
 )
+from agentic_science_core.evals.schemas import GradeOutcome
 from agentic_science_core.schemas import AgentProfile, VerificationArtifact
+from agentic_science_sandbox.sandbox import get_verifier_mode
+from pydantic import ValidationError
 
 from .constraint_spec import (
     VibeConstraintSpec,
@@ -22,11 +25,17 @@ from .constraint_spec import (
     build_bio_phase0_spec_system_prompt,
     evaluate_bio_proposal_against_spec_async,
     parse_bio_constraint_spec_payload,
+    validate_bio_constraint_spec,
 )
+from .evals import grade_bio_submission_async
 from .literature import (
     BioLiteratureFetchResult,
+    BioPaperExtraction,
+    extract_bio_reference_source,
     fetch_bio_literature,
     fetch_bio_literature_ex,
+    format_bio_literature_grounding,
+    register_bio_url_resolvers,
 )
 from .mechanism_dag import (
     MechanismDAG,
@@ -36,9 +45,11 @@ from .mechanism_dag import (
     parse_bio_lemma_plan_payload,
     verify_bio_lemma_node_async,
 )
+from .payloads import VIBE_BLOCK_FIELDS, VIBE_JSON_SCHEMAS
 from .report_fallback import build_vibe_paper_fallback, build_vibe_ste100_fallback
+from .router import build_vibe_router
 from .safety import BiosafetyPolicyGate
-from .sandbox_plugin import _probe_bio_compute
+from .sandbox_plugin import _probe_bio_compute, run_bio_compute
 from .sandbox_profile import build_vibe_sandbox_profile
 from .scenarios import (
     get_benchmark_blueprint,
@@ -46,35 +57,44 @@ from .scenarios import (
     get_preset_scenarios,
     is_preset_scenario,
 )
+from .schemas import CanonicalBioEntity, ExperimentalValidationPlan
+from .scoring import apply_bio_verification_strength, compute_bio_proposal_reward
 from .seeds import seed_vibe_defaults
 from .triangulation import (
     assign_bio_methodology_tracks,
     bio_methodology_track_instruction,
     run_bio_triangulation_async,
 )
+from .verifiers.bio_kb_verifier import extract_canonical_entities_from_text
 from .verifiers.suite import run_bio_verification_suite_async
 
 _STATIC_EXIT_STACK = ExitStack()
 
 VIBE_ZONES: tuple[ZoneSpec, ...] = (
     ZoneSpec(
-        zone_id="bio_library",
-        label="Library",
+        zone_id="library",
+        label="Bio Literature Library",
         description="Literature grounding, citation checks, and contradiction mapping.",
         slots=[
             {"x": 60, "y": 92},
             {"x": 104, "y": 92},
             {"x": 148, "y": 92},
+            {"x": 60, "y": 118},
+            {"x": 104, "y": 118},
+            {"x": 148, "y": 118},
         ],
     ),
     ZoneSpec(
-        zone_id="pathway_board",
+        zone_id="chalkboard",
         label="Pathway & Mechanism Board",
         description="Causal MechanismDAG synthesis, latency/species typing, and sequence alignment.",
         slots=[
             {"x": 352, "y": 92},
             {"x": 396, "y": 92},
             {"x": 440, "y": 92},
+            {"x": 352, "y": 118},
+            {"x": 396, "y": 118},
+            {"x": 440, "y": 118},
         ],
     ),
     ZoneSpec(
@@ -85,16 +105,22 @@ VIBE_ZONES: tuple[ZoneSpec, ...] = (
             {"x": 215, "y": 230},
             {"x": 285, "y": 230},
             {"x": 250, "y": 230},
+            {"x": 195, "y": 230},
+            {"x": 305, "y": 230},
+            {"x": 250, "y": 216},
         ],
     ),
     ZoneSpec(
-        zone_id="insilico_lab",
+        zone_id="compute_lab",
         label="In-Silico Lab",
-        description="Zero-egress kinetic/ODE sensitivity, Biopython, RDKit, and COBRApy verification.",
+        description="Zero-egress kinetic/ODE sensitivity, Biopython, and RDKit verification.",
         slots=[
             {"x": 60, "y": 356},
             {"x": 104, "y": 356},
             {"x": 148, "y": 356},
+            {"x": 60, "y": 382},
+            {"x": 104, "y": 382},
+            {"x": 148, "y": 382},
         ],
     ),
     ZoneSpec(
@@ -105,6 +131,9 @@ VIBE_ZONES: tuple[ZoneSpec, ...] = (
             {"x": 352, "y": 356},
             {"x": 396, "y": 356},
             {"x": 440, "y": 356},
+            {"x": 352, "y": 382},
+            {"x": 396, "y": 382},
+            {"x": 440, "y": 382},
         ],
     ),
 )
@@ -142,6 +171,7 @@ class VibeDomainPlugin:
     """Installable DomainPlugin for VIBE (Virtual Institute of Bio Engineering)."""
 
     def __init__(self) -> None:
+        register_bio_url_resolvers()
         self._manifest = DomainManifest(
             domain_id="vibe",
             display_name="Virtual Institute of Bio Engineering",
@@ -184,7 +214,7 @@ class VibeDomainPlugin:
                 name="Dr. Structural Bio",
                 role_title="Structural & Molecular Biologist",
                 specialty="Protein interfaces, allostery, latency programs, residue/strain numbering",
-                home_zone="pathway_board",
+                home_zone="chalkboard",
                 role="formal_theorist",
                 avatar_color="#34d399",
                 initials="SB",
@@ -193,8 +223,8 @@ class VibeDomainPlugin:
                 agent_id="biochemist_modeler",
                 name="Dr. Quant Bio",
                 role_title="Biochemist & Quantitative Modeler",
-                specialty="Kinetics, ODE sensitivity, metabolic flux (COBRApy), cheminformatics (RDKit)",
-                home_zone="insilico_lab",
+                specialty="Kinetics, ODE sensitivity, thermodynamics, Biopython, cheminformatics (RDKit)",
+                home_zone="compute_lab",
                 role="computational",
                 avatar_color="#60a5fa",
                 initials="QB",
@@ -204,7 +234,7 @@ class VibeDomainPlugin:
                 name="Dr. Systems Immuno",
                 role_title="Cellular, Immunology & Virology Mechanist",
                 specialty="Signaling cascades, tumor microenvironment, single-cell vs. bulk omics caveats",
-                home_zone="bio_library",
+                home_zone="library",
                 role="phenomenologist",
                 avatar_color="#a78bfa",
                 initials="SI",
@@ -266,7 +296,48 @@ class VibeDomainPlugin:
         return get_custom_problem_scaffold(problem)
 
     def detect_toolchains(self) -> dict[str, Any]:
+        if get_verifier_mode() == "remote":
+            from agentic_science_core.remote_client import fetch_remote_toolchains
+
+            return fetch_remote_toolchains(fallback_provers=("bio_compute",))
         return {"bio_compute": _probe_bio_compute()}
+
+    def compute_step_runner(self) -> Callable[..., Any]:
+        return run_bio_compute
+
+    def proposal_prompt_instructions(self) -> str:
+        return (
+            "BIOENGINEERING PROPOSAL REQUIREMENTS:\n"
+            "- Write a quantitative Python verification script in `sympy_code` (using numpy/scipy/sympy/mpmath/Bio/rdkit) "
+            "assigning the primary quantitative observable to `RESULT_METRIC` with non-trivial assertions.\n"
+            "- Populate `canonical_entities` with verified registry entries (UniProt, HGNC, NCBI_Tax, PDB, PubChem, ChEMBL).\n"
+            "- Populate `citations` with real PMID/DOI strings (e.g. 'PMID:...').\n"
+            "- Populate `validation_plan` with assay_type, model_system, perturbation, positive_control, "
+            "negative_control, dominant_confounder, disambiguating_control, quantitative_readout, "
+            "falsification_criterion, and abort_threshold."
+        )
+
+    def block_fields(self) -> Mapping[str, tuple[str, ...]]:
+        return VIBE_BLOCK_FIELDS
+
+    def json_schemas(self) -> Mapping[str, dict[str, Any]]:
+        return VIBE_JSON_SCHEMAS
+
+    def validate_constraint_spec(self, raw: dict[str, Any]) -> VibeConstraintSpec:
+        return validate_bio_constraint_spec(raw)
+
+    def deserialize_constraint_spec(self, raw: dict[str, Any]) -> VibeConstraintSpec:
+        return VibeConstraintSpec.model_validate(raw)
+
+    def apply_verification_strength(
+        self,
+        artifact: VerificationArtifact,
+        latex: str = "",
+    ) -> VerificationArtifact:
+        return apply_bio_verification_strength(artifact, latex)
+
+    def score_proposal_reward(self, proposal: Any) -> float:
+        return compute_bio_proposal_reward(proposal)
 
     def build_phase0_spec_system_prompt(self, author_name: str, role_title: str) -> str:
         return build_bio_phase0_spec_system_prompt(author_name, role_title)
@@ -320,6 +391,18 @@ class VibeDomainPlugin:
     ) -> BioLiteratureFetchResult:
         return await fetch_bio_literature_ex(query, max_results=max_results)
 
+    def format_literature_grounding(self, extractions: list[Any], problem: str) -> str:
+        return format_bio_literature_grounding(extractions, problem)
+
+    async def extract_reference_source(self, paper: Any) -> BioPaperExtraction | None:
+        return await extract_bio_reference_source(paper)
+
+    def deserialize_reference_extraction(self, data: dict[str, Any]) -> BioPaperExtraction:
+        return BioPaperExtraction.model_validate(data)
+
+    async def grade_eval_submission_async(self, *args: Any, **kwargs: Any) -> GradeOutcome:
+        return await grade_bio_submission_async(*args, **kwargs)
+
     def build_ste100_fallback(
         self,
         session: Any,
@@ -339,6 +422,24 @@ class VibeDomainPlugin:
     def seed_defaults(self, store: Any) -> bool:
         return seed_vibe_defaults(store, self.default_roster())
 
+    def extra_migrations(self) -> list[tuple[str, str]]:
+        return []
+
+    def extra_routers(
+        self,
+        *,
+        get_store: Any,
+        require_admin: Any,
+        require_api_access: Any,
+    ) -> list[Any]:
+        return [
+            build_vibe_router(
+                get_store=get_store,
+                require_admin=require_admin,
+                require_api_access=require_api_access,
+            )
+        ]
+
     def static_dir(self) -> Path | None:
         try:
             traversable = resources.files("vibe_bio").joinpath("static")
@@ -348,6 +449,34 @@ class VibeDomainPlugin:
             pass
         fallback = Path(__file__).resolve().parent / "static"
         return fallback if fallback.is_dir() else None
+
+    @staticmethod
+    def _coerce_entities(raw: Any) -> list[CanonicalBioEntity]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        parsed: list[CanonicalBioEntity] = []
+        for item in raw:
+            if isinstance(item, CanonicalBioEntity):
+                parsed.append(item)
+            elif isinstance(item, Mapping):
+                try:
+                    parsed.append(CanonicalBioEntity.model_validate(item))
+                except ValidationError:
+                    continue
+        return parsed
+
+    @staticmethod
+    def _coerce_validation_plan(raw: Any) -> ExperimentalValidationPlan | None:
+        if raw is None:
+            return None
+        if isinstance(raw, ExperimentalValidationPlan):
+            return raw
+        if isinstance(raw, Mapping):
+            try:
+                return ExperimentalValidationPlan.model_validate(raw)
+            except ValidationError:
+                return None
+        return None
 
     async def verify_proposal(
         self,
@@ -362,15 +491,54 @@ class VibeDomainPlugin:
     ) -> VerificationArtifact:
         """Delegate verification to the 3-pillar VIBE suite (maps core sympy_code -> bio_compute)."""
         del cadabra_code, lean4_code
+        proposal = kwargs.get("proposal")
+        domain_payload = getattr(proposal, "domain_payload", None)
+        dp: Mapping[str, Any] = domain_payload if isinstance(domain_payload, Mapping) else {}
+
+        raw_entities = kwargs.get("entities")
+        if raw_entities is None:
+            raw_entities = dp.get("canonical_entities") or dp.get("entities")
+        entities = self._coerce_entities(raw_entities)
+        if not entities:
+            payload = kwargs.get("payload")
+            payload_text = str(payload) if payload else ""
+            prop_text = str(getattr(proposal, "title", "") or "") + " " + str(
+                getattr(proposal, "falsifiable_prediction", "") or ""
+            )
+            entities = extract_canonical_entities_from_text(sympy_code, payload_text, prop_text)
+
+        raw_citations = kwargs.get("citations")
+        if raw_citations is None:
+            raw_citations = dp.get("citations", ())
+        citations = [str(c).strip() for c in (raw_citations or ()) if str(c).strip()]
+
+        has_explicit_plan = "validation_plan" in kwargs
+        raw_plan = kwargs.get("validation_plan") if has_explicit_plan else dp.get("validation_plan")
+        validation_plan = self._coerce_validation_plan(raw_plan)
+        require_plan = bool(kwargs.get("require_validation_plan", has_explicit_plan or raw_plan is not None))
+
+        effective_payload = kwargs.get("payload")
+        if effective_payload is None:
+            if proposal is not None and hasattr(proposal, "model_dump"):
+                effective_payload = proposal.model_dump()
+            else:
+                effective_payload = {"compute_code": sympy_code}
+
+        effective_taxid = kwargs.get("expected_taxid")
+        if effective_taxid is None:
+            raw_tid = dp.get("expected_taxid")
+            effective_taxid = int(raw_tid) if isinstance(raw_tid, int) else 9606
+
         raw = await run_bio_verification_suite_async(
             sympy_code,
-            entities=kwargs.get("entities", ()),
-            citations=kwargs.get("citations", ()),
-            validation_plan=kwargs.get("validation_plan"),
-            payload=kwargs.get("payload"),
+            entities=entities,
+            citations=citations,
+            validation_plan=validation_plan,
+            require_validation_plan=require_plan,
+            payload=effective_payload,
             session_id=str(kwargs.get("session_id", "vibe-session")),
             phase=str(kwargs.get("phase", "phase2_verify")),
-            expected_taxid=kwargs.get("expected_taxid", 9606),
+            expected_taxid=effective_taxid,
             gateway=kwargs.get("gateway"),
             safety_gate=self._safety_gate,
             timeout_seconds=timeout_seconds or self._sandbox_profile.default_timeout_seconds,

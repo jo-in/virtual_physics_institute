@@ -1906,13 +1906,17 @@ class PersistenceStore:
         return results
 
     def save_reference_extraction(self, extraction: Any) -> None:
-        """Upsert a PaperExtraction payload keyed by `reference_id`."""
+        """Upsert a PaperExtraction / BioPaperExtraction payload keyed by `reference_id`."""
         if not extraction.reference_id:
             return
+        external_id = str(getattr(extraction, "arxiv_id", "") or getattr(extraction, "identifier", ""))
+        source_format = str(
+            getattr(extraction, "source_format", "") or getattr(extraction, "source", "structured")
+        )
         self.save_reference_extraction_dict(
             reference_id=extraction.reference_id,
-            external_id=extraction.arxiv_id,
-            source_format=extraction.source_format,
+            external_id=external_id,
+            source_format=source_format,
             payload=extraction.model_dump(mode="json"),
         )
 
@@ -1991,7 +1995,7 @@ class PersistenceStore:
                     upsert_node_sql,
                     (
                         session_id,
-                        str(node.get("lemma_id", "")),
+                        str(node.get("lemma_id") or node.get("step_id") or ""),
                         str(node.get("title", "")),
                         str(node.get("statement", "")),
                         json.dumps(list(node.get("depends_on", [])), ensure_ascii=False),
@@ -1999,7 +2003,7 @@ class PersistenceStore:
                         str(node.get("latex", "")),
                         str(node.get("sympy_code", "")),
                         str(node.get("verification_status", "PENDING")),
-                        str(node.get("trust_level", "UNVERIFIED")),
+                        str(node.get("trust_level") or node.get("trust_tier") or "UNVERIFIED"),
                         str(node.get("stdout", "")),
                         str(node.get("stderr", "")),
                         str(node.get("author_id", "")),

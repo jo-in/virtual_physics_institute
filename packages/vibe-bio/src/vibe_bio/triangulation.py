@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from agentic_science_core.schemas import TriangulationPairResult, TriangulationSummary
+from agentic_science_sandbox.sandbox import get_verification_semaphore
 
 from .sandbox_plugin import run_bio_compute
 
@@ -107,11 +108,14 @@ async def _extract_numeric_metric_async(
         f"{code.strip()}\n\n"
         f"print('{_METRIC_MARKER}' + str(float(RESULT_METRIC)))\n"
     )
-    loop = asyncio.get_running_loop()
-    res = await loop.run_in_executor(
-        None,
-        lambda: run_bio_compute(snippet, timeout_seconds=timeout_seconds, require_assertion=False),
-    )
+    sem = get_verification_semaphore()
+    async with sem:
+        res = await asyncio.to_thread(
+            run_bio_compute,
+            snippet,
+            timeout_seconds=timeout_seconds,
+            require_assertion=False,
+        )
     if res.status != "VERIFIED" or not res.stdout:
         return None
     for line in reversed(res.stdout.splitlines()):

@@ -69,4 +69,120 @@ def build_ebna1_offline_fixtures() -> dict[tuple[str, str], dict[str, Any]]:
             "resolved": True,
             "is_fixture": True,
         },
+        # --- KRAS G12C Covalent Inhibition & Adaptive Reactivation (Molecular Biology) ---
+        ("uniprot", "P01116"): {
+            "accession": "P01116",
+            "entry_name": "RASK_HUMAN",
+            "protein_name": "GTPase KRas (KRAS4B)",
+            "ncbi_taxid": 9606,
+            "organism": "Homo sapiens",
+            # Canonical N-terminal human KRAS4B sequence (pos 12='G', pos 68='R', pos 95='H', pos 96='Y').
+            "sequence": (
+                "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAM"
+                "RDQYMRTGEGFLCVFAINNTKSFEDIHHYREQIKRVKDSEDVPMVLVGNKCDLPSRTVDTKQAQDLAR"
+            ),
+            "is_fixture": True,
+        },
+        ("uniprot", "Q06124"): {
+            "accession": "Q06124",
+            "entry_name": "PTN11_HUMAN",
+            "protein_name": "Tyrosine-protein phosphatase non-receptor type 11 (SHP2)",
+            "ncbi_taxid": 9606,
+            "organism": "Homo sapiens",
+            "sequence": "MTSRRWFHPNITGVEAENLLLTRGVDGSFLARPSKSNPGDFTLSVRRNGAVTHIKIQNTGDYYDLYGGEKFATLAELVQY",
+            "is_fixture": True,
+        },
+        ("uniprot", "Q07889"): {
+            "accession": "Q07889",
+            "entry_name": "SOS1_HUMAN",
+            "protein_name": "Son of sevenless homolog 1 (SOS1)",
+            "ncbi_taxid": 9606,
+            "organism": "Homo sapiens",
+            "sequence": "MQAQQLPYELFQEVKQKLQELQEVLEKQQQLEQELQQLQEVLEKQQQLEQELQQLQEVLEKQQQLEQELQQLQEVLEKQQ",
+            "is_fixture": True,
+        },
+        ("uniprot", "P00533"): {
+            "accession": "P00533",
+            "entry_name": "EGFR_HUMAN",
+            "protein_name": "Epidermal growth factor receptor (EGFR)",
+            "ncbi_taxid": 9606,
+            "organism": "Homo sapiens",
+            "sequence": "MRPSGTAGAALLALLAALCPASRALEEKKVCQGTSNKLTQLGTFEDHFLSLQRMFNNCEVVLGNLEITYVQRNYDLSFLK",
+            "is_fixture": True,
+        },
+        ("hgnc", "HGNC:6407"): {
+            "accession": "HGNC:6407",
+            "symbol": "KRAS",
+            "name": "KRAS proto-oncogene, GTPase",
+            "ncbi_taxid": 9606,
+            "is_fixture": True,
+        },
+        ("pdb", "6OIM"): {
+            "accession": "6OIM",
+            "title": "Crystal structure of KRAS G12C covalently bound to AMG 510 (sotorasib) in GDP state",
+            "is_fixture": True,
+        },
+        ("pubmed", "31658955"): {
+            "pmid": "31658955",
+            "title": "The clinical KRAS(G12C) inhibitor AMG 510 drives anti-tumour immunity (Canon et al., Nature 2019)",
+            "resolved": True,
+            "is_fixture": True,
+        },
+        ("pubmed", "32188941"): {
+            "pmid": "32188941",
+            "title": "Rapid nonuniform adaptation to conformation-specific KRAS(G12C) inhibition (Xue et al., Nature 2020)",
+            "resolved": True,
+            "is_fixture": True,
+        },
+        # --- E. coli K-12 Allosteric Feedback Relief in L-Tyrosine Biosynthesis (Biochemistry) ---
+        ("ncbi_tax", "562"): {
+            "accession": "562",
+            "scientific_name": "Escherichia coli",
+            "is_fixture": True,
+        },
+        ("uniprot", "P0AB91"): {
+            "accession": "P0AB91",
+            "entry_name": "AROG_ECOLI",
+            "protein_name": "Phospho-2-dehydro-3-deoxyheptonate aldolase, Phe-sensitive (AroG)",
+            "ncbi_taxid": 562,
+            "organism": "Escherichia coli (strain K12)",
+            # Representative K-12 sequence stub anchored so canonical pos 146='D' (for AroG:D146N).
+            "sequence": (
+                "MNYQNDDLRIKEIKELLPPVALLEKFPATENAANTVAHARKAIHKILKGNDDRLLVVIGPCSIHDP"
+                "VAAKEYATRLLALREELKDELEIVMRVYFEKPRTTVGWKGLINDPHMDNSFQINDGLRIARKLLLD"
+                "INDSGLPAAGEFLDM"
+            ),
+            "is_fixture": True,
+        },
+        ("uniprot", "P07023"): {
+            "accession": "P07023",
+            "entry_name": "TYRA_ECOLI",
+            "protein_name": "T-protein (Chorismate mutase / prephenate dehydrogenase, TyrA)",
+            "ncbi_taxid": 562,
+            "organism": "Escherichia coli (strain K12)",
+            # Representative K-12 sequence stub anchored so canonical pos 53='M' (for TyrA:M53I).
+            "sequence": (
+                "MVAELTALRDQIDEVDKALLNLLAKRLELVAEVGEVKSRFGLPIYVPEREASMLASRRAEAEA"
+                "LGVPPDLIEDVLRRVMRESYSSENDKGFKTLCPSLRPVVIVGGGGQMGRLFENMLTLGYQVNRI"
+            ),
+            "is_fixture": True,
+        },
+        ("uniprot", "P00888"): {
+            "accession": "P00888",
+            "entry_name": "AROF_ECOLI",
+            "protein_name": "Phospho-2-dehydro-3-deoxyheptonate aldolase, Tyr-sensitive (AroF)",
+            "ncbi_taxid": 562,
+            "organism": "Escherichia coli (strain K12)",
+            "sequence": "MQKDALNNVHITDEQVLMTPEQLKAAFPLSLQQEAQIADSRKSISDIIAGRDPRLLVVCGPCSIHDPETALEYARRFKAL",
+            "is_fixture": True,
+        },
+        ("pubmed", "20639857"): {
+            "pmid": "20639857",
+            "title": "Metabolic engineering of Escherichia coli for L-tyrosine production (Lutke-Eversloh & Stephanopoulos)",
+            "resolved": True,
+            "is_fixture": True,
+        },
     }
+
+
+build_vibe_offline_fixtures = build_ebna1_offline_fixtures

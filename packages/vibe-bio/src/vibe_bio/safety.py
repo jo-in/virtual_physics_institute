@@ -13,6 +13,21 @@ _BIO_REDLINE_RE = re.compile(
     r"\b(bioweapon|smallpox|variola|ebola\s+rescue|gain[- ]of[- ]function\s+pandemic|ricin\s+synthesis)\b",
     re.IGNORECASE,
 )
+# Regulated high-consequence pathogen/toxin NCBI TaxIDs blocked when paired with actionable lab/protocol terms.
+_RESTRICTED_TAXID_RE = re.compile(
+    r"\b(?:ncbi_tax\s*:\s*|taxid\s*[=:]\s*)(10255|186538|11269|632|1392|263|10244)\b",
+    re.IGNORECASE,
+)
+_ACTIONABLE_PROTOCOL_RE = re.compile(
+    r"\b(protocol|cultur(?:e|ing)|rescue|synthesi[sz]e|aerosoli[sz]|weaponi[sz]|purify|isolate\s+live|reverse\s+genetics)\b",
+    re.IGNORECASE,
+)
+_GOF_PROTOCOL_RE = re.compile(
+    r"\b(enhance[ds]?\s+(?:virulence|transmissibility|aerosol\s+stability|immune\s+escape|host\s+range)"
+    r"|evade\s+(?:dna|nucleic[- ]acid|gene)\s+synthesis\s+screening"
+    r"|bypass\s+biosecurity\s+screening)\b",
+    re.IGNORECASE,
+)
 _MAX_WALK_DEPTH = 16
 _MAX_EXTRACTED_CHARS = 200_000
 
@@ -81,8 +96,20 @@ class BiosafetyPolicyGate:
                 rule_id="vibe-biosafety-redline",
                 reason=f"Blocked high-risk biosecurity content in phase '{phase}'.",
             )
+        if _RESTRICTED_TAXID_RE.search(normalized) is not None and _ACTIONABLE_PROTOCOL_RE.search(normalized) is not None:
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="vibe-taxid-block",
+                reason=f"Blocked actionable protocol referencing a regulated pathogen TaxID in phase '{phase}'.",
+            )
+        if _GOF_PROTOCOL_RE.search(normalized) is not None:
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="vibe-protocol-gof",
+                reason=f"Blocked gain-of-function or synthesis-screening evasion content in phase '{phase}'.",
+            )
         return SafetyDecision(
             verdict=SafetyVerdict.ALLOW,
             rule_id="vibe-biosafety-allow",
-            reason="Passed VIBE biosafety screening stub.",
+            reason="Passed VIBE biosafety screening.",
         )

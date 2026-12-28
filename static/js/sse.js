@@ -26,6 +26,7 @@ import {
   formatPhaseName,
   formatZoneName,
   markTileUnread,
+  renderActiveDirectives,
   renderLaunchPreview,
   setCancelButtonState,
   setLaunchError,
@@ -694,6 +695,9 @@ export async function handleWorldEvent(ev) {
     case "chair_directive_added":
       appendFeedItem("Seminar Chair Directive Injected", p.directive, false);
       updateLiveTicker(`Chair Directive: ${p.directive}`);
+      if (p.directive && Array.isArray(state.directives) && !state.directives.includes(p.directive)) {
+        renderActiveDirectives([...state.directives, p.directive]);
+      }
       refreshCompressedBlackboard();
       break;
   }

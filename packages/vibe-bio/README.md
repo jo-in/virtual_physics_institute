@@ -21,7 +21,7 @@ DATABASE_URL=postgresql://vibe:${POSTGRES_PASSWORD}@127.0.0.1:5432/vibe \
 - `vibe-server` (`src/vibe_bio/cli.py`) sets `ASC_DOMAIN=vibe` and boots `agentic_science_core.app:create_app`.
 - All persistence, cookies, metrics, and pub/sub channels are isolated under the `vibe` namespace (`vibe_*` tables, `vibe_session` cookie, `vibe:` worker prefix). You can even share a PostgreSQL database with VPI without table collisions, though a dedicated `vibe` database is recommended.
 - Using `--port 8092` avoids colliding with VPI's default port `8090` if both run on the same machine.
-- For zero-setup offline dev without PostgreSQL, you can fall back to `DATABASE_URL=sqlite:///./vibe.db`.
+- For zero-setup offline dev without PostgreSQL, you can fall back to `DATABASE_URL=sqlite:///./data/vibe.db`.
 
 ### 2. Clean Standalone Install (No `vpi-physics` Installed)
 
@@ -43,11 +43,18 @@ Build VIBE's isolated execution container from `packages/vibe-bio/Dockerfile.san
 - Runs `asc-sandbox` with `ASC_SANDBOX_PLUGIN=vibe` on port `8091`.
 - Runs as non-root `65532:65532` with zero network egress and zero `vpi-physics`, `agentic_science_core`, `fastapi`, or `httpx` dependencies.
 
-### 4. Separate Production Deployment
+### 4. Separate Production Deployment (Docker Compose & Kubernetes)
 
-Deploy VIBE in its own Compose/Kubernetes stack with:
-- **`vibe-api`**: `vibe-server --host 0.0.0.0 --port 8092` with `ASC_DOMAIN=vibe`, its own `DATABASE_URL`, `ASC_SANDBOX_URL=http://vibe-sandbox:8091`, and `VPI_VERIFIER_MODE=remote`.
-- **`vibe-sandbox`**: `packages/vibe-bio/Dockerfile.sandbox` image on an `internal: true` network (no egress).
+Deploy VIBE out of the box with the included Compose override (`docker-compose.vibe.yml`) or Kubernetes sandbox manifest (`deploy/k8s/vibe-sandbox.yaml`):
+
+```bash
+# Docker Compose (nginx + vibe-app + vibe-sandbox + postgres)
+docker build -f docker/Dockerfile.sandbox-base -t asc-sandbox-base:latest .
+docker compose -f docker-compose.yml -f docker-compose.vibe.yml up --build
+```
+
+- **Docker Compose (`docker-compose.vibe.yml`)**: Switches the app service to `ASC_DOMAIN=vibe` (booting `agentic_science_core.app:create_app` directly) and replaces the sandbox image with `packages/vibe-bio/Dockerfile.sandbox` (`ASC_SANDBOX_PLUGIN=vibe`) on the `internal: true` network.
+- **Kubernetes (`deploy/k8s/vibe-sandbox.yaml`)**: Deploys `vibe-sandbox` in namespace `vibe` with non-root `65532:65532`, `readOnlyRootFilesystem: true`, `RuntimeDefault` seccomp, TLS by default, `NetworkPolicy` (`egress: []`, ingress restricted to `vibe-app`/`vibe-worker` on TCP `8091`), and a `PodDisruptionBudget`.
 - For a separate Git repository later, publish `agentic-science-core` and `agentic-science-sandbox` as versioned wheels/packages and move `packages/vibe-bio/` into its own repository consuming them.
 
 ---

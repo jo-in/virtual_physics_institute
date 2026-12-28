@@ -70,6 +70,16 @@ export function renderFinalReport() {
   if (!container) return;
   const downloadUrl = `/api/sessions/${state.sessionId}/report.md`;
 
+  const headers = {
+    ...(state.domainManifest?.report_section_headers || {}),
+    ...(r.report_section_headers || {}),
+  };
+  const specHeader = headers.spec || "Phase 0 Constraint Spec";
+  const part1Header = headers.part1 || "Part I · Plain Simplified Technical English (ASD-STE100)";
+  const part2Header = headers.part2 || "Part II · Full Technical Paper (Derivations & Analysis)";
+  const downloadPrefix = state.domainManifest?.namespace_prefix || "vpi";
+  const proverLabels = state.domainModule?.proverLabels || {};
+
   const isSpecVerified =
     r.final_verification.status === "VERIFIED" &&
     r.final_verification.trust_level === "SPEC_VERIFIED";
@@ -81,7 +91,7 @@ export function renderFinalReport() {
       : r.final_verification.status;
   const scopeNote =
     r.final_verification.status === "VERIFIED" && !isSpecVerified
-      ? `<div class="empty-hint" style="border-left:3px solid var(--border);padding:6px 10px;margin-bottom:8px;"><strong>Verification Scope:</strong> Automated self-authored scripts passed, but no user-written or user-approved Phase 0 Physics Constraint Spec verified this derivation.</div>`
+      ? `<div class="empty-hint" style="border-left:3px solid var(--border);padding:6px 10px;margin-bottom:8px;"><strong>Verification Scope:</strong> Automated self-authored scripts passed, but no user-written or user-approved ${escapeHtml(specHeader)} verified this result.</div>`
       : "";
 
   const simulated = isSimulatedReport(r);
@@ -126,7 +136,7 @@ export function renderFinalReport() {
           ${convBadge}
         </div>
       </div>
-      <button type="button" class="btn btn-primary" data-download-report="${escapeHtml(downloadUrl)}" data-download-filename="physics_institute_${escapeHtml(state.sessionId || "session")}_report.md">⬇ Download Full .md Report</button>
+      <button type="button" class="btn btn-primary" data-download-report="${escapeHtml(downloadUrl)}" data-download-filename="${escapeHtml(downloadPrefix)}_${escapeHtml(state.sessionId || "session")}_report.md">⬇ Download Full .md Report</button>
     </div>
 
     ${incompleteBanner}
@@ -134,12 +144,12 @@ export function renderFinalReport() {
     ${aiDisclaimerBanner}
 
     <div class="report-section-card ste100-card math-target">
-      <span class="section-tag tag-ste">Part I · Plain Simplified Technical English (ASD-STE100)</span>
+      <span class="section-tag tag-ste">${escapeHtml(part1Header)}</span>
       <div class="markdown-body">${renderMarkdownToHtml(r.ste100_plain_english_markdown)}</div>
     </div>
 
     <div class="report-section-card paper-card math-target">
-      <span class="section-tag tag-paper">Part II · Full Technical Physics Paper (Mathematics &amp; Derivations)</span>
+      <span class="section-tag tag-paper">${escapeHtml(part2Header)}</span>
       <div class="markdown-body">${renderMarkdownToHtml(r.technical_paper_markdown)}</div>
       <h3 style="margin-top:16px;margin-bottom:6px;font-size:14px;">Appendix: ${
         isSpecVerified
@@ -162,10 +172,11 @@ export function renderFinalReport() {
                       ? "VERIFIED"
                       : "SCRIPT PASSED"
                     : c.status;
+                const proverName = proverLabels[c.prover] || c.prover.toUpperCase();
                 return `
                 <div style="margin-top:10px;">
                   <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
-                    <strong>${escapeHtml(c.prover.toUpperCase())} (${escapeHtml(c.engine_used)}, ${c.duration_ms} ms)</strong>
+                    <strong>${escapeHtml(proverName)} (${escapeHtml(c.engine_used)}, ${c.duration_ms} ms)</strong>
                     <span class="status-pill status-${escapeHtml(c.status)}">${escapeHtml(cLabel)}</span>
                   </div>
                   <pre class="code-block">${escapeHtml(c.code)}\n\n# Output:\n${escapeHtml(

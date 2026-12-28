@@ -20,7 +20,8 @@ def test_vibe_plugin_contract_roster_zones_and_rubric() -> None:
     assert plugin.manifest.namespace_prefix == "vibe"
 
     zone_ids = {z.zone_id for z in plugin.manifest.zones}
-    assert zone_ids == {"bio_library", "pathway_board", "scholars_commons", "insilico_lab", "podium"}
+    assert zone_ids == {"library", "chalkboard", "scholars_commons", "compute_lab", "podium"}
+    assert all(len(z.slots) == 6 for z in plugin.manifest.zones)
 
     axis_ids = {a.axis_id for a in plugin.manifest.rubric_axes}
     assert axis_ids == {
@@ -107,3 +108,26 @@ def test_ebna1_bl_vs_chl_pilot_scenario_has_confounder_and_counterscreen() -> No
     assert exp["dominant_confounder"]
     assert exp["disambiguating_control"]
     assert exp["abort_threshold"]
+
+
+@pytest.mark.unit
+def test_kras_g12c_and_ecoli_tyrosine_preset_scenarios_are_registered() -> None:
+    from vibe_bio.scenarios import ECOLI_TYR_KEY, KRAS_G12C_KEY
+
+    plugin = VibeDomainPlugin()
+    presets = plugin.preset_scenarios()
+    assert {EBNA1_BL_CHL_KEY, KRAS_G12C_KEY, ECOLI_TYR_KEY}.issubset(presets.keys())
+
+    kras_bp = plugin.get_blueprint(KRAS_G12C_KEY, "")
+    kras_accs = {(e["registry"], e["accession"]) for e in kras_bp["spec"]["canonical_entities"]}
+    assert ("UniProt", "P01116") in kras_accs
+    assert ("HGNC", "HGNC:6407") in kras_accs
+    assert ("PDB", "6OIM") in kras_accs
+    assert len(kras_bp["proposals_gen1"]) == 4
+
+    ecoli_bp = plugin.get_blueprint(ECOLI_TYR_KEY, "")
+    ecoli_accs = {(e["registry"], e["accession"]) for e in ecoli_bp["spec"]["canonical_entities"]}
+    assert ("UniProt", "P0AB91") in ecoli_accs
+    assert ("UniProt", "P07023") in ecoli_accs
+    assert ("NCBI_Tax", "562") in ecoli_accs
+    assert len(ecoli_bp["proposals_gen1"]) == 4

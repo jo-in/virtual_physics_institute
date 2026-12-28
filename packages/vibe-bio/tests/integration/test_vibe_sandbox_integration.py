@@ -8,7 +8,7 @@ import pytest
 from agentic_science_core.persistence import PersistenceStore
 from vibe_bio.plugin import VibeDomainPlugin
 from vibe_bio.sandbox_plugin import run_bio_compute
-from vibe_bio.scenarios import EBNA1_BL_CHL_KEY
+from vibe_bio.scenarios import EBNA1_BL_CHL_KEY, ECOLI_TYR_KEY, KRAS_G12C_KEY
 from vibe_bio.schemas import CanonicalBioEntity, ExperimentalValidationPlan
 
 
@@ -87,18 +87,155 @@ def test_vibe_seed_defaults_seeds_ebna1_project_idempotently(tmp_path: Path) -> 
     )
     try:
         projects = store.list_projects()
-        assert [p.project_id for p in projects] == [EBNA1_BL_CHL_KEY]
-        proj = projects[0]
+        assert {p.project_id for p in projects} == {EBNA1_BL_CHL_KEY, KRAS_G12C_KEY, ECOLI_TYR_KEY}
+        by_id = {p.project_id: p for p in projects}
+        proj = by_id[EBNA1_BL_CHL_KEY]
         assert proj.domain_id == "vibe"
         assert "Burkitt Lymphoma" in proj.title
         assert "Hodgkin Lymphoma" in proj.title
         assert "P03211" in proj.symmetries
         assert "EBV-negative" in proj.known_constraints
+        assert by_id[KRAS_G12C_KEY].domain_id == "vibe"
+        assert by_id[ECOLI_TYR_KEY].domain_id == "vibe"
 
         researchers = store.list_researchers()
         assert len(researchers) == 6
 
         # Second call must be a no-op (idempotent marker check).
         assert plugin.seed_defaults(store) is False
+    finally:
+        store.close()
+
+
+@pytest.mark.integration
+def test_vibe_mechanism_dag_and_reference_extraction_persist_roundtrip(tmp_path: Path) -> None:
+    from agentic_science_core.schemas import LiteratureReference
+
+    plugin = VibeDomainPlugin()
+    db_path = tmp_path / "vibe_persist_test.db"
+    store = PersistenceStore(
+        f"sqlite:///{db_path}",
+        table_prefix="vibe_",
+        domain_plugin=plugin,
+        seed_defaults=True,
+    )
+    try:
+        dag = plugin.parse_lemma_plan_payload(
+            {
+                "conventions": {"units": "Homo sapiens (NCBI_Tax:9606)"},
+                "lemmas": [
+                    {
+                        "lemma_id": "M1",
+                        "stage": "molecular_event",
+                        "title": "Binding",
+                        "statement": "Compute occupancy",
+                        "depends_on": [],
+                        "exported_expr_name": "occ",
+                    },
+                    {
+                        "lemma_id": "M2",
+                        "stage": "assay_readout",
+                        "title": "Selectivity",
+                        "statement": "Compute selectivity",
+                        "depends_on": ["M1"],
+                        "exported_expr_name": "RESULT_METRIC",
+                    },
+                ],
+            },
+            session_id="vibe-dag-rt",
+        )
+        assert dag is not None
+        dag.nodes["M1"].sympy_code = "occ = 0.8\nassert occ > 0"
+        dag.nodes["M1"].verification_status = "VERIFIED"
+        dag.nodes["M2"].sympy_code = "RESULT_METRIC = occ * 10\nassert RESULT_METRIC == 8.0"
+        dag.nodes["M2"].verification_status = "VERIFIED"
+
+        composed = dag.compose_final_proposal_code(require_all_verified=True)
+        assert "occ = 0.8" in composed
+        assert "RESULT_METRIC = occ * 10" in composed
+
+        store.save_lemma_graph(dag)
+        loaded_dag = store.load_lemma_graph("vibe-dag-rt")
+        assert loaded_dag is not None
+        assert set(loaded_dag.nodes.keys()) == {"M1", "M2"}
+        assert loaded_dag.nodes["M1"].verification_status == "VERIFIED"
+
+        paper = LiteratureReference(
+            arxiv_id="PMID:30190596",
+            title="EBNA1 (UniProt:P03211) inhibition in Burkitt lymphoma",
+            authors=["Messick TE"],
+            published="2019",
+            primary_category="bio:MED",
+            summary="Selective EBNA1 inhibition with MYC (HGNC:7553) controls.",
+            url="https://pubmed.ncbi.nlm.nih.gov/30190596/",
+            reference_id="30190596",
+        )
+        ext = plugin.deserialize_reference_extraction(
+            {
+                "reference_id": paper.reference_id,
+                "identifier": paper.arxiv_id,
+                "title": paper.title,
+                "authors": paper.authors,
+                "published": paper.published,
+                "url": paper.url,
+                "summary": paper.summary,
+                "extracted_entities": ["UniProt:P03211", "HGNC:HGNC:7553"],
+            }
+        )
+        store.save_reference_extraction(ext)
+        loaded_ext = store.load_reference_extraction("30190596")
+        assert loaded_ext is not None
+        assert loaded_ext.identifier == "PMID:30190596"
+        assert "UniProt:P03211" in loaded_ext.extracted_entities
+    finally:
+        store.close()
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("scenario_key", [EBNA1_BL_CHL_KEY, KRAS_G12C_KEY, ECOLI_TYR_KEY])
+async def test_vibe_benchmark_deliberation_session_end_to_end(
+    tmp_path: Path, scenario_key: str
+) -> None:
+    from agentic_science_core.orchestrator import DeliberationSession
+    from agentic_science_core.schemas import LLMConfig, PhaseId
+
+    plugin = VibeDomainPlugin()
+    db_path = tmp_path / f"vibe_e2e_{scenario_key}.db"
+    store = PersistenceStore(
+        f"sqlite:///{db_path}",
+        table_prefix="vibe_",
+        domain_plugin=plugin,
+        seed_defaults=True,
+    )
+
+    async def _empty_lit(_q: str, _n: int) -> list[object]:
+        return []
+
+    scenario_problem = plugin.preset_scenarios()[scenario_key]["problem"]
+    try:
+        session = DeliberationSession(
+            problem=scenario_problem,
+            scenario_key=scenario_key,
+            budget_per_agent=12,
+            max_generations=1,
+            search_mode="standard",
+            llm_config=LLMConfig(provider="benchmark", model="benchmark-sim"),
+            pace_seconds=0.0,
+            store=store,
+            project_id=scenario_key,
+            arxiv_fetcher=_empty_lit,  # type: ignore[arg-type]
+            domain_plugin=plugin,
+        )
+        await session.run_all()
+
+        assert session.phase == PhaseId.COMPLETED
+        assert session.report is not None
+        assert any(p.verification.status == "VERIFIED" for p in session.proposals), [
+            (p.proposal_id, p.verification.status, p.verification.stderr) for p in session.proposals
+        ]
+        assert session.report.final_verification.status == "VERIFIED", (
+            session.report.final_verification.stderr
+        )
+        assert "DBTL Decision Card" in session.report.report_section_headers.get("part1", "")
     finally:
         store.close()

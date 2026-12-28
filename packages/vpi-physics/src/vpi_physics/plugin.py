@@ -284,6 +284,11 @@ class PhysicsDomainPlugin:
     def detect_toolchains(self) -> dict[str, Any]:
         return detect_prover_toolchains()
 
+    def compute_step_runner(self) -> Callable[..., Any]:
+        from vpi_physics.verifiers.sympy_prover import run_sympy_check
+
+        return run_sympy_check
+
     def extra_migrations(self) -> list[tuple[str, str]]:
         return []
 

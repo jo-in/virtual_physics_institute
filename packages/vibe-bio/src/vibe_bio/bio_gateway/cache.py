@@ -11,7 +11,7 @@ from typing import Any
 
 
 def _cache_key(namespace: str, identifier: str) -> str:
-    raw = f"{namespace.strip().lower()}:{identifier.strip()}"
+    raw = f"{namespace.strip().lower()}:{identifier.strip().lower()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

@@ -9,7 +9,11 @@ from typing import Any
 
 from agentic_science_core.orchestrator.prompts import NO_FORMAT_INSTRUCTION
 from agentic_science_core.schemas import ArxivPaper
-from agentic_science_sandbox.sandbox import UnsafeVerificationCodeError, validate_verification_ast
+from agentic_science_sandbox.sandbox import (
+    UnsafeVerificationCodeError,
+    get_verification_semaphore,
+    validate_verification_ast,
+)
 from pydantic import BaseModel, Field
 
 from .sandbox_plugin import run_bio_compute
@@ -171,6 +175,34 @@ class MechanismDAG(BaseModel):
             if dep.sympy_code.strip():
                 lines.append(f"  Code:\n{dep.sympy_code.strip()}")
         return "\n".join(lines)
+
+    def compose_final_proposal_code(self, *, require_all_verified: bool = True) -> str:
+        """Assemble composite executable script from topologically ordered MechanismDAG steps."""
+        order = self.topological_order()
+        if not order:
+            return ""
+        if require_all_verified and any(
+            self.nodes[sid].verification_status != "VERIFIED" for sid in order
+        ):
+            return ""
+        verified_ids = [sid for sid in order if self.nodes[sid].verification_status == "VERIFIED"]
+        if not verified_ids:
+            return ""
+        parts: list[str] = []
+        for idx, sid in enumerate(verified_ids):
+            node = self.nodes[sid]
+            code = (node.sympy_code or node.quantitative_code).strip()
+            if not code:
+                continue
+            is_last = idx == len(verified_ids) - 1
+            if is_last:
+                parts.append(f"# --- Terminal mechanism step: {sid} ---\n{code}")
+            else:
+                try:
+                    parts.append(f"# --- Verified mechanism step: {sid} ---\n{_strip_assertions(code)}")
+                except SyntaxError:
+                    parts.append(f"# --- Verified mechanism step: {sid} ---\n{code}")
+        return "\n\n".join(parts)
 
 
 def deserialize_mechanism_dag(raw: dict[str, Any]) -> MechanismDAG:
@@ -362,21 +394,27 @@ async def verify_bio_lemma_node_async(
         return node
 
     timeout = float(timeout_seconds) if timeout_seconds is not None else 15.0
-    loop = asyncio.get_running_loop()
-    res = await loop.run_in_executor(
-        None,
-        lambda: run_bio_compute(combined, timeout_seconds=timeout, require_assertion=True),
-    )
+    sem = get_verification_semaphore()
+    async with sem:
+        res = await asyncio.to_thread(
+            run_bio_compute,
+            combined,
+            timeout_seconds=timeout,
+            require_assertion=True,
+        )
     node.stdout = res.stdout
     node.stderr = res.stderr
     node.quantitative_code = code
     if res.status == "VERIFIED":
         node.verification_status = "VERIFIED"
         node.trust_tier = "MODEL_CONSERVATION_CHECKED"
+        node.trust_level = "SELF_VERIFIED"
     elif res.status == "UNAVAILABLE":
         node.verification_status = "UNAVAILABLE"
         node.trust_tier = "UNVERIFIED"
+        node.trust_level = "UNVERIFIED"
     else:
         node.verification_status = "FAILED"
         node.trust_tier = "UNVERIFIED"
+        node.trust_level = "UNVERIFIED"
     return node

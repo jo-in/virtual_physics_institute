@@ -22,7 +22,6 @@ VIBE_ALLOWED_MODULES: frozenset[str] = frozenset(
         "mpmath",
         "Bio",
         "rdkit",
-        "cobra",
     }
 )
 
@@ -62,6 +61,7 @@ VIBE_FORBIDDEN_NAMES: frozenset[str] = frozenset(
     }
 )
 
+VIBE_ALLOWED_ENGINES: frozenset[str] = frozenset({"vibe-python-sandbox"})
 VIBE_DEFAULT_TIMEOUT_SECONDS: float = 15.0
 
 
@@ -72,6 +72,7 @@ def build_vibe_sandbox_profile() -> SandboxProfile:
         allowed_modules=VIBE_ALLOWED_MODULES,
         forbidden_submodules=VIBE_FORBIDDEN_SUBMODULES,
         forbidden_names=VIBE_FORBIDDEN_NAMES,
+        allowed_engines=VIBE_ALLOWED_ENGINES,
         probe_modules=("numpy", "scipy", "sympy"),
         default_timeout_seconds=VIBE_DEFAULT_TIMEOUT_SECONDS,
     )

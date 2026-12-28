@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 EvidenceGrade = Literal["ESTABLISHED", "INFERRED", "HYPOTHESIZED"]
 BioTrustTier = Literal[
@@ -85,7 +85,9 @@ class MechanismStepNode(BaseModel):
     """Causal node in a VIBE MechanismDAG."""
 
     step_id: str
-    stage: Literal["molecular_event", "cellular_pathway", "physiological_phenotype", "assay_readout"]
+    stage: Literal["molecular_event", "cellular_pathway", "physiological_phenotype", "assay_readout"] = (
+        "molecular_event"
+    )
     title: str
     statement: str
     depends_on: list[str] = Field(default_factory=list)
@@ -95,6 +97,7 @@ class MechanismStepNode(BaseModel):
     quantitative_code: str = ""
     verification_status: str = "PENDING"
     trust_tier: BioTrustTier = "UNVERIFIED"
+    trust_level: str = "UNVERIFIED"
     # Optional fields for core DAG orchestrator compatibility
     exported_expr_name: str = ""
     latex: str = ""
@@ -103,6 +106,31 @@ class MechanismStepNode(BaseModel):
     stderr: str = ""
     author_id: str = ""
     attempt_count: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_core_lemma_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if not data.get("step_id") and data.get("lemma_id"):
+            data["step_id"] = str(data["lemma_id"])
+        if not data.get("quantitative_code") and data.get("sympy_code"):
+            data["quantitative_code"] = str(data["sympy_code"])
+        if not data.get("trust_tier") and data.get("trust_level"):
+            tl = str(data["trust_level"])
+            valid_tiers = {
+                "UNVERIFIED",
+                "SELF_VERIFIED_WEAK",
+                "MODEL_CONSERVATION_CHECKED",
+                "FRAGILE_TO_UNKNOWNS",
+                "CONSISTENT_WITH_PUBLIC_KB",
+                "UNCERTAINTY_QUANTIFIED",
+                "CONTESTED_IN_LITERATURE",
+                "TRACKS_CONVERGED_IN_SILICO",
+            }
+            data["trust_tier"] = tl if tl in valid_tiers else "UNVERIFIED"
+        return data
 
     @property
     def lemma_id(self) -> str:

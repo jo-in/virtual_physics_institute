@@ -146,6 +146,7 @@ async def _expand_and_verify_candidate(
         None,
         0,
         None,
+        proposal=child_prop,
     )
     child_prop.verification = session.apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)

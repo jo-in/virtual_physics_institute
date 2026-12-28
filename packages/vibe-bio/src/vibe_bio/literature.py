@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET  # nosec B405
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
+import httpx
 from agentic_science_core.schemas import LiteratureReference
+from agentic_science_sandbox.env import get_env
+from pydantic import BaseModel, Field
 
 from .bio_gateway import BioGatewayClient
+from .verifiers.bio_kb_verifier import extract_canonical_entities_from_text
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -203,3 +209,274 @@ async def fetch_bio_literature(
 ) -> list[LiteratureReference]:
     res = await fetch_bio_literature_ex(query, max_results=max_results, gateway=gateway)
     return res.papers
+
+
+_PMCID_RE = re.compile(r"\b(PMC\d{4,10})\b", re.IGNORECASE)
+_XML_UNSAFE_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_QUANT_CLAIM_RE = re.compile(
+    r"\b(?:IC50|EC50|Kd|Ki|p\s*[<≤]\s*0\.\d+|\d+(?:\.\d+)?\s*(?:-?fold|x|µM|uM|nM|mM|%|g/L))\b",
+    re.IGNORECASE,
+)
+_SECTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "abstract": ("abstract",),
+    "introduction": ("introduction", "background"),
+    "methods": ("method", "material", "experimental", "assay"),
+    "results": ("result", "finding"),
+    "discussion": ("discussion", "conclusion", "limitation"),
+}
+
+
+def _extract_pmcid(paper: LiteratureReference) -> str:
+    for candidate in (paper.reference_id, paper.arxiv_id, paper.url):
+        if not candidate:
+            continue
+        m = _PMCID_RE.search(str(candidate))
+        if m is not None:
+            return m.group(1).upper()
+    return ""
+
+
+def _normalize_section_name(title: str) -> str:
+    low = (title or "").strip().lower()
+    for canon, aliases in _SECTION_ALIASES.items():
+        if any(a in low for a in aliases):
+            return canon
+    return ""
+
+
+def parse_europepmc_fulltext_xml(xml_text: str) -> dict[str, Any]:
+    """Safely parse JATS/Europe PMC full-text XML into sections, quantitative claims, and bio entities."""
+    if not xml_text or not xml_text.strip():
+        return {"sections": {}, "quantitative_claims": [], "extracted_entities": []}
+    if _XML_UNSAFE_DECL_RE.search(xml_text) is not None:
+        raise ValueError("Refusing to parse XML containing DOCTYPE or ENTITY declarations.")
+
+    # Guarded against XXE/entity expansion above via _XML_UNSAFE_DECL_RE (bandit B314).
+    root = ET.fromstring(xml_text)  # nosec B314
+    sections: dict[str, str] = {}
+    all_text_chunks: list[str] = []
+
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1].lower()
+        if tag == "abstract":
+            txt = " ".join(" ".join(elem.itertext()).split())
+            if txt and "abstract" not in sections:
+                sections["abstract"] = txt[:2000]
+                all_text_chunks.append(txt)
+        elif tag == "sec":
+            sec_title = ""
+            for child in elem:
+                if child.tag.split("}")[-1].lower() == "title":
+                    sec_title = " ".join(" ".join(child.itertext()).split())
+                    break
+            norm_sec = _normalize_section_name(sec_title)
+            if norm_sec and norm_sec not in sections:
+                body_txt = " ".join(" ".join(elem.itertext()).split())
+                if sec_title and body_txt.startswith(sec_title):
+                    body_txt = body_txt[len(sec_title) :].strip()
+                if body_txt:
+                    sections[norm_sec] = body_txt[:2500]
+                    all_text_chunks.append(body_txt)
+
+    if not all_text_chunks:
+        fallback_txt = " ".join(" ".join(root.itertext()).split())
+        if fallback_txt:
+            all_text_chunks.append(fallback_txt[:10_000])
+
+    full_text = "\n".join(all_text_chunks)
+    quant_claims: list[str] = []
+    seen_claims: set[str] = set()
+    for sentence in re.split(r"(?<=[.!?])\s+", full_text):
+        cleaned = sentence.strip()
+        if 20 <= len(cleaned) <= 320 and _QUANT_CLAIM_RE.search(cleaned) is not None:
+            if cleaned not in seen_claims:
+                seen_claims.add(cleaned)
+                quant_claims.append(cleaned)
+                if len(quant_claims) >= 12:
+                    break
+
+    entities = extract_canonical_entities_from_text(full_text)
+    return {
+        "sections": sections,
+        "quantitative_claims": quant_claims,
+        "extracted_entities": [f"{e.registry}:{e.accession}" for e in entities],
+    }
+
+
+async def fetch_europepmc_fulltext_xml(
+    pmcid: str,
+    *,
+    gateway: BioGatewayClient | None = None,
+) -> str | None:
+    """Fetch Open-Access full-text JATS XML for a PMCID from Europe PMC via SSRF-hardened BioGatewayClient."""
+    clean = pmcid.strip().upper()
+    if not _PMCID_RE.fullmatch(clean):
+        return None
+    gw = gateway if gateway is not None else BioGatewayClient(allow_network=True)
+    url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{quote(clean, safe='')}/fullTextXML"
+    try:
+        return await gw._fetch_text_bounded(url, headers={"Accept": "application/xml,text/xml"})
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class BioPaperExtraction(BaseModel):
+    """Structured biological grounding extracted from a Europe PMC / PubMed reference record."""
+
+    reference_id: str = ""
+    identifier: str = ""
+    pmcid: str = ""
+    title: str = ""
+    authors: list[str] = Field(default_factory=list)
+    published: str = ""
+    url: str = ""
+    summary: str = ""
+    sections: dict[str, str] = Field(default_factory=dict)
+    quantitative_claims: list[str] = Field(default_factory=list)
+    extracted_entities: list[str] = Field(default_factory=list)
+    source: str = "europepmc_pubmed"
+
+    @property
+    def arxiv_id(self) -> str:
+        return self.identifier
+
+    @property
+    def source_format(self) -> str:
+        return self.source
+
+
+async def extract_bio_reference_source(
+    paper: LiteratureReference,
+    *,
+    gateway: BioGatewayClient | None = None,
+    fetch_fulltext: bool | None = None,
+) -> BioPaperExtraction | None:
+    """Build a structured biological extraction from Europe PMC full-text XML (when available) or abstract metadata."""
+    if not paper.title and not paper.summary:
+        return None
+
+    pmcid = _extract_pmcid(paper)
+    sections: dict[str, str] = {}
+    quant_claims: list[str] = []
+    source_tag = "europepmc_pubmed"
+    entities_list = [
+        f"{e.registry}:{e.accession}"
+        for e in extract_canonical_entities_from_text(paper.title, paper.summary)
+    ]
+
+    should_fetch_xml = (
+        fetch_fulltext
+        if fetch_fulltext is not None
+        else (
+            bool(pmcid)
+            and (
+                gateway is not None
+                or get_env("BIO_GATEWAY_NETWORK", "").strip().lower() in {"1", "true", "yes"}
+            )
+        )
+    )
+    if pmcid and should_fetch_xml:
+        xml_text = await fetch_europepmc_fulltext_xml(pmcid, gateway=gateway)
+        if xml_text:
+            try:
+                parsed = parse_europepmc_fulltext_xml(xml_text)
+                sections = dict(parsed.get("sections") or {})
+                quant_claims = list(parsed.get("quantitative_claims") or [])
+                for ent in parsed.get("extracted_entities") or []:
+                    if ent not in entities_list:
+                        entities_list.append(str(ent))
+                source_tag = "europepmc_fulltext_xml"
+            except (ET.ParseError, ValueError):
+                pass
+
+    return BioPaperExtraction(
+        reference_id=paper.reference_id or paper.arxiv_id,
+        identifier=paper.arxiv_id,
+        pmcid=pmcid,
+        title=paper.title,
+        authors=list(paper.authors),
+        published=paper.published,
+        url=paper.url,
+        summary=paper.summary or sections.get("abstract", ""),
+        sections=sections,
+        quantitative_claims=quant_claims,
+        extracted_entities=entities_list,
+        source=source_tag,
+    )
+
+
+def format_bio_literature_grounding(extractions: Sequence[Any], problem: str) -> str:
+    """Render structured biological literature extractions into a grounding prompt block."""
+    del problem
+    if not extractions:
+        return ""
+    lines: list[str] = ["Pinned Biological Literature Grounding (Europe PMC / PubMed):"]
+    for ext in extractions[:8]:
+        title = str(getattr(ext, "title", "") or "").strip()
+        ident = str(getattr(ext, "identifier", "") or getattr(ext, "reference_id", "") or "").strip()
+        pub = str(getattr(ext, "published", "") or "").strip()
+        summary = str(getattr(ext, "summary", "") or "").strip()
+        ents = getattr(ext, "extracted_entities", None) or []
+        sections = getattr(ext, "sections", None) or {}
+        q_claims = getattr(ext, "quantitative_claims", None) or []
+        header = f"- [{ident}] {title}" if ident else f"- {title}"
+        if pub:
+            header += f" ({pub})"
+        lines.append(header)
+        if summary:
+            lines.append(f"  Summary: {summary[:400]}")
+        if isinstance(sections, dict):
+            for sec_name in ("methods", "results"):
+                sec_txt = str(sections.get(sec_name) or "").strip()
+                if sec_txt:
+                    lines.append(f"  {sec_name.title()}: {sec_txt[:350]}")
+        if q_claims:
+            lines.append("  Quantitative Claims: " + " | ".join(str(c)[:160] for c in q_claims[:4]))
+        if ents:
+            lines.append(f"  Canonical IDs detected: {', '.join(str(e) for e in ents[:12])}")
+    return "\n".join(lines)
+
+
+_PUBMED_HOSTS = {"pubmed.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov"}
+_PUBMED_PATH_RE = re.compile(r"^/(?:pubmed/)?(\d{5,10})/?$")
+
+
+def extract_pubmed_id(url: str) -> str | None:
+    """Extract a PubMed PMID from a PubMed URL, or return None."""
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host not in _PUBMED_HOSTS:
+        return None
+    m = _PUBMED_PATH_RE.match(parts.path)
+    return m.group(1) if m else None
+
+
+async def resolve_from_pubmed(
+    pmid: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> LiteratureReference:
+    """Resolve a PubMed PMID into a ``LiteratureReference`` via NCBI E-utilities."""
+    del http_client
+    from agentic_science_core.paper_resolver import PaperResolutionError
+
+    gw = BioGatewayClient(allow_network=True)
+    url = (
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+        f"?db=pubmed&retmode=json&id={quote(pmid, safe='')}"
+    )
+    try:
+        data = await gw._fetch_json_bounded(url)
+    except Exception as exc:  # noqa: BLE001
+        raise PaperResolutionError(f"Could not fetch PubMed metadata for PMID:{pmid}.") from exc
+    papers = _parse_pubmed_summaries(data, [pmid])
+    if not papers:
+        raise PaperResolutionError(f"PubMed record PMID:{pmid} was not found.")
+    return papers[0].model_copy(update={"user_added": True})
+
+
+def register_bio_url_resolvers() -> None:
+    """Register biomedical URL resolvers (PubMed) with ``agentic_science_core.paper_resolver``."""
+    from agentic_science_core.paper_resolver import register_url_resolver
+
+    register_url_resolver("pubmed", extract_pubmed_id, resolve_from_pubmed)

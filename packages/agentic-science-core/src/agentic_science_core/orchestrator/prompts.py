@@ -36,21 +36,29 @@ def build_phase1_proposal_prompt(
     constraint_spec_contract: str = "",
     methodology_instruction: str = "",
     literature_grounding: str = "",
+    domain_instructions: str = "",
 ) -> str:
     """Build user prompt for isolated Phase-1 ansatz brainstorming."""
     arxiv_constraints = [f"{p.arxiv_id}: {p.constraint_text}" for p in papers]
     lit_block = f"\n{literature_grounding}" if literature_grounding else ""
     spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
     method_block = f"\n{methodology_instruction}" if methodology_instruction else ""
+    domain_block = f"\n{domain_instructions}" if domain_instructions else ""
+    propose_line = (
+        "Propose an independent derivation/hypothesis graph in JSON with keys: "
+        if domain_instructions
+        else "Propose an independent physics derivation graph in JSON with keys: "
+    )
     return (
         f"Problem: {problem}\n"
         f"Chair Directives: {directives}\n"
         f"arXiv Constraints: {arxiv_constraints}\n"
-        "Propose an independent physics derivation graph in JSON with keys: "
+        f"{propose_line}"
         "title, physical_regime, assumptions (list[str]), core_ansatz_latex, "
         "steps (list[{step_number, statement, latex}]), limiting_cases (list[str]), "
         "falsifiable_prediction, sympy_code, cadabra_code (optional), lean4_code (optional).\n"
         f"{NO_FORMAT_INSTRUCTION}"
+        f"{domain_block}"
         f"{lit_block}"
         f"{spec_block}"
         f"{method_block}"

@@ -13,10 +13,10 @@ export const PROVER_LABELS = {
 };
 
 export const ZONE_ICONS = {
-  bio_library: "PubMed",
-  pathway_board: "DAG",
+  library: "PubMed",
+  chalkboard: "DAG",
   scholars_commons: "Fellows",
-  insilico_lab: "Lab",
+  compute_lab: "Lab",
   podium: "IBC",
 };
 

@@ -42,13 +42,15 @@ class EvalCase(BaseModel):
     tier: EvalTier = "foundational"
     problem: str
     target_quantity: str
+    target_variable: str = "RESULT_EXPR"
     expected_symbols: list[str]
     oracle_sympy_code: str
     criteria: list[EvalCriterion] = Field(default_factory=list)
     smoke_payload: dict[str, Any] = Field(default_factory=dict)
 
     def full_problem_prompt(self) -> str:
-        """Return the problem statement paired with the unambiguous RESULT_EXPR contract."""
+        """Return the problem statement paired with the unambiguous target variable contract."""
+        target_var = self.target_variable or "RESULT_EXPR"
         if self.expected_symbols:
             syms = ", ".join(self.expected_symbols)
             sym_clause = f"using SymPy symbol(s): {syms}"
@@ -57,7 +59,7 @@ class EvalCase(BaseModel):
         return (
             f"{self.problem}\n\n"
             f"Evaluation Output Contract: In your `sympy_code`, assign the final result "
-            f"for {self.target_quantity} to a top-level variable named `RESULT_EXPR` "
+            f"for {self.target_quantity} to a top-level variable named `{target_var}` "
             f"{sym_clause}. Include at least one meaningful `assert` checking "
             f"a physical limit, symmetry, or numerical identity."
         )
