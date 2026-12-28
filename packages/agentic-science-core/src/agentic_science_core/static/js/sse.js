@@ -146,13 +146,13 @@ export async function handleWorldEvent(ev) {
     }
 
     case "arxiv_fetch_failed":
-      state.arxivFetchError = p.reason || "arXiv unavailable";
+      state.arxivFetchError = p.reason || "Library fetch unavailable";
       renderArxivList();
       renderLibraryPreview();
       markTileUnread("library");
       appendFeedItem(
-        "⚠ arXiv Fetch Failed",
-        `Could not fetch arXiv papers (${state.arxivFetchError}); proceeding with ${p.pinned_count || 0} user-pinned paper(s) only.`,
+        "⚠ Library Fetch Failed",
+        `Could not fetch library papers (${state.arxivFetchError}); proceeding with ${p.pinned_count || 0} user-pinned paper(s) only.`,
         false
       );
       break;
@@ -166,7 +166,7 @@ export async function handleWorldEvent(ev) {
       renderLibraryPreview();
       markTileUnread("library");
       if (!p.fetch_error) {
-        appendFeedItem("arXiv Library Grounded", `Loaded ${state.papers.length} relevant preprint(s) & constraints.`, false);
+        appendFeedItem("Library Grounded", `Loaded ${state.papers.length} relevant reference(s) & constraints.`, false);
       }
       break;
 

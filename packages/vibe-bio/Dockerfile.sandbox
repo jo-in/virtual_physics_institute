@@ -19,7 +19,7 @@ RUN uv pip install --python /app/.venv/bin/python --no-deps --no-cache /tmp/vibe
 ENV ASC_SANDBOX_PLUGIN=vibe
 
 # Build-time security assertion: plugin loads cleanly with zero HTTP clients, FastAPI, dotenv, or core.
-RUN python -c "from agentic_science_sandbox.registry import SandboxVerifierRegistry; r = SandboxVerifierRegistry(); r.load_plugin('vibe'); assert 'vibe_stub' in r.registered_names()"
+RUN python -c "from agentic_science_sandbox.registry import SandboxVerifierRegistry; r = SandboxVerifierRegistry(); r.load_plugin('vibe'); assert 'bio_compute' in r.registered_names()"
 RUN python -c "import importlib.util as u, sys; sys.exit(1 if u.find_spec('httpx') or u.find_spec('fastapi') or u.find_spec('dotenv') or u.find_spec('agentic_science_core') else 0)"
 
 USER 65532:65532

@@ -61,6 +61,7 @@ testpaths = [
     "tests",
     "packages/agentic-science-core/tests",
     "packages/vpi-physics/tests",
+    "packages/vibe-bio/tests",
 ]
 addopts = "--strict-markers --import-mode=importlib"
 markers = [

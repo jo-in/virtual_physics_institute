@@ -27,6 +27,7 @@ import {
   renderSympyConsole,
   renderTeamPreview,
   renderTriangulationPanel,
+  restoreModelMatrixFromStorage,
   updateDecorrelationMetricBadge,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
@@ -653,7 +654,9 @@ async function loadPresets() {
 
   resetAgentsFromRoster();
   buildAgentOverrideMatrix();
-  applyDecorrelationPresetToMatrix("uniform");
+  if (!restoreModelMatrixFromStorage()) {
+    applyDecorrelationPresetToMatrix("uniform", { persist: false });
+  }
   renderSpatialAvatars();
   renderAgentRoster();
   await refreshSavedSessionsList();

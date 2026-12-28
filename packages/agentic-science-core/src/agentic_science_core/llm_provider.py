@@ -398,7 +398,7 @@ DECORRELATION_PRESET_SPECS: dict[str, dict[str, Any]] = {
         "description": "Assigns distinct frontier reasoning families across proposers and isolates Dr. Pauli (Referee) on Anthropic Claude.",
         "assignments": {
             "theorist": LLMConfig(
-                provider="gemini", model="gemini-2.5-pro", reasoning_effort="high"
+                provider="gemini", model="gemini-3.8-flash", reasoning_effort="high"
             ),
             "computational": LLMConfig(
                 provider="deepseek", model="deepseek-reasoner", reasoning_effort="high"
@@ -412,7 +412,7 @@ DECORRELATION_PRESET_SPECS: dict[str, dict[str, Any]] = {
             "scholar_1": LLMConfig(
                 provider="openai", model="o3-mini", reasoning_effort="high"
             ),
-            "scholar_2": LLMConfig(provider="gemini", model="gemini-2.5-flash"),
+            "scholar_2": LLMConfig(provider="gemini", model="gemini-3.8-flash"),
         },
     },
     "reasoning_tiered": {
@@ -420,7 +420,7 @@ DECORRELATION_PRESET_SPECS: dict[str, dict[str, Any]] = {
         "description": "Concentrates frontier high-effort reasoning models on derivation, compute, and adversarial verification while assigning fast/low-cost models to summarization and utility roles.",
         "assignments": {
             "theorist": LLMConfig(
-                provider="gemini", model="gemini-2.5-pro", reasoning_effort="high"
+                provider="gemini", model="gemini-3.8-flash", reasoning_effort="high"
             ),
             "computational": LLMConfig(
                 provider="deepseek", model="deepseek-reasoner", reasoning_effort="high"
@@ -434,7 +434,7 @@ DECORRELATION_PRESET_SPECS: dict[str, dict[str, Any]] = {
                 provider="openai", model="o3-mini", reasoning_effort="high"
             ),
             "phenomenologist": LLMConfig(provider="openai", model="gpt-4o-mini"),
-            "scholar_2": LLMConfig(provider="gemini", model="gemini-2.5-flash"),
+            "scholar_2": LLMConfig(provider="gemini", model="gemini-3.8-flash"),
         },
     },
     "local_ollama_ensemble": {

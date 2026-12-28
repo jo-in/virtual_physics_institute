@@ -88,7 +88,7 @@ _STATIC_EXIT_STACK = ExitStack()
 PHYSICS_ZONES: tuple[ZoneSpec, ...] = (
     ZoneSpec(
         zone_id="library",
-        label="arXiv Library",
+        label="Library",
         description="Literature grounding, reference ingestion, and prior-art indexing.",
         slots=[
             {"x": 60, "y": 92},

@@ -250,7 +250,14 @@ export function applyDomainManifest(manifest) {
     });
   }
   if (manifest.display_name && typeof document !== "undefined") {
-    document.title = String(manifest.display_name);
+    const titleText = String(manifest.display_name);
+    document.title = titleText;
+    const h1 = document.querySelector(".brand h1");
+    if (h1) h1.textContent = titleText;
+    const icon = document.querySelector(".brand-icon");
+    if (icon && manifest.domain_id !== "physics" && manifest.short_name) {
+      icon.textContent = String(manifest.short_name);
+    }
   }
 }
 
