@@ -31,6 +31,7 @@ _CANONICAL_ENTITY_SCHEMA: dict[str, Any] = {
                 "PubChem",
                 "ChEMBL",
                 "PDB",
+                "AlphaFold",
                 "NCBI_Tax",
                 "Uberon",
                 "CL",

@@ -155,7 +155,7 @@ VIBE_RUBRIC_AXES: tuple[RubricAxisSpec, ...] = (
     RubricAxisSpec(
         axis_id="empirical_kb_grounding",
         label="Empirical KB Grounding",
-        description="Verified UniProt/HGNC/PDB/ChEMBL identifiers, latency/species typing, and citations.",
+        description="Verified UniProt/HGNC/PDB/AlphaFold/ChEMBL identifiers, latency/species typing, and citations.",
         weight=1.0,
     ),
     RubricAxisSpec(
@@ -310,7 +310,7 @@ class VibeDomainPlugin:
             "BIOENGINEERING PROPOSAL REQUIREMENTS:\n"
             "- Write a quantitative Python verification script in `sympy_code` (using numpy/scipy/sympy/mpmath/Bio/rdkit) "
             "assigning the primary quantitative observable to `RESULT_METRIC` with non-trivial assertions.\n"
-            "- Populate `canonical_entities` with verified registry entries (UniProt, HGNC, NCBI_Tax, PDB, PubChem, ChEMBL).\n"
+            "- Populate `canonical_entities` with verified registry entries (UniProt, HGNC, NCBI_Tax, PDB, AlphaFold, PubChem, ChEMBL).\n"
             "- Populate `citations` with real PMID/DOI strings (e.g. 'PMID:...').\n"
             "- Populate `validation_plan` with assay_type, model_system, perturbation, positive_control, "
             "negative_control, dominant_confounder, disambiguating_control, quantitative_readout, "

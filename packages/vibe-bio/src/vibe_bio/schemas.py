@@ -40,6 +40,7 @@ class CanonicalBioEntity(BaseModel):
         "PubChem",
         "ChEMBL",
         "PDB",
+        "AlphaFold",
         "NCBI_Tax",
         "Uberon",
         "CL",

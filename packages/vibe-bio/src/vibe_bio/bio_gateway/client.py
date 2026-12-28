@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -18,12 +19,25 @@ ALLOWED_BIO_GATEWAY_HOSTS: frozenset[str] = frozenset(
         "rest.uniprot.org",
         "eutils.ncbi.nlm.nih.gov",
         "www.ebi.ac.uk",
+        "alphafold.ebi.ac.uk",
         "pubchem.ncbi.nlm.nih.gov",
         "rest.genenames.org",
     }
 )
 MAX_RESPONSE_BYTES: int = 2_000_000
 DEFAULT_TIMEOUT_SECONDS: float = 15.0
+_AFDB_ENTRY_ID_RE = re.compile(r"^AF-([A-Za-z0-9]+)-F\d+(?:-model_v\d+)?$", re.IGNORECASE)
+
+
+def normalize_alphafold_uniprot_id(accession: str) -> str:
+    """Normalize either a raw UniProt ID ('P04637') or AFDB entry ID ('AF-P04637-F1') to a UniProt ID."""
+    cleaned = accession.strip()
+    if not cleaned:
+        return ""
+    match = _AFDB_ENTRY_ID_RE.match(cleaned)
+    if match is not None:
+        return match.group(1).upper()
+    return cleaned.upper()
 
 
 class BioGatewayError(RuntimeError):
@@ -199,6 +213,77 @@ class BioGatewayClient:
         self._cache.set("pdb", pid, entry)
         return entry
 
+    async def get_alphafold_entry(self, accession: str) -> dict[str, Any] | None:
+        raw_acc = accession.strip()
+        if not raw_acc:
+            return None
+        uniprot_id = normalize_alphafold_uniprot_id(raw_acc)
+        if not uniprot_id:
+            return None
+        local = self._lookup_local("alphafold", raw_acc) or self._lookup_local("alphafold", uniprot_id)
+        if local is not None:
+            return local
+        if not self._allow_network:
+            return None
+        url = f"https://alphafold.ebi.ac.uk/api/prediction/{quote(uniprot_id, safe='')}"
+        raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+        raw_data = raw.get("data")
+        raw_entries: list[Any] = raw_data if isinstance(raw_data, list) else ([raw] if raw else [])
+        entries = [item for item in raw_entries if isinstance(item, dict)]
+        if not entries:
+            return None
+
+        chosen: dict[str, Any] | None = next(
+            (e for e in entries if str(e.get("uniprotAccession", "")).upper() == uniprot_id),
+            None,
+        )
+        is_isoform_fallback = False
+        if chosen is None:
+            chosen = max(
+                entries,
+                key=lambda e: int(e.get("uniprotEnd") or e.get("sequenceEnd") or 0),
+            )
+            is_isoform_fallback = True
+
+        max_seq_len = max(
+            (int(e.get("uniprotEnd") or e.get("sequenceEnd") or 0) for e in entries),
+            default=0,
+        )
+        sequence = str(chosen.get("uniprotSequence", ""))
+        seq_end = int(chosen.get("uniprotEnd") or chosen.get("sequenceEnd") or len(sequence))
+        seq_start = int(chosen.get("uniprotStart") or chosen.get("sequenceStart") or (1 if sequence else 0))
+        raw_taxid = chosen.get("taxId")
+        taxid = int(raw_taxid) if isinstance(raw_taxid, (int, float)) else (int(raw_taxid) if isinstance(raw_taxid, str) and raw_taxid.isdigit() else 0)
+        raw_ver = chosen.get("latestVersion")
+        latest_version = int(raw_ver) if isinstance(raw_ver, (int, float)) else 0
+
+        entry = {
+            "accession": str(chosen.get("entryId", f"AF-{uniprot_id}-F1")),
+            "uniprot_accession": str(chosen.get("uniprotAccession", uniprot_id)),
+            "entry_name": str(chosen.get("uniprotId", "")),
+            "gene": str(chosen.get("gene", "")),
+            "organism": str(chosen.get("organismScientificName", "")),
+            "ncbi_taxid": taxid,
+            "sequence": sequence,
+            "sequence_start": seq_start,
+            "sequence_end": seq_end,
+            "global_plddt": float(chosen.get("globalMetricValue") or 0.0),
+            "fraction_plddt_very_low": float(chosen.get("fractionPlddtVeryLow") or 0.0),
+            "fraction_plddt_low": float(chosen.get("fractionPlddtLow") or 0.0),
+            "fraction_plddt_confident": float(chosen.get("fractionPlddtConfident") or 0.0),
+            "fraction_plddt_very_high": float(chosen.get("fractionPlddtVeryHigh") or 0.0),
+            "latest_version": latest_version,
+            "cif_url": str(chosen.get("cifUrl", "")),
+            "pae_doc_url": str(chosen.get("paeDocUrl", "")),
+            "is_isoform_fallback": is_isoform_fallback,
+            "is_fragment": max_seq_len > 2700,
+            "is_fixture": False,
+        }
+        self._cache.set("alphafold", uniprot_id, entry)
+        if raw_acc.lower() != uniprot_id.lower():
+            self._cache.set("alphafold", raw_acc, entry)
+        return entry
+
     async def get_pubchem_entry(self, cid: str) -> dict[str, Any] | None:
         clean = cid.strip()
         if not clean:
@@ -238,6 +323,8 @@ class BioGatewayClient:
             return await self.get_ncbi_tax_entry(acc)
         if reg == "pdb":
             return await self.get_pdb_entry(acc)
+        if reg in {"alphafold", "afdb"}:
+            return await self.get_alphafold_entry(acc)
         if reg == "pubchem":
             return await self.get_pubchem_entry(acc)
         return self._lookup_local(reg, acc)

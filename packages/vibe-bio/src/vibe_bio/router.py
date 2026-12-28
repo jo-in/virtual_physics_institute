@@ -6,14 +6,18 @@ import asyncio
 from collections.abc import Callable
 from typing import Annotated, Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as FastAPIPath
 
+from .bio_gateway import BioGatewayClient, BioGatewayError, build_ebna1_offline_fixtures
 from .literature import extract_bio_reference_source
 from .sandbox_plugin import _probe_bio_compute
 from .scenarios import get_preset_scenarios
+from .verifiers.suite import _default_gateway_allow_network
 
 PROJECT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+AFDB_ACCESSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$"
 
 
 def build_vibe_router(
@@ -39,6 +43,26 @@ def build_vibe_router(
             "domain": "vibe",
             "scenarios": list(get_preset_scenarios().values()),
         }
+
+    @router.get("/api/vibe/alphafold/{accession}")
+    async def get_vibe_alphafold_entry(
+        accession: Annotated[str, FastAPIPath(pattern=AFDB_ACCESSION_PATTERN)],
+    ) -> dict[str, Any]:
+        gateway = BioGatewayClient(
+            offline_fixtures=build_ebna1_offline_fixtures(),
+            allow_network=_default_gateway_allow_network(),
+        )
+        try:
+            entry = await gateway.get_alphafold_entry(accession)
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                raise HTTPException(status_code=404, detail=f"AlphaFold DB entry not found for {accession!r}.") from exc
+            raise HTTPException(status_code=502, detail="AlphaFold DB upstream request failed.") from exc
+        except (BioGatewayError, httpx.HTTPError) as exc:
+            raise HTTPException(status_code=502, detail=f"AlphaFold DB lookup failed: {exc}") from exc
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"AlphaFold DB entry not found for {accession!r}.")
+        return {"ok": True, "entry": entry}
 
     @router.get("/api/projects/{project_id}/references/{reference_id}/extraction")
     async def get_vibe_reference_extraction(

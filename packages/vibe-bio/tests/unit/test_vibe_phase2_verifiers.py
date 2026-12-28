@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from vibe_bio.bio_gateway import (
     BioGatewayCache,
     BioGatewayClient,
     BioGatewayError,
     build_ebna1_offline_fixtures,
+    normalize_alphafold_uniprot_id,
 )
 from vibe_bio.bio_gateway.client import validate_bio_gateway_url
+from vibe_bio.router import build_vibe_router
 from vibe_bio.schemas import CanonicalBioEntity, ExperimentalValidationPlan
 from vibe_bio.verifiers import verify_entities_against_kb, verify_rigor_and_safety
+from vibe_bio.verifiers.bio_kb_verifier import extract_canonical_entities_from_text
 
 
 def _make_offline_gateway() -> BioGatewayClient:
@@ -64,6 +69,131 @@ def test_bio_gateway_rejects_non_https_and_unlisted_hosts(bad_url: str) -> None:
 @pytest.mark.unit
 def test_bio_gateway_allows_official_https_host() -> None:
     assert validate_bio_gateway_url("https://rest.uniprot.org/uniprotkb/P03211.json") == "rest.uniprot.org"
+    assert validate_bio_gateway_url("https://alphafold.ebi.ac.uk/api/prediction/P04637") == "alphafold.ebi.ac.uk"
+
+
+@pytest.mark.unit
+def test_normalize_alphafold_uniprot_id() -> None:
+    assert normalize_alphafold_uniprot_id("P04637") == "P04637"
+    assert normalize_alphafold_uniprot_id("af-p04637-f1") == "P04637"
+    assert normalize_alphafold_uniprot_id("AF-P01116-F1-model_v4") == "P01116"
+    assert normalize_alphafold_uniprot_id("   ") == ""
+
+
+@pytest.mark.unit
+async def test_bio_gateway_alphafold_offline_and_live_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    gw = _make_offline_gateway()
+    by_uniprot = await gw.get_alphafold_entry("P01116")
+    by_afdb_id = await gw.get_alphafold_entry("AF-P01116-F1")
+    assert by_uniprot is not None
+    assert by_afdb_id is not None
+    assert by_uniprot["accession"] == "AF-P01116-F1"
+    assert by_afdb_id["uniprot_accession"] == "P01116"
+    assert by_uniprot["global_plddt"] == pytest.approx(92.4)
+
+    # Live parsing with isoform fallback and >2700 aa fragment detection
+    live_gw = BioGatewayClient(cache=BioGatewayCache(":memory:"), allow_network=True)
+
+    async def _fake_fetch_json(url: str, *, headers: dict[str, str] | None = None) -> dict[str, object]:
+        del headers
+        assert url == "https://alphafold.ebi.ac.uk/api/prediction/P11532"
+        return {
+            "data": [
+                {
+                    "entryId": "AF-P11532-F1",
+                    "uniprotAccession": "P11532-2",
+                    "uniprotId": "DMD_HUMAN",
+                    "gene": "DMD",
+                    "organismScientificName": "Homo sapiens",
+                    "taxId": 9606,
+                    "uniprotSequence": "MLWWEEVEDCYEREDVQKKT",
+                    "uniprotStart": 1,
+                    "uniprotEnd": 3685,
+                    "globalMetricValue": 78.5,
+                    "fractionPlddtVeryLow": 0.08,
+                    "fractionPlddtLow": 0.12,
+                    "fractionPlddtConfident": 0.30,
+                    "fractionPlddtVeryHigh": 0.50,
+                    "latestVersion": 4,
+                    "cifUrl": "https://alphafold.ebi.ac.uk/files/AF-P11532-F1-model_v4.cif",
+                    "paeDocUrl": "https://alphafold.ebi.ac.uk/files/AF-P11532-F1-predicted_aligned_error_v4.json",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(live_gw, "_fetch_json_bounded", _fake_fetch_json)
+    parsed = await live_gw.get_entity_record("AlphaFold", "AF-P11532-F1")
+    assert parsed is not None
+    assert parsed["accession"] == "AF-P11532-F1"
+    assert parsed["is_isoform_fallback"] is True
+    assert parsed["is_fragment"] is True
+    assert parsed["is_fixture"] is False
+    # Second call served from SQLite cache without invoking network again
+    cached = await live_gw.get_alphafold_entry("P11532")
+    assert cached == parsed
+
+
+@pytest.mark.unit
+def test_extract_canonical_entities_recognizes_alphafold_and_afdb() -> None:
+    extracted = extract_canonical_entities_from_text(
+        "Compare AlphaFold:P04637 with AFDB:AF-P01116-F1 and PDB:6OIM."
+    )
+    pairs = [(e.registry, e.accession) for e in extracted]
+    assert ("AlphaFold", "P04637") in pairs
+    assert ("AlphaFold", "AF-P01116-F1") in pairs
+    assert ("PDB", "6OIM") in pairs
+
+
+@pytest.mark.unit
+async def test_pillar2_verifies_alphafold_mutations_and_warns_on_disorder() -> None:
+    gw = _make_offline_gateway()
+    ordered_entities = [
+        CanonicalBioEntity(
+            entity_type="protein",
+            symbol_or_name="KRAS",
+            registry="AlphaFold",
+            accession="AF-P01116-F1",
+            mutations=["G12C"],
+        )
+    ]
+    res_ok = await verify_entities_against_kb(ordered_entities, gw, expected_taxid=9606)
+    assert res_ok.status == "VERIFIED", res_ok.stderr
+    assert "ref residue confirmed (G)" in res_ok.stdout
+    assert "global pLDDT=92.4" in res_ok.stdout
+
+    disordered_entities = [
+        CanonicalBioEntity(
+            entity_type="protein",
+            symbol_or_name="EBNA1",
+            registry="AlphaFold",
+            accession="P03211",
+        )
+    ]
+    res_warn = await verify_entities_against_kb(disordered_entities, gw, expected_taxid=9606)
+    assert res_warn.status == "WARNING"
+    assert "intrinsically disordered" in res_warn.stderr
+
+
+@pytest.mark.unit
+def test_vibe_router_alphafold_lookup_endpoint() -> None:
+    app = FastAPI()
+    app.include_router(
+        build_vibe_router(
+            get_store=lambda: None,
+            require_admin=lambda _p: None,
+            require_api_access=lambda: {"sub": "tester"},
+        )
+    )
+    client = TestClient(app)
+    resp = client.get("/api/vibe/alphafold/AF-P04637-F1")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["entry"]["uniprot_accession"] == "P04637"
+    assert body["entry"]["global_plddt"] == pytest.approx(73.1)
+
+    missing = client.get("/api/vibe/alphafold/P99999")
+    assert missing.status_code == 404
 
 
 @pytest.mark.unit
