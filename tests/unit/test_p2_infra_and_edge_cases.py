@@ -37,13 +37,13 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_p2_3_and_p2_7_dockerfiles_pinned_aligned_and_hardened() -> None:
     assert not (ROOT / "Dockerfile.verifier").exists()
 
-    df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    df = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "ghcr.io/astral-sh/uv:0.6.2@sha256:" in df
     assert "python:3.11-slim@sha256:" in df
     assert "pip install --no-cache-dir uv" not in df
     assert "--extra scale" in df
 
-    df_sb = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    df_sb = (ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
     assert "ghcr.io/astral-sh/uv:0.6.2@sha256:" in df_sb
     assert "ubi9/python-311@sha256:" in df_sb
     assert "ubi9/python-311-minimal:latest" not in df_sb
@@ -56,7 +56,7 @@ def test_p2_3_and_p2_7_dockerfiles_pinned_aligned_and_hardened() -> None:
 
 @pytest.mark.static
 def test_p2_3_and_p2_7_compose_nginx_k8s_and_ignore_hardening() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "postgres:16-alpine@sha256:" in compose
     assert "nginx:1.27-alpine@sha256:" in compose
     assert "/tmp:rw,noexec,nosuid,nodev,size=64m" in compose

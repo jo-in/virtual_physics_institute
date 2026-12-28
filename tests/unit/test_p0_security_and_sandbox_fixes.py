@@ -373,7 +373,7 @@ def test_p0_10_and_p0_11_deployment_and_k8s_hardening() -> None:
     assert "secrets/" in gitignore
     assert "secrets/" in dockerignore
 
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert "65532" in dockerfile and "USER vpi" in dockerfile
 
     deploy_doc = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
@@ -663,7 +663,7 @@ def test_p0_17_app_wires_effective_request_scheme_and_compose_sets_trusted_proxi
         / "app.py"
     ).read_text(encoding="utf-8")
     assert "cookie_secure_flag(effective_request_scheme(request))" in app_src
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "VPI_TRUSTED_PROXIES: ${VPI_TRUSTED_PROXIES:-${VPI_NGINX_IP:-172.28.0.10}}" in compose
 
 
@@ -760,7 +760,7 @@ def test_p0_20_eval_grader_srepr_validation_and_isolated_oracle_script() -> None
 
 @pytest.mark.static
 def test_p0_21_dockerfile_sandbox_and_ci_bandit_hardening() -> None:
-    df_sb = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    df_sb = (ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
     assert "elan-init.sh | " not in df_sb
     assert "sha256sum -c -" in df_sb
     assert "command -v dnf || command -v microdnf" in df_sb

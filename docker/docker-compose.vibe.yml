@@ -1,23 +1,23 @@
 # Docker Compose override for deploying VIBE (Virtual Institute of Bio Engineering)
 # alongside the hardened zero-egress vibe-sandbox container.
 #
-# Quick Start:
+# Quick Start (run from the repo root):
 #   1. Build the shared minimal sandbox base image once:
 #        docker build -f docker/Dockerfile.sandbox-base -t asc-sandbox-base:latest .
-#      (or: docker compose -f docker-compose.yml -f docker-compose.vibe.yml --profile build-base build asc-sandbox-base)
+#      (or: docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.vibe.yml --profile build-base build asc-sandbox-base)
 #   2. Start VIBE (nginx + vibe-app + vibe-sandbox + postgres):
-#        docker compose -f docker-compose.yml -f docker-compose.vibe.yml up --build
+#        docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.vibe.yml up --build
 #
 # All hardened base settings (read_only, cap_drop: [ALL], no-new-privileges, internal-only
 # vpi_sandbox_net, fixed nginx proxy IP, secret mounts, resource limits) are inherited from
-# docker-compose.yml.
+# docker/docker-compose.yml.
 
 services:
   asc-sandbox-base:
     profiles:
       - build-base
     build:
-      context: .
+      context: ..
       dockerfile: docker/Dockerfile.sandbox-base
     image: ${ASC_SANDBOX_BASE_IMAGE:-asc-sandbox-base:latest}
 
@@ -38,8 +38,8 @@ services:
 
   vpi-sandbox:
     build:
-      context: .
-      dockerfile: packages/vibe-bio/Dockerfile.sandbox
+      context: ..
+      dockerfile: docker/Dockerfile.vibe-sandbox
       target: vibe-sandbox
       args:
         BASE_IMAGE: ${ASC_SANDBOX_BASE_IMAGE:-asc-sandbox-base:latest}

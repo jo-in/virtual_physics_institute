@@ -204,7 +204,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: packages/vpi-physics/Dockerfile.sandbox
+          file: docker/Dockerfile.vpi-sandbox
           push: ${{ github.event_name == 'push' }}
           build-args: |
             BASE_IMAGE=${{ github.event_name == 'push' && format('ghcr.io/{0}/asc-sandbox-base:{1}', steps.meta.outputs.owner, github.ref_name) || 'asc-sandbox-base:local' }}
@@ -215,7 +215,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: packages/vibe-bio/Dockerfile.sandbox
+          file: docker/Dockerfile.vibe-sandbox
           push: ${{ github.event_name == 'push' }}
           build-args: |
             BASE_IMAGE=${{ github.event_name == 'push' && format('ghcr.io/{0}/asc-sandbox-base:{1}', steps.meta.outputs.owner, github.ref_name) || 'asc-sandbox-base:local' }}
@@ -226,7 +226,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: packages/vci-chemistry/Dockerfile.sandbox
+          file: docker/Dockerfile.vci-sandbox
           push: ${{ github.event_name == 'push' }}
           build-args: |
             BASE_IMAGE=${{ github.event_name == 'push' && format('ghcr.io/{0}/asc-sandbox-base:{1}', steps.meta.outputs.owner, github.ref_name) || 'asc-sandbox-base:local' }}

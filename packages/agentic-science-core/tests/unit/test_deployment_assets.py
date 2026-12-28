@@ -34,10 +34,10 @@ def test_workspace_pyproject_and_sandbox_dockerfiles_enforce_minimal_surface() -
 
     for df_rel in (
         "docker/Dockerfile.sandbox-base",
-        "Dockerfile.sandbox",
-        "packages/vpi-physics/Dockerfile.sandbox",
-        "packages/vibe-bio/Dockerfile.sandbox",
-        "packages/vci-chemistry/Dockerfile.sandbox",
+        "docker/Dockerfile.sandbox",
+        "docker/Dockerfile.vpi-sandbox",
+        "docker/Dockerfile.vibe-sandbox",
+        "docker/Dockerfile.vci-sandbox",
     ):
         df = (ROOT / df_rel).read_text(encoding="utf-8")
         assert "USER 65532:65532" in df, df_rel
@@ -124,18 +124,18 @@ def test_root_static_and_migrations_stay_synced_with_packages() -> None:
 
 @pytest.mark.static
 def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> None:
-    root_df = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    root_df = (ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
     for stub in (
         "packages/agentic-science-core/pyproject.toml",
         "packages/vibe-bio/pyproject.toml",
         "packages/vci-chemistry/pyproject.toml",
     ):
-        assert stub in root_df, f"Dockerfile.sandbox missing workspace manifest {stub}"
+        assert stub in root_df, f"docker/Dockerfile.sandbox missing workspace manifest {stub}"
     assert "--no-editable" in root_df
     assert "uv sync --frozen --no-default-groups --no-install-project --only-group sandbox --no-editable" in root_df
     assert "--no-deps --no-cache ./packages/vpi-physics" in root_df
 
-    layered_df = (ROOT / "packages" / "vpi-physics" / "Dockerfile.sandbox").read_text(
+    layered_df = (ROOT / "docker" / "Dockerfile.vpi-sandbox").read_text(
         encoding="utf-8"
     )
     assert "uv export --frozen --no-default-groups --only-group sandbox --no-emit-workspace" in layered_df
@@ -147,8 +147,8 @@ def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> N
     assert "uv export --frozen --package agentic-science-sandbox --no-dev --no-emit-workspace" in base_df
 
     for rel, plugin_id in (
-        ("packages/vci-chemistry/Dockerfile.sandbox", "chemistry"),
-        ("packages/vibe-bio/Dockerfile.sandbox", "vibe"),
+        ("docker/Dockerfile.vci-sandbox", "chemistry"),
+        ("docker/Dockerfile.vibe-sandbox", "vibe"),
     ):
         df = (ROOT / rel).read_text(encoding="utf-8")
         assert f"r.load_plugin('{plugin_id}')" in df, rel
@@ -163,7 +163,7 @@ def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> N
 def test_sandbox_dockerfiles_full_stage_case_syntax_and_ci_smoke_coverage() -> None:
     """Prevent shell syntax regressions in the full sandbox stage and keep CI smoke coverage complete."""
     sh_bin = shutil.which("sh")
-    for df_rel in ("Dockerfile.sandbox", "packages/vpi-physics/Dockerfile.sandbox"):
+    for df_rel in ("docker/Dockerfile.sandbox", "docker/Dockerfile.vpi-sandbox"):
         text = (ROOT / df_rel).read_text(encoding="utf-8")
         assert 'Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1; };' not in text, df_rel
         assert '*) echo "ERROR: Unsupported TARGETARCH=${TARGETARCH} for elan" >&2; exit 1 ;;' in text, df_rel
@@ -181,11 +181,11 @@ def test_sandbox_dockerfiles_full_stage_case_syntax_and_ci_smoke_coverage() -> N
 
     ci_wf = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     for required_snippet in (
-        "docker build -f Dockerfile ",
-        "docker build -f Dockerfile.sandbox --target full ",
-        "docker build -f packages/vpi-physics/Dockerfile.sandbox --target full ",
-        "docker build -f packages/vibe-bio/Dockerfile.sandbox ",
-        "docker build -f packages/vci-chemistry/Dockerfile.sandbox ",
+        "docker build -f docker/Dockerfile ",
+        "docker build -f docker/Dockerfile.sandbox --target full ",
+        "docker build -f docker/Dockerfile.vpi-sandbox --target full ",
+        "docker build -f docker/Dockerfile.vibe-sandbox ",
+        "docker build -f docker/Dockerfile.vci-sandbox ",
     ):
         assert required_snippet in ci_wf, f"CI docker-sandbox-smoke missing: {required_snippet}"
 
