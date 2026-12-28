@@ -1729,19 +1729,20 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             )
             session._check_live_llm_breaker("Gen evolution bridge")
         else:
-            bridge_data = coerce_payload(
+            coerced_bridge = coerce_payload(
                 bridge_call.data,
                 BridgePayload,
                 bridge_fallback,
                 context=f"gen{session.generation}:scholar_bridge",
             )
-            session.agents[scholar_id].last_speech = str(bridge_data["bridge_idea"])
+            bridge_data = coerced_bridge
+            session.agents[scholar_id].last_speech = str(coerced_bridge["bridge_idea"])
             if scholar_live:
                 session._move_agent(
                     scholar_id,
                     ZoneId.CHALKBOARD,
                     f"Proposed Gen-{session.generation} bridge",
-                    str(bridge_data["bridge_idea"]),
+                    str(coerced_bridge["bridge_idea"]),
                 )
 
     theorist_live = session.llm.is_live_for_agent(theorist_id)

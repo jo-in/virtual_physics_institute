@@ -183,24 +183,24 @@ class DeliberationSession:
         self.max_repair_retries = max(0, max_repair_retries)
         self.max_scratchpad_turns = max(0, min(6, max_scratchpad_turns))
         self.budget_policy: BudgetPolicy = budget_policy
-        self.enable_phase0_spec = bool(enable_phase0_spec)
+        self.enable_phase0_spec = enable_phase0_spec
         self.constraint_spec: Any | None = (
             constraint_spec.model_copy(deep=True) if constraint_spec is not None else None
         )
         if self.constraint_spec is not None:
             self.constraint_spec.frozen = True
-        self.enable_triangulation = bool(enable_triangulation)
+        self.enable_triangulation = enable_triangulation
         self.derivation_mode: DerivationMode = derivation_mode
         self.triangulation_summary: TriangulationSummary | None = None
         self.lemma_graph: Any | None = None
-        self.skip_ste100 = bool(skip_ste100)
+        self.skip_ste100 = skip_ste100
         self.llm_config = llm_config or LLMConfig()
         self.decorrelation_preset: DecorrelationPresetName = decorrelation_preset
         client_supplied_key = bool(self.llm_config.api_key) or any(
             bool(c.api_key) for c in (agent_llm_overrides or {}).values()
         )
         self._requires_client_api_key = (
-            client_supplied_key if requires_client_api_key is None else bool(requires_client_api_key)
+            client_supplied_key if requires_client_api_key is None else requires_client_api_key
         )
         self.store = store
         self._event_publisher = event_publisher
@@ -1086,7 +1086,7 @@ class DeliberationSession:
         )
 
     def _should_run_phase0_spec(self) -> bool:
-        return bool(self.enable_phase0_spec or self.constraint_spec is not None)
+        return self.enable_phase0_spec or self.constraint_spec is not None
 
     async def _run_phase0_spec_formalization(self) -> None:
         await run_phase0_spec_formalization(self)
@@ -1376,7 +1376,7 @@ class DeliberationSession:
         else:
             effective_blocks = block_fields
             effective_step_blocks = (
-                bool(include_step_latex_blocks)
+                include_step_latex_blocks
                 if include_step_latex_blocks is not None
                 else ("core_ansatz_latex" in block_fields)
             )
@@ -2091,7 +2091,7 @@ class DeliberationSession:
         speech: str = "",
     ) -> None:
         agent = self.agents[agent_id]
-        zone_str = zone.value if isinstance(zone, ZoneId) else str(zone)
+        zone_str = zone.value if isinstance(zone, ZoneId) else zone
         manifest_zones = {z.zone_id for z in self.plugin.manifest.zones}
         if manifest_zones and zone_str not in manifest_zones:
             zone_str = agent.profile.home_zone
