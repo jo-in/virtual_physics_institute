@@ -163,16 +163,16 @@ jobs:
       - name: Build asc-sandbox-base
         run: docker build -f docker/Dockerfile.sandbox-base -t asc-sandbox-base:ci .
       - name: Build root vpi-sandbox (sympy target)
-        run: docker build -f Dockerfile.sandbox --target sympy -t vpi-sandbox-root-sympy:ci .
+        run: docker build -f docker/Dockerfile.sandbox --target sympy -t vpi-sandbox-root-sympy:ci .
       - name: Build root vpi-sandbox (full target)
-        run: docker build -f Dockerfile.sandbox --target full -t vpi-sandbox-root-full:ci .
+        run: docker build -f docker/Dockerfile.sandbox --target full -t vpi-sandbox-root-full:ci .
       - name: Build layered vpi-sandbox (sympy target)
-        run: docker build -f packages/vpi-physics/Dockerfile.sandbox --target sympy --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vpi-sandbox-sympy:ci .
+        run: docker build -f docker/Dockerfile.vpi-sandbox --target sympy --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vpi-sandbox-sympy:ci .
       - name: Build layered vpi-sandbox (full target)
-        run: docker build -f packages/vpi-physics/Dockerfile.sandbox --target full --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vpi-sandbox-full:ci .
+        run: docker build -f docker/Dockerfile.vpi-sandbox --target full --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vpi-sandbox-full:ci .
       - name: Build vibe-sandbox
-        run: docker build -f packages/vibe-bio/Dockerfile.sandbox --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vibe-sandbox:ci .
+        run: docker build -f docker/Dockerfile.vibe-sandbox --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vibe-sandbox:ci .
       - name: Build vci-sandbox
-        run: docker build -f packages/vci-chemistry/Dockerfile.sandbox --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vci-sandbox:ci .
+        run: docker build -f docker/Dockerfile.vci-sandbox --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vci-sandbox:ci .
       - name: Build app Dockerfile
-        run: docker build -f Dockerfile -t vpi-app:ci .
+        run: docker build -f docker/Dockerfile -t vpi-app:ci .

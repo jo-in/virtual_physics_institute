@@ -175,7 +175,7 @@
       <button type="button" class="bento-tile" data-open="library">
         <div class="tile-head">
           <span class="tile-icon">📚</span>
-          <span class="tile-title">arXiv Library</span>
+          <span class="tile-title">Library</span>
           <span class="tile-arrow"><span class="tile-unread-dot hidden" id="unread-library"></span> ↗</span>
         </div>
         <div class="tile-sub">Pinned papers &amp; constraints</div>
@@ -798,7 +798,7 @@
               <div id="provider-extra" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
                 <div class="row-inline">
                   <input id="model-input" type="text"
-                    placeholder="Default model (e.g. claude-sonnet-5-6, gemini-2.5-pro, o3-mini)" />
+                    placeholder="Default model (e.g. claude-sonnet-5-6, gemini-3.8-flash, o3-mini)" />
                   <input id="apikey-input" type="password" autocomplete="new-password"
                     placeholder="API Key (optional if set in env or local proxy)" />
                 </div>
@@ -836,6 +836,7 @@
                 <input id="directive-input" type="text" placeholder="Inject Seminar Chair constraint..." disabled />
                 <button id="directive-btn" type="button" class="btn btn-ghost" disabled>Inject</button>
               </div>
+              <div id="active-directives-list" class="hidden" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;"></div>
               <p class="subtitle" style="margin-top:6px;">ℹ AI can make mistakes — independently verify generated
                 derivations, citations, and scripts.</p>
             </div>
@@ -854,7 +855,7 @@
 
                 <g class="room-box" id="room-library">
                   <rect x="16" y="16" width="176" height="122" rx="12" class="room-rect" />
-                  <text x="28" y="40" class="room-title">📚 arXiv Library</text>
+                  <text x="28" y="40" class="room-title">📚 Library</text>
                   <text x="28" y="56" class="room-sub">Literature &amp; PDG Bounds</text>
                 </g>
 
@@ -953,7 +954,7 @@
                     <select id="new-agent-zone" style="width:100%;font-size:12px;">
                       <option value="chalkboard">Chalkboard Hall</option>
                       <option value="compute_lab">Compute Lab</option>
-                      <option value="library">arXiv Library</option>
+                      <option value="library">Library</option>
                       <option value="podium">Seminar Podium</option>
                       <option value="scholars_commons">Scholars' Commons</option>
                     </select>
@@ -1120,7 +1121,7 @@
           </div>
         </section>
 
-        <!-- 8. ARXIV LIBRARY MODAL -->
+        <!-- 8. LIBRARY MODAL -->
         <section class="modal-panel" data-modal="library">
           <div id="library-add-toolbar" class="library-toolbar">
             <div>
@@ -1137,7 +1138,7 @@
           </div>
           <div id="arxiv-list" class="arxiv-list">
             <div class="empty-state" style="grid-column:1 / -1;">
-              <h3>arXiv Library Standing By</h3>
+              <h3>Library Standing By</h3>
               <p>Relevant theoretical &amp; observational preprints and symmetry constraints will populate during Phase
                 1, or add a paper by URL above.</p>
             </div>

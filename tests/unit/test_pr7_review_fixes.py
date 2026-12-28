@@ -598,7 +598,7 @@ def test_pr7_11_grader_complex128_and_srepr_exports() -> None:
 
 @pytest.mark.static
 def test_pr7_12_and_16_dockerfile_and_frontend_sse_close_order() -> None:
-    df_sb = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    df_sb = (ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
     assert "ARG TARGETARCH" in df_sb
     assert "aarch64-unknown-linux-gnu" in df_sb
     assert "command -v dnf || command -v microdnf" in df_sb
@@ -879,11 +879,11 @@ def test_pr7_followup_11_12_13_19_20_frontend_nginx_and_docs() -> None:
 def test_pr7_round3_infra_dockerfile_compose_k8s_and_migration() -> None:
     from backend import persistence
 
-    df_sb = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    df_sb = (ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
     assert "\nARG TARGETARCH\n" in df_sb
     assert "ARG TARGETARCH=amd64" not in df_sb
 
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "VPI_ALLOWED_HOSTS: ${VPI_ALLOWED_HOSTS:-}" in compose
 
     k8s_doc = (ROOT / "docs" / "KUBERNETES.md").read_text(encoding="utf-8")
@@ -1734,7 +1734,7 @@ async def test_pr7_round4_lean4_empty_physlean_dir_gzip_bomb_and_frontend_idle_r
     from backend.provers import lean4_prover
 
     # 1) Dockerfile.sandbox full stage sets ELAN_HOME=/opt/elan
-    dockerfile_sandbox = (ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
+    dockerfile_sandbox = (ROOT / "docker" / "Dockerfile.sandbox").read_text(encoding="utf-8")
     assert "ELAN_HOME=/opt/elan" in dockerfile_sandbox
 
     # 2) Empty PHYSLEAN_PROJECT_DIR (no lakefile.lean/lakefile.toml) must invoke lean directly, not lake

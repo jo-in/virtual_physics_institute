@@ -1,7 +1,7 @@
 # Kubernetes & OpenShift Reference Deployment — Virtual Physics Institute
 
 This guide shows how to run the institute on Kubernetes or OpenShift. It is a **reference**: the manifests were written
-from the application's code and configuration (`backend/`, `Dockerfile`, `docker-compose.yml`, `nginx.conf`) and have not
+from the application's code and configuration (`backend/`, `docker/Dockerfile`, `docker/docker-compose.yml`, `nginx.conf`) and have not
 been applied to a live cluster in this repository. Review every value (image names, hostnames, CIDRs, resource sizes)
 before use. The Docker Compose stack in [`DEPLOYMENT.md`](DEPLOYMENT.md) remains the tested path. Authentication details
 are in [`AUTHENTICATION.md`](AUTHENTICATION.md); component roles are in [`ARCHITECTURE.md`](ARCHITECTURE.md).
@@ -38,7 +38,7 @@ What replaces the Compose services:
 | `postgres` container | PostgreSQL operator or managed service (not a hand-written StatefulSet) |
 | `vpi_net` + fixed nginx IP | `NetworkPolicy` + both `VPI_TRUSTED_PROXIES` and `VPI_FORWARDED_ALLOW_IPS` set to the router/ingress address range |
 | `.env` file | `Secret` (credentials) and `ConfigMap` (everything else), injected as environment variables (`ASC_*` canonical prefix takes precedence over `VPI_*`) |
-| `vpi-sandbox` container (`Dockerfile.sandbox` over internal `vpi_sandbox_net`) | Dedicated `vpi-sandbox` Deployment + Service + zero-egress `NetworkPolicy` (`deploy/k8s/vpi-sandbox.yaml`); see section 3 |
+| `vpi-sandbox` container (`docker/Dockerfile.sandbox` over internal `vpi_sandbox_net`) | Dedicated `vpi-sandbox` Deployment + Service + zero-egress `NetworkPolicy` (`deploy/k8s/vpi-sandbox.yaml`; or `deploy/k8s/vibe-sandbox.yaml` for VIBE); see section 3 |
 
 ---
 
@@ -57,7 +57,7 @@ What replaces the Compose services:
 
 ### Base image
 
-The repository `Dockerfile` builds on `python:3.11-slim` from Docker Hub (pinned by digest). For clusters that follow the Red Hat registry
+The repository `docker/Dockerfile` builds on `python:3.11-slim` from Docker Hub (pinned by digest). For clusters that follow the Red Hat registry
 policy, rebuild both stages on a supported UBI 9 Python minimal image from `registry.redhat.io` (the application needs
 Python ≥ 3.11) and pin the result by digest. This guide does not change the `Dockerfile`; the rebuilt image has not been
 tested here.

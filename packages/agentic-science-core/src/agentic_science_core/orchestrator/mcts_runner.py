@@ -326,6 +326,7 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
         None,
         0,
         None,
+        proposal=child_prop,
     )
     child_prop.verification = session.apply_verification_strength(verif, child_prop.core_ansatz_latex)
     await session._apply_constraint_spec_check(child_prop)
@@ -548,6 +549,7 @@ async def fork_from_checkpoint(
                     None,
                     0,
                     None,
+                    proposal=fork_prop,
                 )
                 fork_prop.verification = session.apply_verification_strength(
                     verif, fork_prop.core_ansatz_latex

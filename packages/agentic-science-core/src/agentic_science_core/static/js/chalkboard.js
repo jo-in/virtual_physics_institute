@@ -189,7 +189,7 @@ export function renderLibraryPreview() {
   const nPapers = papers.length;
   const cats = [...new Set(papers.map((p) => p.primary_category))].slice(0, 3);
   const fetchWarn = state.arxivFetchError
-    ? `<span class="status-pill status-WARNING" title="${escapeHtml(state.arxivFetchError)}">arXiv fetch failed</span>`
+    ? `<span class="status-pill status-WARNING" title="${escapeHtml(state.arxivFetchError)}">Library fetch failed</span>`
     : "";
   el.innerHTML = `
     <div class="preview-row">
@@ -201,10 +201,103 @@ export function renderLibraryPreview() {
       papers[0]
         ? escapeHtml((papers[0].title || "").slice(0, 54))
         : state.arxivFetchError
-          ? `arXiv fetch failed (${escapeHtml(state.arxivFetchError)}); no auto-fetched papers used`
-          : "arXiv API fetches in Phase 1 or add by URL"
+          ? `Library fetch failed (${escapeHtml(state.arxivFetchError)}); no auto-fetched papers used`
+          : "Literature fetched in Phase 1 or add by URL"
     }</div>
   `;
+}
+
+function _modelMatrixStorageKey() {
+  const domainId = state.domainModule?.domainId || "default";
+  return `asc-model-matrix:${domainId}`;
+}
+
+export function saveModelMatrixToStorage() {
+  try {
+    const sel = document.getElementById("decorrelation-select");
+    const overrides = {};
+    state.rosterList.forEach((prof) => {
+      const aid = prof.agent_id;
+      const pEl = document.getElementById(`ovr-prov-${aid}`);
+      const mEl = document.getElementById(`ovr-model-${aid}`);
+      const bEl = document.getElementById(`ovr-base-${aid}`);
+      if (pEl || mEl || bEl) {
+        overrides[aid] = {
+          provider: pEl?.value || "",
+          model: mEl?.value.trim() || "",
+          base_url: bEl?.value.trim() || "",
+        };
+      }
+    });
+    const payload = {
+      decorrelation_preset: sel?.value || "uniform",
+      overrides,
+    };
+    localStorage.setItem(_modelMatrixStorageKey(), JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota or private-mode failures.
+  }
+}
+
+export function restoreModelMatrixFromStorage() {
+  let saved = null;
+  try {
+    const raw = localStorage.getItem(_modelMatrixStorageKey());
+    if (!raw) return false;
+    saved = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!saved || typeof saved !== "object") return false;
+
+  const presetKey = typeof saved.decorrelation_preset === "string" ? saved.decorrelation_preset : "uniform";
+  const sel = document.getElementById("decorrelation-select");
+  if (sel && Array.from(sel.options).some((opt) => opt.value === presetKey)) {
+    sel.value = presetKey;
+  }
+  applyDecorrelationPresetToMatrix(sel?.value || "uniform", { persist: false });
+
+  const overrides = saved.overrides && typeof saved.overrides === "object" ? saved.overrides : {};
+  const families = new Set();
+  state.rosterList.forEach((prof) => {
+    const aid = prof.agent_id;
+    const ovr = overrides[aid];
+    if (ovr && typeof ovr === "object") {
+      const pEl = document.getElementById(`ovr-prov-${aid}`);
+      const mEl = document.getElementById(`ovr-model-${aid}`);
+      const bEl = document.getElementById(`ovr-base-${aid}`);
+      if (pEl && ovr.provider && Array.from(pEl.options).some((opt) => opt.value === ovr.provider)) {
+        pEl.value = ovr.provider;
+      }
+      if (mEl && typeof ovr.model === "string") {
+        mEl.value = ovr.model;
+      }
+      if (bEl && typeof ovr.base_url === "string") {
+        bEl.value = ovr.base_url;
+      }
+      if (bEl && pEl) {
+        bEl.classList.toggle("hidden", pEl.value !== "openai_compatible" && pEl.value !== "ollama");
+      }
+      if (state.agents[aid]) {
+        state.agents[aid].assigned_provider = pEl?.value || state.agents[aid].assigned_provider;
+        state.agents[aid].assigned_model = mEl?.value.trim() || pEl?.value || state.agents[aid].assigned_model;
+      }
+    }
+    const pVal = document.getElementById(`ovr-prov-${aid}`)?.value;
+    if (pVal) families.add(pVal);
+  });
+
+  const decEl = document.getElementById("metric-decorrelation");
+  if (decEl) {
+    const activePreset = sel?.value || "uniform";
+    decEl.textContent =
+      activePreset === "uniform"
+        ? "Uniform (1 family)"
+        : `${families.size} families (${activePreset.replace(/_/g, " ")})`;
+  }
+  renderAgentRoster();
+  renderTeamPreview();
+  return true;
 }
 
 export function buildAgentOverrideMatrix() {
@@ -251,13 +344,22 @@ export function buildAgentOverrideMatrix() {
 
   grid.querySelectorAll(".ovr-prov, input").forEach((el) => {
     el.addEventListener("change", () => {
+      if (el.type === "password") return;
       const sel = document.getElementById("decorrelation-select");
       if (sel) sel.value = "custom_per_agent";
+      const aid = el.id.replace(/^ovr-(?:prov|model|base)-/, "");
+      const pEl = document.getElementById(`ovr-prov-${aid}`);
+      const mEl = document.getElementById(`ovr-model-${aid}`);
+      if (state.agents[aid] && pEl) {
+        state.agents[aid].assigned_provider = pEl.value;
+        state.agents[aid].assigned_model = mEl?.value.trim() || pEl.value;
+      }
+      saveModelMatrixToStorage();
     });
   });
 }
 
-export function applyDecorrelationPresetToMatrix(presetKey) {
+export function applyDecorrelationPresetToMatrix(presetKey, { persist = true } = {}) {
   const spec = state.decorrelationPresets[presetKey] || {};
   const assignments = spec.assignments || {};
   const defaultProv = document.getElementById("provider-select")?.value || "benchmark";
@@ -307,6 +409,9 @@ export function applyDecorrelationPresetToMatrix(presetKey) {
   }
   renderAgentRoster();
   renderTeamPreview();
+  if (persist) {
+    saveModelMatrixToStorage();
+  }
 }
 
 export function collectAgentOverridesFromMatrix(presetKey) {
@@ -441,8 +546,8 @@ export function renderArxivList() {
   const papers = getCombinedPapers();
   const fetchBanner = state.arxivFetchError
     ? `<div class="empty-hint" style="grid-column:1 / -1;border-left:3px solid #f59e0b;padding:8px 10px;margin-bottom:6px;">
-        <strong>⚠ arXiv fetch failed (${escapeHtml(state.arxivFetchError)}):</strong>
-        Proceeding without auto-fetched arXiv papers (no fallback library substituted). You can still pin references by URL above.
+        <strong>⚠ Library fetch failed (${escapeHtml(state.arxivFetchError)}):</strong>
+        Proceeding without auto-fetched library papers (no fallback library substituted). You can still pin references by URL above.
       </div>`
     : "";
   if (!papers.length) {
@@ -450,11 +555,11 @@ export function renderArxivList() {
       fetchBanner +
       `
       <div class="empty-state" style="grid-column:1 / -1;">
-        <h3>${state.arxivFetchError ? "No arXiv Papers Loaded" : "arXiv Library Standing By"}</h3>
+        <h3>${state.arxivFetchError ? "No Library Papers Loaded" : "Library Standing By"}</h3>
         <p>${
           state.arxivFetchError
-            ? "Live arXiv search failed and no references are pinned to this project yet. Add a paper by URL above to ground future phases."
-            : "Relevant theoretical &amp; observational preprints and symmetry constraints will populate during Phase 1, or add a paper by URL above."
+            ? "Live literature search failed and no references are pinned to this project yet. Add a paper by URL above to ground future phases."
+            : "Relevant literature references and constraints will populate during Phase 1, or add a paper by URL above."
         }</p>
       </div>`;
     return;

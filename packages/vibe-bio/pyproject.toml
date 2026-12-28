@@ -24,3 +24,6 @@ vibe-server = "vibe_bio.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vibe_bio"]
+artifacts = [
+    "src/vibe_bio/static/**",
+]

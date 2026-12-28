@@ -61,6 +61,7 @@ testpaths = [
     "tests",
     "packages/agentic-science-core/tests",
     "packages/vpi-physics/tests",
+    "packages/vibe-bio/tests",
 ]
 addopts = "--strict-markers --import-mode=importlib"
 markers = [
@@ -101,8 +102,16 @@ no_implicit_optional = true
 check_untyped_defs = true
 
 [[tool.mypy.overrides]]
-module = ["psycopg", "psycopg2", "psycopg_pool", "prometheus_client", "redis", "redis.asyncio", "arq"]
+module = ["psycopg", "psycopg2", "psycopg_pool", "prometheus_client", "redis", "redis.asyncio", "arq", "rdkit", "rdkit.*"]
 ignore_missing_imports = true
 
 [tool.bandit]
-exclude_dirs = ["tests", ".venv", "static", "packages/agentic-science-core/tests", "packages/vpi-physics/tests"]
+exclude_dirs = [
+    "tests",
+    ".venv",
+    "static",
+    "packages/agentic-science-core/tests",
+    "packages/vpi-physics/tests",
+    "packages/vibe-bio/tests",
+    "packages/vci-chemistry/tests",
+]

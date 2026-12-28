@@ -80,6 +80,7 @@ export const state = {
   lastEventSeq: 0,
   agents: {},
   papers: [],
+  directives: [],
   arxivFetchError: null,
   proposals: {},
   critiques: [],
@@ -250,12 +251,38 @@ export function applyDomainManifest(manifest) {
     });
   }
   if (manifest.display_name && typeof document !== "undefined") {
-    document.title = String(manifest.display_name);
+    const titleText = String(manifest.display_name);
+    document.title = titleText;
+    const h1 = document.querySelector(".brand h1");
+    if (h1) h1.textContent = titleText;
+    const icon = document.querySelector(".brand-icon");
+    if (icon && manifest.domain_id !== "physics" && manifest.short_name) {
+      icon.textContent = String(manifest.short_name);
+    }
   }
 }
 
 export function formatZoneName(z) {
   return ZONE_LABELS[z] || z;
+}
+
+export function renderActiveDirectives(directives) {
+  state.directives = Array.isArray(directives) ? directives.slice() : [];
+  if (typeof document === "undefined") return;
+  const listEl = document.getElementById("active-directives-list");
+  if (!listEl) return;
+  if (!state.directives.length) {
+    listEl.classList.add("hidden");
+    listEl.innerHTML = "";
+    return;
+  }
+  listEl.classList.remove("hidden");
+  listEl.innerHTML = `<div class="subtitle" style="font-weight:600;">Active Chair Directives (${state.directives.length}):</div>${state.directives
+    .map(
+      (d, idx) =>
+        `<div style="font-size:11px;padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg-input);color:var(--text-main);">${idx + 1}. ${escapeHtml(d)}</div>`,
+    )
+    .join("")}`;
 }
 
 export function formatPhaseName(p) {

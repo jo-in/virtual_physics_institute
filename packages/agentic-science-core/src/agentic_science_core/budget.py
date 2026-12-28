@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "benchmark": (0.0, 0.0),
     "ollama": (0.0, 0.0),
+    "gemini-3.8-flash": (0.30, 2.50),
     "gemini-2.5-pro": (1.25, 10.0),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.0-flash": (0.10, 0.40),

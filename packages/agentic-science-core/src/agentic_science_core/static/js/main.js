@@ -27,6 +27,7 @@ import {
   renderSympyConsole,
   renderTeamPreview,
   renderTriangulationPanel,
+  restoreModelMatrixFromStorage,
   updateDecorrelationMetricBadge,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
@@ -49,6 +50,7 @@ import {
   escapeHtml,
   getActiveProject,
   markTileUnread,
+  renderActiveDirectives,
   renderHeaderProject,
   renderLaunchPreview,
   renderProjectsList,
@@ -653,7 +655,9 @@ async function loadPresets() {
 
   resetAgentsFromRoster();
   buildAgentOverrideMatrix();
-  applyDecorrelationPresetToMatrix("uniform");
+  if (!restoreModelMatrixFromStorage()) {
+    applyDecorrelationPresetToMatrix("uniform", { persist: false });
+  }
   renderSpatialAvatars();
   renderAgentRoster();
   await refreshSavedSessionsList();
@@ -830,6 +834,7 @@ function resetSessionUI(budgetPerAgent) {
   state.eventCount = 0;
   state.safetyBlocked = false;
   state.papers = [];
+  renderActiveDirectives([]);
   state.arxivFetchError = null;
   state.proposals = {};
   state.critiques = [];
@@ -1006,6 +1011,13 @@ async function sendDirective() {
       }
       input.value = val;
       appendFeedItem("Directive failed", detail, false);
+    } else {
+      try {
+        const data = await resp.json();
+        if (Array.isArray(data.directives)) {
+          renderActiveDirectives(data.directives);
+        }
+      } catch (_) {}
     }
   } catch (err) {
     if (state.sessionId !== targetSessionId) return;
@@ -1125,6 +1137,7 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
     failedPhase: snap.failure_reason ? snap.phase : null,
   });
   updateDecorrelationMetricBadge(snap.decorrelation);
+  renderActiveDirectives(snap.directives || []);
 
   state.agents = {};
   (snap.agents || []).forEach((a) => {

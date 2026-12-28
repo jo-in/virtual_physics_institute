@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import threading
@@ -182,24 +183,24 @@ class DeliberationSession:
         self.max_repair_retries = max(0, max_repair_retries)
         self.max_scratchpad_turns = max(0, min(6, max_scratchpad_turns))
         self.budget_policy: BudgetPolicy = budget_policy
-        self.enable_phase0_spec = bool(enable_phase0_spec)
+        self.enable_phase0_spec = enable_phase0_spec
         self.constraint_spec: Any | None = (
             constraint_spec.model_copy(deep=True) if constraint_spec is not None else None
         )
         if self.constraint_spec is not None:
             self.constraint_spec.frozen = True
-        self.enable_triangulation = bool(enable_triangulation)
+        self.enable_triangulation = enable_triangulation
         self.derivation_mode: DerivationMode = derivation_mode
         self.triangulation_summary: TriangulationSummary | None = None
         self.lemma_graph: Any | None = None
-        self.skip_ste100 = bool(skip_ste100)
+        self.skip_ste100 = skip_ste100
         self.llm_config = llm_config or LLMConfig()
         self.decorrelation_preset: DecorrelationPresetName = decorrelation_preset
         client_supplied_key = bool(self.llm_config.api_key) or any(
             bool(c.api_key) for c in (agent_llm_overrides or {}).values()
         )
         self._requires_client_api_key = (
-            client_supplied_key if requires_client_api_key is None else bool(requires_client_api_key)
+            client_supplied_key if requires_client_api_key is None else requires_client_api_key
         )
         self.store = store
         self._event_publisher = event_publisher
@@ -1085,7 +1086,7 @@ class DeliberationSession:
         )
 
     def _should_run_phase0_spec(self) -> bool:
-        return bool(self.enable_phase0_spec or self.constraint_spec is not None)
+        return self.enable_phase0_spec or self.constraint_spec is not None
 
     async def _run_phase0_spec_formalization(self) -> None:
         await run_phase0_spec_formalization(self)
@@ -1170,6 +1171,23 @@ class DeliberationSession:
             )
             for idx, s in enumerate(coerce_steps(data.get("steps"), effective_tpl["steps"]))
         ]
+        domain_payload: dict[str, Any] = {}
+        if isinstance(effective_tpl.get("domain_payload"), dict):
+            domain_payload.update(effective_tpl["domain_payload"])
+        if isinstance(data, dict) and isinstance(data.get("domain_payload"), dict):
+            domain_payload.update(data["domain_payload"])
+        for extra_key in (
+            "canonical_entities",
+            "entities",
+            "citations",
+            "validation_plan",
+            "decision_card",
+            "expected_taxid",
+        ):
+            if isinstance(data, dict) and extra_key in data and data[extra_key] not in (None, "", [], {}):
+                domain_payload[extra_key] = data[extra_key]
+            elif extra_key in effective_tpl and effective_tpl[extra_key] not in (None, "", [], {}):
+                domain_payload.setdefault(extra_key, effective_tpl[extra_key])
         return Proposal(
             proposal_id=proposal_id,
             title=fields["title"],
@@ -1183,6 +1201,7 @@ class DeliberationSession:
             steps=steps,
             limiting_cases=fields["limiting_cases"],
             falsifiable_prediction=fields["falsifiable_prediction"],
+            domain_payload=domain_payload,
             verification=VerificationArtifact(
                 code=fields["sympy_code"],
                 cadabra_code=fields.get("cadabra_code", ""),
@@ -1297,11 +1316,20 @@ class DeliberationSession:
             num = 7.5
         return round(min(10.0, max(1.0, num)), 2)
 
+    def _plugin_json_schema(self, key: str, default: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a domain-overridable JSON schema from the active DomainPlugin."""
+        hook = getattr(self.plugin, "json_schemas", None)
+        if callable(hook):
+            schemas = hook()
+            if isinstance(schemas, Mapping) and isinstance(schemas.get(key), dict):
+                return schemas[key]
+        return default
+
     def _block_fields(self, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
         """Resolve delimited-block field names from the active DomainPlugin with a safe fallback."""
         getter = getattr(self.plugin, "block_fields", None)
         plugin_map = getter() if callable(getter) else {}
-        fields = plugin_map.get(key)
+        fields = plugin_map.get(key) if isinstance(plugin_map, Mapping) else None
         if fields:
             return tuple(fields)
         return default
@@ -1324,13 +1352,22 @@ class DeliberationSession:
         include_step_latex_blocks: bool | None = None,
     ) -> LLMCallResult:
         """Invoke an agent with optional multi-turn Compute Lab scratchpad (REPL) execution."""
+        if json_schema is PROPOSAL_JSON_SCHEMA:
+            json_schema = self._plugin_json_schema("proposal", PROPOSAL_JSON_SCHEMA)
+        if scratchpad_json_schema is PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA:
+            scratchpad_json_schema = self._plugin_json_schema(
+                "proposal_with_scratchpad", PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA
+            )
         if block_fields is None:
             if schema_name == "vpi_lemma_proof":
                 effective_blocks: Sequence[str] | None = self._block_fields(
                     "lemma_proof", LEMMA_PROOF_BLOCK_FIELDS
                 )
                 effective_step_blocks = False
-            elif json_schema in (PROPOSAL_JSON_SCHEMA, PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA):
+            elif schema_name == "vpi_proposal" or json_schema in (
+                PROPOSAL_JSON_SCHEMA,
+                PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
+            ):
                 effective_blocks = (*self._block_fields("proposal", PROPOSAL_BLOCK_FIELDS), "code")
                 effective_step_blocks = True
             else:
@@ -1339,7 +1376,7 @@ class DeliberationSession:
         else:
             effective_blocks = block_fields
             effective_step_blocks = (
-                bool(include_step_latex_blocks)
+                include_step_latex_blocks
                 if include_step_latex_blocks is not None
                 else ("core_ansatz_latex" in block_fields)
             )
@@ -1420,7 +1457,9 @@ class DeliberationSession:
                 f"Compute scratchpad turn {turn + 1}/{self.max_scratchpad_turns}",
                 note or f"Running exploratory SymPy/SciPy/mpmath computation (turn {turn + 1}).",
             )
-            chk = await run_compute_step_async(code)
+            compute_runner_hook = getattr(self.plugin, "compute_step_runner", None)
+            compute_runner = compute_runner_hook() if callable(compute_runner_hook) else None
+            chk = await run_compute_step_async(code, runner=compute_runner)
             step = ScratchpadStepResult(
                 turn=turn + 1,
                 note=note,
@@ -1641,6 +1680,8 @@ class DeliberationSession:
         timeout_seconds: float | None = None,
         repair_attempts: int = 0,
         patched_by: str | None = None,
+        *,
+        proposal: Proposal | None = None,
     ) -> VerificationArtifact:
         """Dispatch verification through the active DomainPlugin, preserving circuit-breaker semantics."""
         eff_timeout = (
@@ -1665,6 +1706,20 @@ class DeliberationSession:
                 runner=orch_pkg.run_verification_suite,
             )
         elif callable(verify_fn):
+            extra_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(verify_fn)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if accepts_var_kw or "proposal" in sig.parameters:
+                    extra_kwargs["proposal"] = proposal
+                if accepts_var_kw or "session_id" in sig.parameters:
+                    extra_kwargs["session_id"] = self.session_id
+                if accepts_var_kw or "phase" in sig.parameters:
+                    extra_kwargs["phase"] = self.phase.value
+            except (TypeError, ValueError):
+                pass
             artifact = await verify_fn(
                 sympy_code,
                 cadabra_code=cadabra_code,
@@ -1672,6 +1727,7 @@ class DeliberationSession:
                 timeout_seconds=eff_timeout,
                 repair_attempts=repair_attempts,
                 patched_by=patched_by,
+                **extra_kwargs,
             )
         else:
             artifact = VerificationArtifact(
@@ -2035,7 +2091,7 @@ class DeliberationSession:
         speech: str = "",
     ) -> None:
         agent = self.agents[agent_id]
-        zone_str = zone.value if isinstance(zone, ZoneId) else str(zone)
+        zone_str = zone.value if isinstance(zone, ZoneId) else zone
         manifest_zones = {z.zone_id for z in self.plugin.manifest.zones}
         if manifest_zones and zone_str not in manifest_zones:
             zone_str = agent.profile.home_zone

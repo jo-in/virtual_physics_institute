@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.mark.static
 def test_dockerfile_is_multistage_nonroot_frozen_with_healthcheck() -> None:
-    df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    df = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert df.count("FROM ") >= 2
     assert "uv.lock" in df
     assert "--frozen" in df
@@ -23,7 +23,7 @@ def test_dockerfile_is_multistage_nonroot_frozen_with_healthcheck() -> None:
 
 @pytest.mark.static
 def test_compose_deployment_docs_and_ci_workflow_present() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "postgres:16" in compose
     assert "VPI_API_TOKEN" in compose
     assert "Dockerfile.sandbox" in compose
@@ -41,7 +41,7 @@ def test_compose_deployment_docs_and_ci_workflow_present() -> None:
 
 @pytest.mark.static
 def test_secrets_come_from_dotenv_not_from_defaults_in_compose() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "vpi_change_me" not in compose
     assert "${POSTGRES_PASSWORD:?" in compose  # compose refuses to start without it
     for secret in (
@@ -104,7 +104,7 @@ def test_nginx_forwards_host_with_port_and_https_scheme_only_from_the_tls_server
 
 @pytest.mark.static
 def test_compose_publishes_tls_on_loopback_by_default_and_forces_secure_cookies() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "VPI_COOKIE_SECURE: ${VPI_COOKIE_SECURE:-true}" in compose
     assert '"${VPI_BIND_ADDR:-127.0.0.1}:${VPI_HTTPS_PORT:-443}:8443"' in compose
     assert '"${VPI_BIND_ADDR:-127.0.0.1}:${VPI_HTTP_PORT:-80}:8080"' in compose
@@ -123,7 +123,7 @@ def test_deployment_guide_documents_tls_setup() -> None:
 
 def _compose_service(name: str) -> str:
     """Return the text of one top-level service block of docker-compose.yml."""
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     block = compose.split(f"\n  {name}:\n", 1)[1]
     return block.split("\n\n  ", 1)[0].split("\nnetworks:", 1)[0]
 
@@ -151,13 +151,13 @@ def test_nginx_runs_unprivileged_with_limits_and_no_version_banner() -> None:
 
 @pytest.mark.static
 def test_forwarded_headers_are_trusted_only_from_the_nginx_address() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert (
         "VPI_FORWARDED_ALLOW_IPS: ${VPI_FORWARDED_ALLOW_IPS:-${VPI_NGINX_IP:-172.28.0.10}}" in compose
     )
     assert "ipv4_address: ${VPI_NGINX_IP:-172.28.0.10}" in compose
     assert "subnet: ${VPI_NET_SUBNET:-172.28.0.0/24}" in compose
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     for private_range in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
         assert private_range not in dockerfile and private_range not in compose
     # The one remaining 0.0.0.0 bind is documented and never published.
@@ -167,7 +167,7 @@ def test_forwarded_headers_are_trusted_only_from_the_nginx_address() -> None:
 
 @pytest.mark.static
 def test_cost_and_rate_limit_settings_are_wired_and_documented() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     guide = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
     example = (ROOT / ".env.example").read_text(encoding="utf-8")
     for name in (
@@ -179,3 +179,48 @@ def test_cost_and_rate_limit_settings_are_wired_and_documented() -> None:
     ):
         assert f"{name}: ${{{name}:-}}" in compose, f"{name} must reach the app container"
         assert name in guide and name in example
+
+
+@pytest.mark.static
+def test_vibe_compose_override_is_hardened_and_targets_vibe_sandbox() -> None:
+    override = (ROOT / "docker" / "docker-compose.vibe.yml").read_text(encoding="utf-8")
+    vibe_dockerfile = (ROOT / "docker" / "Dockerfile.vibe-sandbox").read_text(encoding="utf-8")
+
+    assert "ASC_DOMAIN: vibe" in override
+    assert "ASC_SANDBOX_PLUGIN: vibe" in override
+    assert "dockerfile: docker/Dockerfile.vibe-sandbox" in override
+    assert "target: vibe-sandbox" in override
+    assert "FROM ${BASE_IMAGE} AS vibe-sandbox" in vibe_dockerfile
+    assert "image: vibe-sandbox:latest" in override
+    assert "agentic_science_core.app:create_app --factory" in override
+    assert '["CMD", "python", "-m", "agentic_science_sandbox", "--healthcheck"]' in override
+    assert "VPI_SANDBOX_AUTH_TOKEN_FILE: /run/secrets/sandbox_token" in override
+    assert "dockerfile: docker/Dockerfile.sandbox-base" in override
+
+
+@pytest.mark.static
+def test_vibe_k8s_sandbox_manifest_matches_hardening_invariants() -> None:
+    manifest = (ROOT / "deploy" / "k8s" / "vibe-sandbox.yaml").read_text(encoding="utf-8")
+
+    assert "namespace: vibe" in manifest
+    assert "name: vibe-sandbox" in manifest
+    assert "image: vibe-sandbox:latest" in manifest
+    assert 'value: "vibe"' in manifest
+    assert "runAsNonRoot: true" in manifest
+    assert "runAsUser: 65532" in manifest
+    assert "readOnlyRootFilesystem: true" in manifest
+    assert "allowPrivilegeEscalation: false" in manifest
+    assert "type: RuntimeDefault" in manifest
+    assert "automountServiceAccountToken: false" in manifest
+    assert "enableServiceLinks: false" in manifest
+    assert "terminationGracePeriodSeconds: 195" in manifest
+    assert "ephemeral-storage:" in manifest
+    assert "VPI_SANDBOX_TLS_CERT_FILE" in manifest
+    assert "VPI_SANDBOX_TLS_KEY_FILE" in manifest
+    assert "agentic_science_sandbox" in manifest
+    assert "--liveness" in manifest and "--readiness" in manifest
+    assert "kind: NetworkPolicy" in manifest
+    assert "values: [vibe-app, vibe-worker]" in manifest
+    assert "egress: []" in manifest
+    assert "kind: PodDisruptionBudget" in manifest
+    assert "minAvailable: 1" in manifest

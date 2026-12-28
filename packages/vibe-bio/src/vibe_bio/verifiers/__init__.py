@@ -1,0 +1,39 @@
+"""3-Pillar Bio-Verification Suite for VIBE (compute + sensitivity, KB + RDKit SMILES/PAINS, rigor + contradictions)."""
+
+from .bio_kb_verifier import (
+    extract_canonical_entities_from_text,
+    parse_point_mutation,
+    validate_smiles_with_rdkit,
+    verify_entities_against_kb,
+)
+from .bio_rigor_gate import (
+    ContradictionFinding,
+    ContradictionReport,
+    detect_literature_contradictions,
+    verify_rigor_and_safety,
+)
+from .sensitivity import (
+    ParameterPerturbationResult,
+    SensitivityReport,
+    analyze_parameter_sensitivity_async,
+    extract_scalar_parameters,
+    sensitivity_report_to_check,
+)
+from .suite import run_bio_verification_suite_async
+
+__all__ = [
+    "ContradictionFinding",
+    "ContradictionReport",
+    "ParameterPerturbationResult",
+    "SensitivityReport",
+    "analyze_parameter_sensitivity_async",
+    "detect_literature_contradictions",
+    "extract_canonical_entities_from_text",
+    "extract_scalar_parameters",
+    "parse_point_mutation",
+    "run_bio_verification_suite_async",
+    "sensitivity_report_to_check",
+    "validate_smiles_with_rdkit",
+    "verify_entities_against_kb",
+    "verify_rigor_and_safety",
+]

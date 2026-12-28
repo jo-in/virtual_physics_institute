@@ -2,7 +2,7 @@
 
 ## 1. Quick Start (Docker Compose + PostgreSQL 16)
 
-All secrets live in a `.env` file next to `docker-compose.yml`; compose reads it automatically. It is gitignored and excluded from the Docker build context (`.dockerignore`), so it never enters an image.
+All secrets live in a `.env` file at the repository root; pass `--env-file .env -f docker/docker-compose.yml` to Compose. It is gitignored and excluded from the Docker build context (`.dockerignore`), so it never enters an image.
 
 ```bash
 cp .env.example .env && chmod 600 .env
@@ -17,7 +17,7 @@ openssl rand -hex 32 > secrets/sandbox_token && chmod 640 secrets/sandbox_token
 # On Linux hosts, give GID 65532 read access so both vpi-app and vpi-sandbox can read the secret:
 # sudo chgrp 65532 secrets secrets/sandbox_token
 # Start PostgreSQL + vpi-sandbox + app + nginx
-docker compose up -d --build
+docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 ```
 
 `docker compose` refuses to start while `POSTGRES_PASSWORD` is empty. Real environment variables always override `.env`; use `ASC_ENV_FILE` / `VPI_ENV_FILE` to load a different file, or `ASC_DISABLE_DOTENV=1` / `VPI_DISABLE_DOTENV=1` to disable loading. Every `VPI_*` variable in this guide also accepts a canonical `ASC_*` equivalent (which takes precedence over `VPI_*`).
@@ -160,5 +160,5 @@ See [`KUBERNETES.md`](KUBERNETES.md) for reference manifests and the constraints
 
 - Install all workspace packages locally with `uv sync --all-packages --extra dev`.
 - Set `ASC_DOMAIN=physics` (or `vibe` / `chemistry`) for the API server (`asc-server` / `vpi-server`) and `ASC_SANDBOX_PLUGIN=physics` for the remote verifier sandbox (`asc-sandbox`).
-- **Docker Compose (`Dockerfile.sandbox`):** Self-contained multi-stage UBI9 build installing the `sandbox` dependency group (`agentic-science-sandbox` + `sympy`/`numpy`/`scipy`/`mpmath`) and `packages/vpi-physics` with `--no-deps` so `httpx`, `fastapi`, `python-dotenv`, and `agentic_science_core` stay absent.
-- **Layered OCI Releases (`docker/Dockerfile.sandbox-base` + `packages/*/Dockerfile.sandbox`):** Build the minimal base image from `docker/Dockerfile.sandbox-base` (`asc-sandbox-base`, installing only `agentic-science-sandbox`), then layer domain verifiers in `packages/{vpi-physics,vibe-bio,vci-chemistry}/Dockerfile.sandbox` (`FROM asc-sandbox-base:latest`, installing domain compute libraries + `--no-deps` plugin package with build-time checks verifying `httpx`, `fastapi`, `python-dotenv`, and `agentic_science_core` are absent).
+- **Docker Compose (`docker/Dockerfile.sandbox`):** Self-contained multi-stage UBI9 build installing the `sandbox` dependency group (`agentic-science-sandbox` + `sympy`/`numpy`/`scipy`/`mpmath`) and `packages/vpi-physics` with `--no-deps` so `httpx`, `fastapi`, `python-dotenv`, and `agentic_science_core` stay absent.
+- **Layered OCI Releases (`docker/Dockerfile.sandbox-base` + `docker/Dockerfile.{vpi,vibe,vci}-sandbox`):** Build the minimal base image from `docker/Dockerfile.sandbox-base` (`asc-sandbox-base`, installing only `agentic-science-sandbox`), then layer domain verifiers in `docker/Dockerfile.{vpi,vibe,vci}-sandbox` (`FROM asc-sandbox-base:latest`, installing domain compute libraries + `--no-deps` plugin package with build-time checks verifying `httpx`, `fastapi`, `python-dotenv`, and `agentic_science_core` are absent).

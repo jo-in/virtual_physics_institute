@@ -392,7 +392,7 @@ class RubricVote(BaseModel):
 
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "benchmark": "benchmark-sim",
-    "gemini": "gemini-2.5-pro",
+    "gemini": "gemini-3.8-flash",
     "anthropic": "claude-sonnet-5-6",
     "openai": "gpt-4o",
     "deepseek": "deepseek-reasoner",

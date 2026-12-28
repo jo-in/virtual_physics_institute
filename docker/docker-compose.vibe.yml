@@ -1,0 +1,60 @@
+# Docker Compose override for deploying VIBE (Virtual Institute of Bio Engineering)
+# alongside the hardened zero-egress vibe-sandbox container.
+#
+# Quick Start (run from the repo root):
+#   1. Build the shared minimal sandbox base image once:
+#        docker build -f docker/Dockerfile.sandbox-base -t asc-sandbox-base:latest .
+#      (or: docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.vibe.yml --profile build-base build asc-sandbox-base)
+#   2. Start VIBE (nginx + vibe-app + vibe-sandbox + postgres):
+#        docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.vibe.yml up --build
+#
+# All hardened base settings (read_only, cap_drop: [ALL], no-new-privileges, internal-only
+# vpi_sandbox_net, fixed nginx proxy IP, secret mounts, resource limits) are inherited from
+# docker/docker-compose.yml.
+
+services:
+  asc-sandbox-base:
+    profiles:
+      - build-base
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.sandbox-base
+    image: ${ASC_SANDBOX_BASE_IMAGE:-asc-sandbox-base:latest}
+
+  vpi-app:
+    # Boot agentic_science_core.app:create_app directly so ASC_DOMAIN=vibe never imports
+    # backend.app's physics compatibility shim while preserving nginx upstream routing
+    # (http://vpi-app:8090) and trusted proxy header enforcement.
+    command:
+      - sh
+      - -c
+      - exec uvicorn agentic_science_core.app:create_app --factory --host 0.0.0.0 --port 8090 --proxy-headers --forwarded-allow-ips "${VPI_FORWARDED_ALLOW_IPS:-127.0.0.1}"
+    environment:
+      ASC_DOMAIN: vibe
+      ASC_SANDBOX_PLUGIN: vibe
+      ASC_BIO_GATEWAY_NETWORK: ${ASC_BIO_GATEWAY_NETWORK:-1}
+      VPI_VERIFIER_MODE: ${VPI_VERIFIER_MODE:-remote}
+      VPI_VERIFIER_URL: ${VPI_VERIFIER_URL:-http://vpi-sandbox:8091}
+
+  vpi-sandbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.vibe-sandbox
+      target: vibe-sandbox
+      args:
+        BASE_IMAGE: ${ASC_SANDBOX_BASE_IMAGE:-asc-sandbox-base:latest}
+        INSTALL_WET_BIO_LIBS: ${INSTALL_WET_BIO_LIBS:-true}
+    image: vibe-sandbox:latest
+    environment:
+      ASC_SANDBOX_PLUGIN: vibe
+      ASC_ENV: production
+      VPI_ENV: production
+      VPI_ALLOW_INSECURE_VERIFIER_URL: "1"
+      VPI_SANDBOX_AUTH_TOKEN_FILE: /run/secrets/sandbox_token
+      VPI_SANDBOX_MAX_REQUESTS: "500"
+    healthcheck:
+      test: ["CMD", "python", "-m", "agentic_science_sandbox", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

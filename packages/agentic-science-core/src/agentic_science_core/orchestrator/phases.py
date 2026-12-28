@@ -201,7 +201,7 @@ async def run_phase0_spec_formalization(session: DeliberationSession) -> None:
                 ),
                 fallback_payload={},
                 allow_reserve=False,
-                json_schema=CONSTRAINT_SPEC_JSON_SCHEMA,
+                json_schema=session._plugin_json_schema("constraint_spec", CONSTRAINT_SPEC_JSON_SCHEMA),
                 schema_name="vpi_constraint_spec",
             )
             if spec_res.fallback_reason is None:
@@ -367,6 +367,8 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
         session._move_agent(aid, ZoneId.CHALKBOARD, "Formulating isolated ansatz", speech)
 
         track = track_map.get(aid, "")
+        domain_prompt_hook = getattr(session.plugin, "proposal_prompt_instructions", None)
+        domain_instructions = domain_prompt_hook() if callable(domain_prompt_hook) else ""
         user_prompt = build_phase1_proposal_prompt(
             session.problem,
             session.directives,
@@ -383,6 +385,7 @@ async def run_phase1_grounding_and_brainstorm(session: DeliberationSession) -> N
                 else ""
             ),
             literature_grounding=lit_block,
+            domain_instructions=domain_instructions,
         )
         call_res = await session._call_agent_with_scratchpad(
             agent_id=aid,
@@ -517,6 +520,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             None,
             prop.verification.repair_attempts,
             prop.verification.patched_by,
+            proposal=prop,
         )
         prop.verification = session.apply_verification_strength(result, prop.core_ansatz_latex)
         await session._apply_constraint_spec_check(prop)
@@ -583,7 +587,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         user_prompt=build_repair_patch_prompt(compressed, prop),
                         fallback_payload=live_fallback,
                         allow_reserve=False,
-                        json_schema=REPAIR_PATCH_JSON_SCHEMA,
+                        json_schema=session._plugin_json_schema("repair_patch", REPAIR_PATCH_JSON_SCHEMA),
                         schema_name="vpi_repair_patch",
                         block_fields=session._block_fields("repair", REPAIR_BLOCK_FIELDS),
                     )
@@ -623,6 +627,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         None,
                         prop.verification.repair_attempts + 1,
                         repair_agent.profile.name,
+                        proposal=prop,
                     )
                     prop.verification = session.apply_verification_strength(repaired, prop.core_ansatz_latex)
                     await session._apply_constraint_spec_check(prop)
@@ -715,6 +720,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                         None,
                         result.repair_attempts + 1,
                         scholar_profile.name,
+                        proposal=prop,
                     )
                     prop.verification = session.apply_verification_strength(repaired, prop.core_ansatz_latex)
                     await session._apply_constraint_spec_check(prop)
@@ -1723,19 +1729,20 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             )
             session._check_live_llm_breaker("Gen evolution bridge")
         else:
-            bridge_data = coerce_payload(
+            coerced_bridge = coerce_payload(
                 bridge_call.data,
                 BridgePayload,
                 bridge_fallback,
                 context=f"gen{session.generation}:scholar_bridge",
             )
-            session.agents[scholar_id].last_speech = str(bridge_data["bridge_idea"])
+            bridge_data = coerced_bridge
+            session.agents[scholar_id].last_speech = str(coerced_bridge["bridge_idea"])
             if scholar_live:
                 session._move_agent(
                     scholar_id,
                     ZoneId.CHALKBOARD,
                     f"Proposed Gen-{session.generation} bridge",
-                    str(bridge_data["bridge_idea"]),
+                    str(coerced_bridge["bridge_idea"]),
                 )
 
     theorist_live = session.llm.is_live_for_agent(theorist_id)
@@ -1880,8 +1887,26 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "so this appendix verifies the scenario reference derivation instead of the winner's own code."
         )
 
+    ref_proposal = (
+        winner
+        if appendix_subject == winner.proposal_id
+        else session._build_proposal_from_data(
+            proposal_id=str(g2_tpl.get("proposal_id") or "REF"),
+            author_id=str(g2_tpl.get("author_id") or winner.author_id),
+            author_name=str(g2_tpl.get("author_name") or winner.author_name),
+            is_scholar=bool(g2_tpl.get("is_wildcard_scholar", False)),
+            data=g2_tpl,
+            tpl=g2_tpl,
+        )
+    )
     final_verif = await session._run_verification(
-        final_code, final_cdb, final_lean, None, 0, None
+        final_code,
+        final_cdb,
+        final_lean,
+        None,
+        0,
+        None,
+        proposal=ref_proposal,
     )
     session.apply_verification_strength(
         final_verif,
@@ -2366,7 +2391,7 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
             ),
             fallback_payload={},
             allow_reserve=False,
-            json_schema=LEMMA_PLAN_JSON_SCHEMA,
+            json_schema=session._plugin_json_schema("lemma_plan", LEMMA_PLAN_JSON_SCHEMA),
             schema_name="vpi_lemma_plan",
         )
         if plan_res.fallback_reason is not None:
@@ -2421,8 +2446,10 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
             ),
             fallback_payload={},
             allow_reserve=False,
-            json_schema=LEMMA_PROOF_JSON_SCHEMA,
-            scratchpad_json_schema=LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
+            json_schema=session._plugin_json_schema("lemma_proof", LEMMA_PROOF_JSON_SCHEMA),
+            scratchpad_json_schema=session._plugin_json_schema(
+                "lemma_proof_with_scratchpad", LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA
+            ),
             schema_name="vpi_lemma_proof",
         )
         if prove_res.fallback_reason is not None or not isinstance(prove_res.data, dict):
@@ -2459,7 +2486,7 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
                 user_prompt=repair_prompt,
                 fallback_payload={},
                 allow_reserve=False,
-                json_schema=LEMMA_PROOF_JSON_SCHEMA,
+                json_schema=session._plugin_json_schema("lemma_proof", LEMMA_PROOF_JSON_SCHEMA),
                 schema_name="vpi_lemma_proof",
                 block_fields=session._block_fields("lemma_proof", LEMMA_PROOF_BLOCK_FIELDS),
             )

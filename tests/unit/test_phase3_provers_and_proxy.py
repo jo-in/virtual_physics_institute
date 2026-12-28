@@ -157,8 +157,8 @@ def test_cadabra_transpile_rejects_invalid_directive_identifiers(script: str) ->
 @pytest.mark.static
 def test_dockerfile_and_compose_configure_forwarded_allow_ips() -> None:
     root = Path(__file__).resolve().parents[2]
-    df = (root / "Dockerfile").read_text(encoding="utf-8")
-    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    df = (root / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    compose = (root / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     assert "--forwarded-allow-ips" in df
     assert "VPI_FORWARDED_ALLOW_IPS" in df
     assert "VPI_FORWARDED_ALLOW_IPS" in compose

@@ -1,0 +1,175 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibe-sandbox
+  namespace: vibe
+  labels:
+    app: vibe-sandbox
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vibe-sandbox
+  template:
+    metadata:
+      labels:
+        app: vibe-sandbox
+    spec:
+      terminationGracePeriodSeconds: 195
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # Kubernetes only: align UID/GID/fsGroup with the image user (65532).
+        # OpenShift (restricted-v2 SCC): delete runAsUser, runAsGroup, and fsGroup below
+        # so the cluster assigns namespace UID/GID automatically.
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandbox
+          image: vibe-sandbox:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: ASC_SANDBOX_PLUGIN
+              value: "vibe"
+            - name: ASC_ENV
+              value: "production"
+            - name: VPI_ENV
+              value: "production"
+            - name: VPI_SANDBOX_AUTH_TOKEN_FILE
+              value: "/var/run/vibe/sandbox/token"
+            - name: VPI_SANDBOX_MAX_REQUESTS
+              value: "500"
+            # TLS is enabled by default. Only remove TLS cert/key and set
+            # VPI_ALLOW_INSECURE_VERIFIER_URL="1" if an encrypted service mesh
+            # (Istio, Linkerd, or Cilium WireGuard mTLS) encrypts pod-to-pod traffic.
+            - name: VPI_SANDBOX_TLS_CERT_FILE
+              value: "/var/run/vibe/sandbox-tls/tls.crt"
+            - name: VPI_SANDBOX_TLS_KEY_FILE
+              value: "/var/run/vibe/sandbox-tls/tls.key"
+          ports:
+            - name: https
+              containerPort: 8091
+          resources:
+            requests:
+              cpu: "1.0"
+              memory: "1Gi"
+              ephemeral-storage: "128Mi"
+            limits:
+              cpu: "2.0"
+              memory: "3Gi"
+              ephemeral-storage: "512Mi"
+          volumeMounts:
+            - name: tmpfs
+              mountPath: /tmp
+            - name: sandbox-token
+              mountPath: /var/run/vibe/sandbox
+              readOnly: true
+            - name: sandbox-tls
+              mountPath: /var/run/vibe/sandbox-tls
+              readOnly: true
+          startupProbe:
+            exec:
+              command:
+                - python
+                - -m
+                - agentic_science_sandbox
+                - --liveness
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            failureThreshold: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -m
+                - agentic_science_sandbox
+                - --liveness
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -m
+                - agentic_science_sandbox
+                - --readiness
+            periodSeconds: 5
+            timeoutSeconds: 3
+      volumes:
+        - name: tmpfs
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
+        - name: sandbox-token
+          secret:
+            secretName: vibe-sandbox-token
+            defaultMode: 0440
+        - name: sandbox-tls
+          secret:
+            secretName: vibe-sandbox-tls
+            defaultMode: 0440
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibe-sandbox
+  namespace: vibe
+  labels:
+    app: vibe-sandbox
+spec:
+  type: ClusterIP
+  selector:
+    app: vibe-sandbox
+  ports:
+    - name: https
+      port: 8091
+      targetPort: 8091
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vibe-sandbox-netpol
+  namespace: vibe
+spec:
+  podSelector:
+    matchLabels:
+      app: vibe-sandbox
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [vibe-app, vibe-worker]
+      ports:
+        - protocol: TCP
+          port: 8091
+  egress: []
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vibe-sandbox
+  namespace: vibe
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: vibe-sandbox
