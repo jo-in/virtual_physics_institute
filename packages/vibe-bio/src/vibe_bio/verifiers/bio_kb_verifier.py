@@ -14,7 +14,7 @@ from vibe_bio.schemas import CanonicalBioEntity
 _POINT_MUTATION_RE = re.compile(r"^(?:[A-Za-z0-9_]+:)?([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY*])$")
 _SMILES_ALLOWED_RE = re.compile(r"^[A-Za-z0-9@+\-\[\]\(\)\\/=#$%.:*~]+$")
 _ENTITY_ACCESSION_RE = re.compile(
-    r"\b(UniProt|HGNC|NCBI_Tax|PDB|AlphaFold|AFDB|ChEMBL):([A-Za-z0-9][A-Za-z0-9_.\-]{1,28})\b",
+    r"\b(UniProt|HGNC|NCBI_Tax|PDB|AlphaFold|AFDB|ChEMBL):([A-Za-z0-9][A-Za-z0-9_.\-]{1,35})\b",
     re.IGNORECASE,
 )
 _REGISTRY_CANON: dict[str, tuple[str, str]] = {
@@ -188,18 +188,27 @@ async def verify_entities_against_kb(
 
         if entity.mutations and entity.registry.lower() in {"uniprot", "alphafold"}:
             sequence = str(record.get("sequence", ""))
+            raw_start = record.get("sequence_start")
+            seq_start = (
+                raw_start
+                if isinstance(raw_start, int) and not isinstance(raw_start, bool) and raw_start >= 1
+                else 1
+            )
+            seq_end = seq_start + len(sequence) - 1
             for mut in entity.mutations:
                 parsed = parse_point_mutation(mut)
                 if parsed is None:
                     errors.append(f"Malformed mutation '{mut}' on {entity.registry}:{entity.accession}.")
                     continue
                 ref_aa, pos, _alt_aa = parsed
-                if pos < 1 or pos > len(sequence):
+                idx = pos - seq_start
+                if idx < 0 or idx >= len(sequence):
                     errors.append(
-                        f"Mutation {mut} out of range for {entity.registry}:{entity.accession} (seq_len={len(sequence)})."
+                        f"Mutation {mut} out of range for {entity.registry}:{entity.accession} "
+                        f"(span={seq_start}..{seq_end}, seq_len={len(sequence)})."
                     )
                     continue
-                actual_aa = sequence[pos - 1]
+                actual_aa = sequence[idx]
                 if actual_aa != ref_aa:
                     errors.append(
                         f"Residue mismatch for {entity.registry}:{entity.accession} mutation {mut}: "

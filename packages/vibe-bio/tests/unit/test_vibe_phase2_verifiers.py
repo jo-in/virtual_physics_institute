@@ -76,6 +76,7 @@ def test_bio_gateway_allows_official_https_host() -> None:
 def test_normalize_alphafold_uniprot_id() -> None:
     assert normalize_alphafold_uniprot_id("P04637") == "P04637"
     assert normalize_alphafold_uniprot_id("af-p04637-f1") == "P04637"
+    assert normalize_alphafold_uniprot_id("AF-P04637-2-F1") == "P04637-2"
     assert normalize_alphafold_uniprot_id("AF-P01116-F1-model_v4") == "P01116"
     assert normalize_alphafold_uniprot_id("   ") == ""
 
@@ -136,12 +137,106 @@ async def test_bio_gateway_alphafold_offline_and_live_parsing(monkeypatch: pytes
 @pytest.mark.unit
 def test_extract_canonical_entities_recognizes_alphafold_and_afdb() -> None:
     extracted = extract_canonical_entities_from_text(
-        "Compare AlphaFold:P04637 with AFDB:AF-P01116-F1 and PDB:6OIM."
+        "Compare AlphaFold:P04637 with AFDB:AF-P01116-F1, AlphaFold:A0A024RBG1-2-F12-model_v4, and PDB:6OIM."
     )
     pairs = [(e.registry, e.accession) for e in extracted]
     assert ("AlphaFold", "P04637") in pairs
     assert ("AlphaFold", "AF-P01116-F1") in pairs
+    assert ("AlphaFold", "A0A024RBG1-2-F12-model_v4") in pairs
     assert ("PDB", "6OIM") in pairs
+
+
+@pytest.mark.unit
+async def test_bio_gateway_alphafold_fragments_and_defensive_coercion(monkeypatch: pytest.MonkeyPatch) -> None:
+    live_gw = BioGatewayClient(cache=BioGatewayCache(":memory:"), allow_network=True)
+    fetch_calls = 0
+
+    async def _fake_fetch_json(url: str, *, headers: dict[str, str] | None = None) -> dict[str, object]:
+        nonlocal fetch_calls
+        del headers
+        fetch_calls += 1
+        assert url == "https://alphafold.ebi.ac.uk/api/prediction/Q8WZ42"
+        return {
+            "data": [
+                {
+                    "entryId": "AF-Q8WZ42-F1",
+                    "uniprotAccession": "Q8WZ42",
+                    "uniprotSequence": "MTTQAPTFTQ",
+                    "uniprotStart": 1,
+                    "uniprotEnd": 10,
+                    "taxId": 9606,
+                    "globalMetricValue": 85.0,
+                    "fractionPlddtVeryLow": 0.05,
+                },
+                {
+                    "entryId": "AF-Q8WZ42-F2",
+                    "uniprotAccession": "Q8WZ42",
+                    "uniprotSequence": "MKACDEFGH",
+                    "uniprotStart": 201,
+                    "uniprotEnd": 209,
+                    "taxId": "9606",
+                    "globalMetricValue": "not-a-number",
+                    "fractionPlddtVeryLow": None,
+                    "latestVersion": True,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(live_gw, "_fetch_json_bounded", _fake_fetch_json)
+    f1 = await live_gw.get_alphafold_entry("Q8WZ42")
+    assert f1 is not None
+    assert f1["accession"] == "AF-Q8WZ42-F1"
+    assert f1["is_fragment"] is True
+
+    # Requesting F2 must NOT return cached F1, and must parse malformed numeric fields safely.
+    f2 = await live_gw.get_alphafold_entry("AF-Q8WZ42-F2")
+    assert f2 is not None
+    assert f2["accession"] == "AF-Q8WZ42-F2"
+    assert f2["sequence_start"] == 201
+    assert f2["global_plddt"] == 0.0
+    assert f2["latest_version"] == 0
+
+    # Cached F1 must still be returned for bare UniProt ID (F2 did not overwrite it).
+    f1_again = await live_gw.get_alphafold_entry("Q8WZ42")
+    assert f1_again is not None
+    assert f1_again["accession"] == "AF-Q8WZ42-F1"
+
+    # Nonexistent explicit fragment returns None rather than aliasing F1.
+    assert await live_gw.get_alphafold_entry("AF-Q8WZ42-F99") is None
+    assert fetch_calls == 3
+
+    # Fragment mutation check uses sequence_start=201 offset (pos 203 is 'A', pos 1 is out of range).
+    res_ok = await verify_entities_against_kb(
+        [
+            CanonicalBioEntity(
+                entity_type="protein",
+                symbol_or_name="Titin F2",
+                registry="AlphaFold",
+                accession="AF-Q8WZ42-F2",
+                mutations=["A203G"],
+            )
+        ],
+        live_gw,
+        expected_taxid=9606,
+    )
+    assert res_ok.status == "WARNING"  # fragment warning, no mutation error
+    assert "ref residue confirmed (A)" in res_ok.stdout
+
+    res_oob = await verify_entities_against_kb(
+        [
+            CanonicalBioEntity(
+                entity_type="protein",
+                symbol_or_name="Titin F2",
+                registry="AlphaFold",
+                accession="AF-Q8WZ42-F2",
+                mutations=["M1V"],
+            )
+        ],
+        live_gw,
+        expected_taxid=9606,
+    )
+    assert res_oob.status == "FAILED"
+    assert "span=201..209" in res_oob.stderr
 
 
 @pytest.mark.unit
@@ -194,6 +289,28 @@ def test_vibe_router_alphafold_lookup_endpoint() -> None:
 
     missing = client.get("/api/vibe/alphafold/P99999")
     assert missing.status_code == 404
+
+
+@pytest.mark.unit
+def test_vibe_router_alphafold_hides_raw_upstream_error_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _boom(self: BioGatewayClient, accession: str) -> dict[str, object] | None:
+        del self, accession
+        raise BioGatewayError("internal-dns-ip-10.0.0.5")
+
+    monkeypatch.setattr(BioGatewayClient, "get_alphafold_entry", _boom)
+    app = FastAPI()
+    app.include_router(
+        build_vibe_router(
+            get_store=lambda: None,
+            require_admin=lambda _p: None,
+            require_api_access=lambda: {"sub": "tester"},
+        )
+    )
+    client = TestClient(app)
+    resp = client.get("/api/vibe/alphafold/P04637")
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "AlphaFold DB lookup failed."
+    assert "10.0.0.5" not in resp.text
 
 
 @pytest.mark.unit

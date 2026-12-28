@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -10,14 +11,16 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as FastAPIPath
 
-from .bio_gateway import BioGatewayClient, BioGatewayError, build_ebna1_offline_fixtures
+from .bio_gateway import BioGatewayCache, BioGatewayClient, BioGatewayError, build_ebna1_offline_fixtures
 from .literature import extract_bio_reference_source
 from .sandbox_plugin import _probe_bio_compute
 from .scenarios import get_preset_scenarios
 from .verifiers.suite import _default_gateway_allow_network
 
+logger = logging.getLogger(__name__)
+
 PROJECT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
-AFDB_ACCESSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$"
+AFDB_ACCESSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,35}$"
 
 
 def build_vibe_router(
@@ -28,6 +31,8 @@ def build_vibe_router(
 ) -> APIRouter:
     """Create the VIBE-domain router with auth-protected bio diagnostics, scenarios, and reference extractions."""
     router = APIRouter(dependencies=[Depends(require_api_access)])
+    alphafold_cache = BioGatewayCache(":memory:")
+    alphafold_fixtures = build_ebna1_offline_fixtures()
 
     @router.get("/api/vibe/health")
     async def get_vibe_health() -> dict[str, Any]:
@@ -49,7 +54,8 @@ def build_vibe_router(
         accession: Annotated[str, FastAPIPath(pattern=AFDB_ACCESSION_PATTERN)],
     ) -> dict[str, Any]:
         gateway = BioGatewayClient(
-            offline_fixtures=build_ebna1_offline_fixtures(),
+            cache=alphafold_cache,
+            offline_fixtures=alphafold_fixtures,
             allow_network=_default_gateway_allow_network(),
         )
         try:
@@ -57,9 +63,11 @@ def build_vibe_router(
         except httpx.HTTPStatusError as exc:
             if exc.response is not None and exc.response.status_code == 404:
                 raise HTTPException(status_code=404, detail=f"AlphaFold DB entry not found for {accession!r}.") from exc
+            logger.warning("AlphaFold DB upstream HTTP status error for %r: %s", accession, exc)
             raise HTTPException(status_code=502, detail="AlphaFold DB upstream request failed.") from exc
         except (BioGatewayError, httpx.HTTPError) as exc:
-            raise HTTPException(status_code=502, detail=f"AlphaFold DB lookup failed: {exc}") from exc
+            logger.warning("AlphaFold DB lookup failed for %r: %s", accession, exc)
+            raise HTTPException(status_code=502, detail="AlphaFold DB lookup failed.") from exc
         if entry is None:
             raise HTTPException(status_code=404, detail=f"AlphaFold DB entry not found for {accession!r}.")
         return {"ok": True, "entry": entry}

@@ -26,18 +26,65 @@ ALLOWED_BIO_GATEWAY_HOSTS: frozenset[str] = frozenset(
 )
 MAX_RESPONSE_BYTES: int = 2_000_000
 DEFAULT_TIMEOUT_SECONDS: float = 15.0
-_AFDB_ENTRY_ID_RE = re.compile(r"^AF-([A-Za-z0-9]+)-F\d+(?:-model_v\d+)?$", re.IGNORECASE)
+_AFDB_ENTRY_ID_RE = re.compile(r"^AF-([A-Za-z0-9]+(?:-\d+)?)-F(\d+)(?:-model_v\d+)?$", re.IGNORECASE)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Coerce an upstream JSON value to int without raising on unexpected types."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        try:
+            return int(stripped)
+        except ValueError:
+            try:
+                return int(float(stripped))
+            except ValueError:
+                return default
+    return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Coerce an upstream JSON value to float without raising on unexpected types."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        try:
+            return float(stripped)
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_alphafold_accession(accession: str) -> tuple[str, str | None, int | None]:
+    """Parse an AFDB or UniProt accession into (uniprot_id, canonical_entry_id, fragment_num)."""
+    cleaned = accession.strip()
+    if not cleaned:
+        return "", None, None
+    match = _AFDB_ENTRY_ID_RE.match(cleaned)
+    if match is not None:
+        uniprot_id = match.group(1).upper()
+        frag_num = int(match.group(2))
+        return uniprot_id, f"AF-{uniprot_id}-F{frag_num}", frag_num
+    return cleaned.upper(), None, None
 
 
 def normalize_alphafold_uniprot_id(accession: str) -> str:
-    """Normalize either a raw UniProt ID ('P04637') or AFDB entry ID ('AF-P04637-F1') to a UniProt ID."""
-    cleaned = accession.strip()
-    if not cleaned:
-        return ""
-    match = _AFDB_ENTRY_ID_RE.match(cleaned)
-    if match is not None:
-        return match.group(1).upper()
-    return cleaned.upper()
+    """Normalize either a raw UniProt ID ('P04637') or AFDB entry ID ('AF-P04637-2-F1') to a UniProt ID."""
+    uniprot_id, _, _ = _parse_alphafold_accession(accession)
+    return uniprot_id
 
 
 class BioGatewayError(RuntimeError):
@@ -217,10 +264,14 @@ class BioGatewayClient:
         raw_acc = accession.strip()
         if not raw_acc:
             return None
-        uniprot_id = normalize_alphafold_uniprot_id(raw_acc)
+        uniprot_id, canonical_entry_id, fragment_num = _parse_alphafold_accession(raw_acc)
         if not uniprot_id:
             return None
-        local = self._lookup_local("alphafold", raw_acc) or self._lookup_local("alphafold", uniprot_id)
+        local = self._lookup_local("alphafold", raw_acc)
+        if local is None and canonical_entry_id is not None:
+            local = self._lookup_local("alphafold", canonical_entry_id)
+        if local is None and (fragment_num is None or fragment_num == 1):
+            local = self._lookup_local("alphafold", uniprot_id)
         if local is not None:
             return local
         if not self._allow_network:
@@ -233,33 +284,47 @@ class BioGatewayClient:
         if not entries:
             return None
 
-        chosen: dict[str, Any] | None = next(
-            (e for e in entries if str(e.get("uniprotAccession", "")).upper() == uniprot_id),
-            None,
-        )
-        is_isoform_fallback = False
-        if chosen is None:
-            chosen = max(
-                entries,
-                key=lambda e: int(e.get("uniprotEnd") or e.get("sequenceEnd") or 0),
+        chosen: dict[str, Any] | None = None
+        if canonical_entry_id is not None:
+            chosen = next(
+                (e for e in entries if str(e.get("entryId", "")).upper() == canonical_entry_id),
+                None,
             )
-            is_isoform_fallback = True
+            if chosen is None:
+                return None
+        else:
+            exact_matches = [e for e in entries if str(e.get("uniprotAccession", "")).upper() == uniprot_id]
+            if exact_matches:
+                chosen = next(
+                    (e for e in exact_matches if str(e.get("entryId", "")).upper().endswith("-F1")),
+                    exact_matches[0],
+                )
+            else:
+                chosen = max(
+                    entries,
+                    key=lambda e: _safe_int(e.get("uniprotEnd") or e.get("sequenceEnd"), 0),
+                )
+
+        chosen_uniprot = str(chosen.get("uniprotAccession", "")).strip()
+        is_isoform_fallback = bool(chosen_uniprot) and chosen_uniprot.upper() != uniprot_id
 
         max_seq_len = max(
-            (int(e.get("uniprotEnd") or e.get("sequenceEnd") or 0) for e in entries),
+            (_safe_int(e.get("uniprotEnd") or e.get("sequenceEnd"), 0) for e in entries),
             default=0,
         )
         sequence = str(chosen.get("uniprotSequence", ""))
-        seq_end = int(chosen.get("uniprotEnd") or chosen.get("sequenceEnd") or len(sequence))
-        seq_start = int(chosen.get("uniprotStart") or chosen.get("sequenceStart") or (1 if sequence else 0))
-        raw_taxid = chosen.get("taxId")
-        taxid = int(raw_taxid) if isinstance(raw_taxid, (int, float)) else (int(raw_taxid) if isinstance(raw_taxid, str) and raw_taxid.isdigit() else 0)
-        raw_ver = chosen.get("latestVersion")
-        latest_version = int(raw_ver) if isinstance(raw_ver, (int, float)) else 0
+        seq_end = _safe_int(chosen.get("uniprotEnd") or chosen.get("sequenceEnd"), len(sequence))
+        seq_start = _safe_int(
+            chosen.get("uniprotStart") or chosen.get("sequenceStart"),
+            1 if sequence else 0,
+        )
+        taxid = _safe_int(chosen.get("taxId"), 0)
+        latest_version = _safe_int(chosen.get("latestVersion"), 0)
+        entry_id = str(chosen.get("entryId") or canonical_entry_id or f"AF-{uniprot_id}-F1")
 
         entry = {
-            "accession": str(chosen.get("entryId", f"AF-{uniprot_id}-F1")),
-            "uniprot_accession": str(chosen.get("uniprotAccession", uniprot_id)),
+            "accession": entry_id,
+            "uniprot_accession": chosen_uniprot or uniprot_id,
             "entry_name": str(chosen.get("uniprotId", "")),
             "gene": str(chosen.get("gene", "")),
             "organism": str(chosen.get("organismScientificName", "")),
@@ -267,20 +332,22 @@ class BioGatewayClient:
             "sequence": sequence,
             "sequence_start": seq_start,
             "sequence_end": seq_end,
-            "global_plddt": float(chosen.get("globalMetricValue") or 0.0),
-            "fraction_plddt_very_low": float(chosen.get("fractionPlddtVeryLow") or 0.0),
-            "fraction_plddt_low": float(chosen.get("fractionPlddtLow") or 0.0),
-            "fraction_plddt_confident": float(chosen.get("fractionPlddtConfident") or 0.0),
-            "fraction_plddt_very_high": float(chosen.get("fractionPlddtVeryHigh") or 0.0),
+            "global_plddt": _safe_float(chosen.get("globalMetricValue"), 0.0),
+            "fraction_plddt_very_low": _safe_float(chosen.get("fractionPlddtVeryLow"), 0.0),
+            "fraction_plddt_low": _safe_float(chosen.get("fractionPlddtLow"), 0.0),
+            "fraction_plddt_confident": _safe_float(chosen.get("fractionPlddtConfident"), 0.0),
+            "fraction_plddt_very_high": _safe_float(chosen.get("fractionPlddtVeryHigh"), 0.0),
             "latest_version": latest_version,
             "cif_url": str(chosen.get("cifUrl", "")),
             "pae_doc_url": str(chosen.get("paeDocUrl", "")),
             "is_isoform_fallback": is_isoform_fallback,
-            "is_fragment": max_seq_len > 2700,
+            "is_fragment": max_seq_len > 2700 or len(entries) > 1,
             "is_fixture": False,
         }
-        self._cache.set("alphafold", uniprot_id, entry)
-        if raw_acc.lower() != uniprot_id.lower():
+        self._cache.set("alphafold", entry_id, entry)
+        if fragment_num is None or fragment_num == 1:
+            self._cache.set("alphafold", uniprot_id, entry)
+        if raw_acc.lower() not in {entry_id.lower(), uniprot_id.lower()}:
             self._cache.set("alphafold", raw_acc, entry)
         return entry
 
