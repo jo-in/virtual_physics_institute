@@ -2,13 +2,11 @@
 
 A self-contained multi-agent virtual world for frontier theoretical & observational physics deliberation across **Quantum Chromodynamics / Lattice Gauge Theory** (`qcd_k_string`), **Quantum Gravity / Black Hole Thermodynamics** (`black_hole_page_curve`), **Cosmology / Non-Perturbative QCD Vacuum Dark Energy** (`qcd_vacuum_dark_energy`), two pre-seeded **Live LLM Only** Tier 2 exact-solution starter benchmarks (`qcd_beta_2loop_caswell`, `holographic_rt_interval_cft2`, problem + qualitative constraints only with no bundled solutions), and custom research projects.
 
-> **Important Note on Deployment Scope:** Virtual Physics Institute is intended for **local (single-user) workstation use** today, and is suitable for a **trusted internal team** only. It is **not designed or hardened for public multi-tenant SaaS deployment** unless the open production and security items tracked in [`docs/CODE_REVIEW_CHECKLIST.md`](docs/CODE_REVIEW_CHECKLIST.md) are resolved first. 
-
 ## Key Features
 
 1. **Customizable Role-Based Epistemic Roster & Projects:**
    - Default 6-agent roster: **Theory Chair** (*Formal Theorist* — Chalkboard Hall), **Compute Lead** (*Computational & Lattice Specialist* — Compute Lab), **Observational Lead** (*Phenomenologist & Observationalist* — arXiv Library), **Chief Referee** (*Adversarial Referee* — Seminar Podium), **Geometry Fellow ★** (*PhD Scholar, Quantum Info & Geometry* — Scholars' Commons), and **Emergence Fellow ★** (*PhD Scholar, Emergent & Non-Perturbative* — Scholars' Commons).
-   - Admins can manage custom researchers (`/api/researchers`, role assignments, soft delete, restore defaults) and top-level research **Projects** (`/api/projects`, `PATCH /api/projects/{project_id}`) with a persisted default search strategy.
+   - The researcher roster (adding custom specialists, assigning roles, deactivating members, or restoring defaults) and top-level research **Projects** (with persisted default search strategies) can be managed directly from the UI.
 2. **6-Phase Deliberation (Phase 0–5) + Pluggable Search Strategies & Branch Forking:**
    - Multi-generation 6-phase loop (optional Phase 0 `spec_formalization` for frozen physics constraint specs, followed by `grounding_and_brainstorm`, `formalize_and_verify`, `adversarial_debate`, `referee_gate_and_vote`, `synthesize_and_publish`) with four configurable search modes: **UCT MCTS** (`mcts`, default), **Verifier-Guided Beam Search** (`beam_search`, configurable `beam_width`), **Sequential Halving** (`sequential_halving`, successive elimination across escalating fidelity rounds), and **Linear Multi-Gen** (`standard`), plus checkpoint snapshots, manual branch forking, and live Chair directives.
 3. **Strict Per-Agent Call Quotas (`BudgetGuard`) & USD Ceilings:**
@@ -49,6 +47,20 @@ uv sync --all-packages                   # creates .venv with all workspace pack
 Then open `http://127.0.0.1:8090` in your browser. The default benchmark LLM engine needs no API keys. When running via `asc-server` with multiple domain plugins installed, set `ASC_DOMAIN=physics` (or `vibe` / `chemistry`); for the remote verifier sandbox (`asc-sandbox`), set `ASC_SANDBOX_PLUGIN=physics`. For a production-style stack (PostgreSQL, nginx with TLS, and the isolated `vpi-sandbox` service) see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 **Configuration and secrets** are read from a `.env` file in the project root (copy `.env.example`, `chmod 600 .env`). The file is gitignored and loaded at startup by `agentic_science_core/__init__.py` (re-exported via `backend/__init__.py`); variables already set in the real environment always win. Set `ASC_ENV_FILE` / `VPI_ENV_FILE` to load another file or `ASC_DISABLE_DOTENV=1` / `VPI_DISABLE_DOTENV=1` to skip loading (the test suite does). Every `VPI_*` variable below also accepts a canonical `ASC_*` name (which takes precedence). Note that setting `VPI_API_TOKEN`, `VPI_API_TOKENS` or OIDC turns off the loopback-only development mode, so the UI will ask you to sign in.
+
+### Optional Native Provers (Lean 4 / PhysLean & Cadabra2)
+
+Out of the box (`uv sync --all-packages` and the default `sympy` target in [`docker/docker-compose.yml`](docker/docker-compose.yml)), **neither Lean 4 (including bare `lean4-native`) nor Cadabra2 is installed**. Until those native toolchains are present, [`lean4_prover.py`](packages/vpi-physics/src/vpi_physics/verifiers/lean4_prover.py) falls back to `lean4-equational-kernel` (a SymPy symbolic identity check, explicitly labelled as *not* a formal Lean proof) and [`cadabra_prover.py`](packages/vpi-physics/src/vpi_physics/verifiers/cadabra_prover.py) falls back to `cadabra2-sympy-tensor-bridge`.
+
+- **Local host install:** Run [`scripts/setup_native_provers.sh`](scripts/setup_native_provers.sh) to install `elan` (Lean 4), initialize a PhysLean/Mathlib Lake workspace, and install (or print package-manager instructions for) Cadabra2:
+  ```bash
+  ./scripts/setup_native_provers.sh
+  export PHYSLEAN_PROJECT_DIR="$HOME/.cache/virtual_physics_institute/physlean_ws"
+  .venv/bin/vpi-server
+  ```
+  - **Lean 4 modes:** If `lean` is on `PATH` or in `~/.elan/bin` without `PHYSLEAN_PROJECT_DIR`, VPI automatically runs bare `lean4-native` and strips `import Mathlib`/`import PhysLean` lines (so proofs using Mathlib/PhysLean tactics or `ℝ` require a Lake workspace). Setting `PHYSLEAN_PROJECT_DIR` upgrades to `lean4-lake-physlean` (`lake env lean`).
+  - **Cadabra2:** Once `cadabra2` (or `cadabra2python`) is on `PATH` (via Homebrew on macOS, `apt`/`dnf` on Linux, or [cadabra.science](https://cadabra.science/download.html)), VPI automatically upgrades to `cadabra2-native`.
+- **Docker sandbox (`vpi-sandbox`):** Build the `full` stage of [`docker/Dockerfile.sandbox`](docker/Dockerfile.sandbox) or [`docker/Dockerfile.vpi-sandbox`](docker/Dockerfile.vpi-sandbox) with `--target full --build-arg INSTALL_LEAN4=1 --build-arg ELAN_SHA256=<sha256>` and/or `--build-arg INSTALL_CADABRA2=1`; see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for full flags and isolation notes.
 
 ## Security & Runtime Configuration
 
@@ -142,3 +154,24 @@ For standalone opt-in **dollar-consuming** live comparisons against `baseline_bu
   --tier hard --arms baseline_single,baseline_retry,vpi_mcts,vpi_phase0_compute_heavy \
   --max-usd-per-run 1.00 --output-dir eval_out/
 ```
+
+## Security, Licensing & Responsible Use
+
+### Security Warning
+
+Virtual Physics Institute executes LLM-generated verification code (SymPy, SciPy, Cadabra2, Lean 4, and domain verifier scripts). While local development mode (`VPI_VERIFIER_MODE=subprocess`) applies AST filtering, Python audit hooks, and resource limits, **a local subprocess is not a hard VM or kernel isolation boundary**:
+
+- For any shared, untrusted, or production deployment, **always** run verification in the isolated, zero-egress, non-root sandbox container (`VPI_VERIFIER_MODE=remote` with `vpi-sandbox` / `vibe-sandbox`).
+- Never expose unauthenticated loopback development mode to a network, and carefully protect sensitive data, `.env` files, and LLM or database credentials.
+- **Deployment Scope:** Intended for local (single-user) workstation use or a trusted internal team; it is **not** designed or hardened for public multi-tenant SaaS deployment.
+
+### Licensing & Third-Party Components
+
+- **Repository License:** This repository and its workspace packages are licensed under the **MIT License**.
+- **Integrated Tools, Provers & Databases:** Optional provers, libraries, models, and external scientific databases integrated with VPI/VIBE carry their own licenses and terms of use—some of which are copyleft or restrict commercial use (for example: **Cadabra2** is GPL-3.0, **ChEMBL** is CC BY-SA 3.0, **UniProt** is CC BY 4.0, **arXiv** papers carry author-selected licenses, and third-party LLM APIs have their own Terms of Service). Review each component's license carefully before commercial or redistribution use.
+
+### AI Disclosure & Responsible Use
+
+- **AI Disclosure in Publications:** Any manuscripts, preprints, reports, or derivations produced with or assisted by this software should **clearly and prominently disclose the use of AI**, including the models/providers used and the verification provenance (`SPEC_VERIFIED` vs. `Script Passed` / `UNCONFIRMED_CONSENSUS`). All outputs must be independently verified by qualified human researchers before publication or laboratory execution.
+- **Responsible AI Use:** Users are expected to adhere to **Responsible AI** principles and all applicable biosecurity, chemical safety, and dual-use regulations, including never bypassing the built-in fail-closed `SafetyPolicyGate` / `BiosafetyPolicyGate`.
+
