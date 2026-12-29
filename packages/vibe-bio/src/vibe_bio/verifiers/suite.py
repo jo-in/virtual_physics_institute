@@ -35,7 +35,11 @@ from vibe_bio.safety import BiosafetyPolicyGate
 from vibe_bio.sandbox_plugin import run_bio_compute
 from vibe_bio.schemas import CanonicalBioEntity, ExperimentalValidationPlan
 
-from .bio_kb_verifier import verify_entities_against_kb
+from .bio_kb_verifier import (
+    verify_entities_against_kb,
+    verify_expression_context_against_kb,
+    verify_pathway_edges_against_kb,
+)
 from .bio_rigor_gate import verify_rigor_and_safety
 from .sensitivity import analyze_parameter_sensitivity_async, sensitivity_report_to_check
 
@@ -198,6 +202,37 @@ async def run_bio_verification_suite_async(
     checks.append(p2)
     if p2.status == "WARNING":
         warnings.append(p2.stderr or "KB verification returned warning.")
+
+    if isinstance(payload, Mapping):
+        src_payload = payload.get("domain_payload") if isinstance(payload.get("domain_payload"), Mapping) else payload
+        expr_ctx = src_payload.get("expression_context") if isinstance(src_payload, Mapping) else None
+        if isinstance(expr_ctx, Mapping) and isinstance(expr_ctx.get("genes"), (list, tuple)):
+            expr_chk = await verify_expression_context_against_kb(
+                [str(g) for g in expr_ctx["genes"]],
+                gw,
+                tissue_uberon_id=str(expr_ctx.get("tissue_uberon_id", "")),
+                cell_type_cl_id=str(expr_ctx.get("cell_type_cl_id", "")),
+            )
+            checks.append(expr_chk)
+            if expr_chk.status == "WARNING":
+                warnings.append(expr_chk.stderr or "Expression context check returned warning.")
+
+        raw_edges = src_payload.get("pathway_edges") if isinstance(src_payload, Mapping) else None
+        if isinstance(raw_edges, (list, tuple)):
+            parsed_edges = [
+                (str(e[0]), str(e[1]))
+                for e in raw_edges
+                if isinstance(e, (list, tuple)) and len(e) == 2
+            ]
+            if parsed_edges:
+                edge_chk = await verify_pathway_edges_against_kb(
+                    parsed_edges,
+                    gw,
+                    species_taxid=expected_taxid or 9606,
+                )
+                checks.append(edge_chk)
+                if edge_chk.status == "WARNING":
+                    warnings.append(edge_chk.stderr or "Pathway edge check returned warning.")
 
     p3 = await verify_rigor_and_safety(
         session_id=session_id,

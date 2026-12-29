@@ -129,9 +129,14 @@ async def test_bio_gateway_alphafold_offline_and_live_parsing(monkeypatch: pytes
     assert parsed["is_isoform_fallback"] is True
     assert parsed["is_fragment"] is True
     assert parsed["is_fixture"] is False
+    assert parsed["kb_provenance"] == "LIVE_KB"
     # Second call served from SQLite cache without invoking network again
     cached = await live_gw.get_alphafold_entry("P11532")
-    assert cached == parsed
+    assert cached is not None
+    assert cached["kb_provenance"] == "CACHED_KB"
+    assert {k: v for k, v in cached.items() if k != "kb_provenance"} == {
+        k: v for k, v in parsed.items() if k != "kb_provenance"
+    }
 
 
 @pytest.mark.unit
