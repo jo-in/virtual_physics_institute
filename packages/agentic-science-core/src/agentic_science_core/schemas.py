@@ -563,7 +563,20 @@ class DualFormatReport(BaseModel):
                 f"user-written or user-approved {spec_label} verified this derivation.\n"
             )
         if self.final_verification_caveat:
-            appendix_blocks.append(f"> **Caveat:** {self.final_verification_caveat}\n")
+            rendered_caveat = self.final_verification_caveat
+            # Avoid printing the same Referee Sign-Off Caveats twice back-to-back in combined Markdown.
+            marker = "### Referee Sign-Off Caveats"
+            if marker in self.technical_paper_markdown:
+                tail = self.technical_paper_markdown.split(marker, 1)[1]
+                for line in tail.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("- "):
+                        bullet = stripped[2:].strip()
+                        if bullet and bullet in rendered_caveat:
+                            rendered_caveat = rendered_caveat.replace(bullet, "").strip()
+                rendered_caveat = " ".join(rendered_caveat.split())
+            if rendered_caveat:
+                appendix_blocks.append(f"> **Caveat:** {rendered_caveat}\n")
         if self.final_verification.verification_warnings:
             warn_list = "; ".join(self.final_verification.verification_warnings)
             appendix_blocks.append(f"> **Verification Warnings:** {warn_list}\n")

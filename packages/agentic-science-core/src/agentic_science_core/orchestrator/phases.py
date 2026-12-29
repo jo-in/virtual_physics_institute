@@ -2172,7 +2172,10 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                 f"Winning Proposal: {winner.model_dump_json()}\n"
                 f"Verified Script Stdout:\n{final_verif.stdout[:1200]}\n"
                 "Ensure every intermediate expression and final coefficient matches the verified script. "
-                "Do not leave any scratchwork, backtracking, or self-corrections in the paper.\n"
+                "Do not leave any scratchwork, backtracking, or self-corrections in the paper. "
+                "Do NOT re-type or duplicate the SymPy verification script inside Part II — reference "
+                "the Verification Appendix instead, which embeds the exact executed script verbatim. "
+                "Include a References section if you cite prior literature by author and year.\n"
                 "Return JSON: {title, technical_paper_markdown}"
             ),
             fallback_payload={
@@ -2210,7 +2213,24 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "theorist had no remaining budget."
         )
 
-    # Deterministic pre-publication lint gate for Part II (catches inline self-corrections & hygiene issues).
+    # Deterministic pre-publication lint gate for Part I & Part II (catches inline self-corrections & hygiene issues).
+    ste_lint_issues: list[ReportLintIssue] = lint_report_markdown(ste100_md)
+    if is_custom_live and has_blocking_lint_issues(ste_lint_issues):
+        session._emit(
+            "manuscript_lint_flagged",
+            {
+                "part": "part1",
+                "issue_count": len(ste_lint_issues),
+                "issues": [
+                    {"code": i.code, "message": i.message, "excerpt": i.excerpt}
+                    for i in ste_lint_issues[:6]
+                ],
+            },
+        )
+        caveat_parts.append(
+            "Pre-publication lint gate flagged unresolved working or inline self-corrections in Part I."
+        )
+
     paper_lint_issues: list[ReportLintIssue] = lint_report_markdown(tech_paper_md)
     if is_custom_live and has_blocking_lint_issues(paper_lint_issues):
         issue_lines = [f"[{i.code}] {i.message} Excerpt: {i.excerpt}" for i in paper_lint_issues[:6]]
@@ -2295,7 +2315,10 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "verified_script_code": final_code[:2000],
             "verified_script_stdout": final_verif.stdout[:1200],
             "manuscript_lint_issues": [
-                f"{i.code}: {i.excerpt}" for i in paper_lint_issues[:6]
+                f"[part1:{i.code}] {i.excerpt}" for i in ste_lint_issues[:4]
+            ]
+            + [
+                f"[part2:{i.code}] {i.excerpt}" for i in paper_lint_issues[:6]
             ],
             "unresolved_critiques": [
                 {

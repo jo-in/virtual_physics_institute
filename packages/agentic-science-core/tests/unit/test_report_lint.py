@@ -24,11 +24,16 @@ from agentic_science_core.orchestrator.report_lint import (
 from agentic_science_core.orchestrator.session import DeliberationSession
 from agentic_science_core.schemas import (
     DerivationStep,
+    DualFormatReport,
     LLMConfig,
     Proposal,
     VerificationArtifact,
 )
 from vpi_physics.plugin import PhysicsDomainPlugin
+from vpi_physics.verifiers.coupling import (
+    analyze_verification_strength,
+    detect_hardcoded_intermediates,
+)
 
 
 @pytest.mark.unit
@@ -244,3 +249,85 @@ async def test_phase5_lint_gate_rewrites_dirty_manuscript_and_sanitizes_caveats(
     assert "import sympy as sp" in signoff_prompt_captured["verified_script_code"]
     assert "Clean derivation" in signoff_prompt_captured["technical_paper_excerpt"]
     assert signoff_prompt_captured["manuscript_lint_issues"] == []
+
+
+@pytest.mark.unit
+def test_lint_flags_bare_latex_and_orphan_citations() -> None:
+    dirty = (
+        "Valid for |g|, |h| \\ll 1, matching Bender and Wu (1969).\n"
+        "Proper math $|g|, |h| \\ll 1$ should not trigger.\n"
+    )
+    issues = lint_report_markdown(dirty)
+    codes = {i.code for i in issues}
+    assert "bare_latex_command" in codes
+    assert "orphan_citation" in codes
+    # Adding a References section clears orphan_citation
+    with_refs = dirty + "\n## References\n- Bender & Wu (1969), Phys. Rev. 184, 1231.\n"
+    codes_with_refs = {i.code for i in lint_report_markdown(with_refs)}
+    assert "orphan_citation" not in codes_with_refs
+    assert "bare_latex_command" in codes_with_refs
+
+
+@pytest.mark.unit
+def test_detect_hardcoded_intermediates_distinguishes_tautology_from_first_principles() -> None:
+    hardcoded_script = (
+        "import sympy as sp\n"
+        "g, h = sp.symbols('g h', real=True)\n"
+        "vev_x4 = sp.Rational(3, 4)\n"
+        "vev_x6 = sp.Rational(15, 8)\n"
+        "m2_x4 = 3 * sp.sqrt(2) / 2\n"
+        "m4_x4 = sp.sqrt(6) / 2\n"
+        "RESULT_EXPR = sp.Rational(1, 2) + g * vev_x4 + h * vev_x6\n"
+        "assert RESULT_EXPR.subs({g: 0, h: 0}) == sp.Rational(1, 2)\n"
+    )
+    is_hc, count = detect_hardcoded_intermediates(hardcoded_script)
+    assert is_hc is True
+    assert count >= 4
+    strength = analyze_verification_strength(hardcoded_script, r"E_0 = \frac{1}{2} + \frac{3}{4}g")
+    assert any("hardcoded numeric/rational intermediates" in w for w in strength.warnings)
+
+    first_principles_script = (
+        "import sympy as sp\n"
+        "g, h = sp.symbols('g h', real=True)\n"
+        "N = 8\n"
+        "a = sp.zeros(N, N)\n"
+        "for n in range(1, N):\n"
+        "    a[n - 1, n] = sp.sqrt(n)\n"
+        "x = (a + a.T) / sp.sqrt(2)\n"
+        "x4 = x**4\n"
+        "RESULT_EXPR = sp.Rational(1, 2) + g * x4[0, 0]\n"
+        "assert RESULT_EXPR.subs({g: 0, h: 0}) == sp.Rational(1, 2)\n"
+    )
+    is_hc_fp, _ = detect_hardcoded_intermediates(first_principles_script)
+    assert is_hc_fp is False
+    strength_fp = analyze_verification_strength(
+        first_principles_script, r"E_0 = \frac{1}{2} + \frac{3}{4}g"
+    )
+    assert not any("hardcoded numeric/rational intermediates" in w for w in strength_fp.warnings)
+
+
+@pytest.mark.unit
+def test_combined_markdown_deduplicates_referee_caveats() -> None:
+    cav = "Perturbation series is asymptotic."
+    report = DualFormatReport(
+        title="Oscillator",
+        winning_proposal_id="P1",
+        contributors=["Dr. Emmy Noether"],
+        generations_completed=1,
+        total_llm_calls_used=10,
+        ste100_plain_english_markdown="# Summary\nClean.",
+        technical_paper_markdown=f"# Paper\nBody.\n\n### Referee Sign-Off Caveats\n- {cav}\n",
+        final_verification=VerificationArtifact(
+            code="assert True", status="VERIFIED", trust_level="SELF_VERIFIED"
+        ),
+        final_verification_caveat=cav,
+    )
+    md = report.to_combined_markdown()
+    assert md.count(cav) == 1
+    assert "> **Caveat:**" not in md
+    # Non-referee execution caveat is still shown while referee caveat is deduplicated
+    report.final_verification_caveat = f"Part I fallback used. {cav}"
+    md2 = report.to_combined_markdown()
+    assert md2.count(cav) == 1
+    assert "> **Caveat:** Part I fallback used." in md2
+

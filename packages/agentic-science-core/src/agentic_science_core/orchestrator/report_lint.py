@@ -60,6 +60,21 @@ _MATH_BLOCK_RE = re.compile(
 )
 
 
+# Bare LaTeX math commands leaked outside $...$ / $$...$$ / \[...\] / \begin{...} blocks.
+_BARE_LATEX_CMD_RE = re.compile(
+    r"\\(?:ll|gg|approx|simeq|equiv|neq|leq|geq|times|cdot|frac|sqrt|langle|rangle|hbar|infty|pm|mp)\b"
+)
+
+# In-text author-year citation (e.g. "Bender and Wu (1969)", "Einstein (1905)").
+_AUTHOR_YEAR_CITATION_RE = re.compile(
+    r"\b([A-Z][a-z]{2,}(?:\s+(?:and|&)\s+[A-Z][a-z]+|\s+et\s+al\.)?)\s*\((1[89]\d{2}|20[0-2]\d)\)"
+)
+_REFERENCES_HEADING_RE = re.compile(
+    r"^#{1,6}\s*(?:\d+\.?\s*)?(?:References|Bibliography|Works\s+Cited)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _strip_code(text: str) -> str:
     """Remove fenced and inline code blocks from Markdown text."""
     stripped = _FENCED_CODE_RE.sub(" ", text)
@@ -128,6 +143,34 @@ def lint_report_markdown(markdown: str) -> list[ReportLintIssue]:
         )
         if len(issues) >= 20:
             break
+
+    # 4. Bare LaTeX math commands outside math delimiters
+    for match in _BARE_LATEX_CMD_RE.finditer(plain_prose):
+        issues.append(
+            ReportLintIssue(
+                code="bare_latex_command",
+                message=f"Bare LaTeX command '{match.group(0)}' found outside math delimiters.",
+                excerpt=_excerpt_around(plain_prose, match.start(), match.end()),
+            )
+        )
+        if len(issues) >= 25:
+            break
+
+    # 5. In-text Author (YYYY) citations without a References/Bibliography section
+    if not _REFERENCES_HEADING_RE.search(markdown):
+        for match in _AUTHOR_YEAR_CITATION_RE.finditer(plain_prose):
+            issues.append(
+                ReportLintIssue(
+                    code="orphan_citation",
+                    message=(
+                        f"In-text citation '{match.group(1)} ({match.group(2)})' has no "
+                        "matching References/Bibliography section."
+                    ),
+                    excerpt=_excerpt_around(plain_prose, match.start(), match.end()),
+                )
+            )
+            if len(issues) >= 30:
+                break
 
     return issues
 
