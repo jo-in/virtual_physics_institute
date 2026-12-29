@@ -315,8 +315,9 @@ class VibeDomainPlugin:
             "- Populate `canonical_entities` with verified registry entries (UniProt, HGNC, NCBI_Tax, PDB, AlphaFold, PubChem, ChEMBL).\n"
             "- Populate `citations` with real PMID/DOI strings (e.g. 'PMID:...').\n"
             "- Populate `validation_plan` with assay_type, model_system, perturbation, positive_control, "
-            "negative_control, dominant_confounder, disambiguating_control, quantitative_readout, "
-            "falsification_criterion, and abort_threshold."
+            "negative_control, dominant_confounder, distinct disambiguating_control, quantitative_readout, "
+            "falsification_criterion, numeric abort_threshold, target_step_id (when a MechanismDAG is active), "
+            "planned_sample_size, target_effect_size, and executable power_analysis_code."
         )
 
     def block_fields(self) -> Mapping[str, tuple[str, ...]]:

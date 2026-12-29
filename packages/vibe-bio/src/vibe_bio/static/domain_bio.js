@@ -236,6 +236,24 @@ function applyVibeLaunchConsoleLabels() {
   setCheckboxLabelText("skip-ste100-toggle", "Skip Part I (DBTL Decision Card) summary to save calls");
 }
 
+let _round2ListenerAttached = false;
+
+function attachRound2ActionListener() {
+  if (typeof document === "undefined" || _round2ListenerAttached) return;
+  _round2ListenerAttached = true;
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target.closest('[data-action="launch-round2"]') : null;
+    if (!target) return;
+    const priorSessionId = target.getAttribute("data-prior-session-id") || "";
+    document.dispatchEvent(
+      new CustomEvent("vibe:launch-round2", {
+        bubbles: true,
+        detail: { priorSessionId },
+      }),
+    );
+  });
+}
+
 export function initDomainModule(manifest) {
   state.domainModule = {
     domainId: DOMAIN_ID,
@@ -254,4 +272,5 @@ export function initDomainModule(manifest) {
   };
   applyBrandIconAndFavicon();
   applyVibeLaunchConsoleLabels();
+  attachRound2ActionListener();
 }

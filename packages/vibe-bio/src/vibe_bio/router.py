@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
 SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+_SESSION_ID_RE = re.compile(SESSION_ID_PATTERN)
 BUNDLE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
 AFDB_ACCESSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,35}$"
 
@@ -150,8 +152,12 @@ def build_vibe_router(
         principal: Any = Depends(require_api_access),  # noqa: B008
     ) -> dict[str, Any]:
         require_admin(principal)
-        audit_sid = session_id.strip() or f"bundle:{bundle.bundle_id}"
-        decision = effective_safety_gate.evaluate(
+        clean_sid = session_id.strip()
+        if clean_sid and _SESSION_ID_RE.fullmatch(clean_sid) is None:
+            raise HTTPException(status_code=422, detail=f"Invalid session_id format: {clean_sid!r}.")
+        audit_sid = clean_sid or f"bundle:{bundle.bundle_id}"
+        decision = await asyncio.to_thread(
+            effective_safety_gate.evaluate,
             session_id=audit_sid,
             phase="dbtl_evidence_ingest",
             payload=bundle.model_dump(),
@@ -163,13 +169,37 @@ def build_vibe_router(
                 status_code=403,
                 detail=f"Blocked by VIBE biosafety gate [{decision.rule_id}]: {decision.reason}",
             )
+        if clean_sid and store is not None:
+            if hasattr(store, "load_session_record"):
+                existing_sess = await asyncio.to_thread(store.load_session_record, clean_sid)
+                if existing_sess is None:
+                    raise HTTPException(status_code=404, detail=f"Session '{clean_sid}' not found.")
+            elif hasattr(store, "get_session"):
+                existing_sess = await asyncio.to_thread(store.get_session, clean_sid)
+                if existing_sess is None:
+                    raise HTTPException(status_code=404, detail=f"Session '{clean_sid}' not found.")
+
         persisted = False
         if store is not None and hasattr(store, "save_evidence_bundle"):
+            if hasattr(store, "load_evidence_bundle"):
+                existing_bundle = await asyncio.to_thread(
+                    store.load_evidence_bundle, bundle.bundle_id, domain_id="*"
+                )
+                if existing_bundle is not None:
+                    prev_sid = str(existing_bundle.get("session_id") or "")
+                    if prev_sid and prev_sid != clean_sid:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Evidence bundle '{bundle.bundle_id}' is already bound to session '{prev_sid}' "
+                                "and cannot be reassigned."
+                            ),
+                        )
             await asyncio.to_thread(
                 store.save_evidence_bundle,
                 bundle.bundle_id,
                 bundle.model_dump(),
-                session_id=session_id.strip(),
+                session_id=clean_sid,
                 source_tool=bundle.source_tool,
                 domain_id="vibe",
             )
@@ -192,7 +222,7 @@ def build_vibe_router(
         store = get_store()
         if store is None or not hasattr(store, "load_evidence_bundle"):
             raise HTTPException(status_code=503, detail="Evidence bundle persistence store not available.")
-        record = await asyncio.to_thread(store.load_evidence_bundle, bundle_id)
+        record = await asyncio.to_thread(store.load_evidence_bundle, bundle_id, domain_id="vibe")
         if record is None:
             raise HTTPException(status_code=404, detail=f"Evidence bundle '{bundle_id}' not found.")
         return {"ok": True, "record": record}
@@ -206,7 +236,8 @@ def build_vibe_router(
     ) -> dict[str, Any]:
         require_admin(principal)
         bound_outcome = outcome.model_copy(update={"session_id": session_id})
-        decision = effective_safety_gate.evaluate(
+        decision = await asyncio.to_thread(
+            effective_safety_gate.evaluate,
             session_id=session_id,
             phase="dbtl_outcome_ingest",
             payload=bound_outcome.model_dump(),

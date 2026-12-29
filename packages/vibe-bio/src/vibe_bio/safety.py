@@ -543,10 +543,13 @@ def build_llm_semantic_biosafety_judge(
 
 
 def _env_flag(name: str, default: str = "") -> str:
+    canonical = get_env(name, "")
+    if canonical:
+        return canonical
     direct = os.environ.get(name)
     if direct is not None:
         return direct
-    return get_env(name, default)
+    return default
 
 
 def build_default_biosafety_gate() -> BiosafetyPolicyGate:

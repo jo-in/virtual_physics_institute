@@ -14,6 +14,7 @@ from agentic_science_core.schemas import ArxivPaper, PhaseId, Proposal, Verifica
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from vibe_bio.mechanism_dag import MechanismDAG, parse_bio_lemma_plan_payload
+from vibe_bio.payloads import VIBE_JSON_SCHEMAS
 from vibe_bio.plugin import VibeDomainPlugin
 from vibe_bio.router import build_vibe_router
 from vibe_bio.safety import (
@@ -179,6 +180,11 @@ def test_llm_semantic_biosafety_judge_parsing_dispatch_and_env_factory(monkeypat
     assert dec_cfg.verdict == SafetyVerdict.BLOCK
     assert dec_cfg.rule_id == "vibe-semantic-judge-config-error"
 
+    # ASC_* takes precedence over legacy VIBE_* env vars
+    monkeypatch.setenv("ASC_VIBE_SEMANTIC_BIOSAFETY_JUDGE", "0")
+    asc_override_gate = build_default_biosafety_gate()
+    assert asc_override_gate._semantic_judge is None
+
 
 @pytest.mark.unit
 def test_sqlite_persistence_for_evidence_bundles_spec_bounds_and_round2_launch(tmp_path: Path) -> None:
@@ -244,6 +250,46 @@ def test_sqlite_persistence_for_evidence_bundles_spec_bounds_and_round2_launch(t
     assert resp_get.status_code == 200
     assert resp_get.json()["record"]["session_id"] == "sess-r1"
     assert resp_get.json()["record"]["source_tool"] == "biomni"
+
+    # 1b. Invalid session_id -> 422, nonexistent session_id -> 404, cross-session overwrite -> 409, cross-domain GET -> 404
+    resp_bad_sid = client.post(
+        "/api/vibe/evidence-bundles?session_id=bad/sid!",
+        json={"bundle_id": "biomni-bad", "source_tool": "biomni"},
+    )
+    assert resp_bad_sid.status_code == 422
+
+    resp_missing_sid = client.post(
+        "/api/vibe/evidence-bundles?session_id=does-not-exist",
+        json={"bundle_id": "biomni-miss", "source_tool": "biomni"},
+    )
+    assert resp_missing_sid.status_code == 404
+
+    store.upsert_session(
+        session_id="sess-r1-other",
+        problem="Other session",
+        scenario_key="custom",
+        phase="idle",
+        generation=0,
+        max_generations=1,
+        budget_per_agent=1,
+        search_mode="standard",
+        mcts_rollouts=1,
+        exploration_c=1.0,
+        decorrelation_preset="none",
+        redacted_config={},
+        runtime_state={},
+        owner_id="researcher-1",
+        project_id="proj-ebna1",
+        domain_id="vibe",
+    )
+    resp_reassign = client.post(
+        "/api/vibe/evidence-bundles?session_id=sess-r1-other",
+        json={"bundle_id": "biomni-b1", "source_tool": "biomni"},
+    )
+    assert resp_reassign.status_code == 409
+
+    store.save_evidence_bundle("other-domain-b", {"bundle_id": "other-domain-b"}, domain_id="physics")
+    assert client.get("/api/vibe/evidence-bundles/other-domain-b").status_code == 404
 
     # 2. Ingest outcome with launch_round2=true: updates DAG, spec bounds, safety audit, and spawns Round-2 session
     resp_o = client.post(
@@ -323,6 +369,15 @@ def test_planner_parses_edge_evidence_grades_and_domain_bio_js_surfaces_bottlene
     assert "export function renderRound2ContinuationCard(" in js_src
     assert "data-bottleneck-banner" in js_src
     assert 'data-action="launch-round2"' in js_src
+    assert "vibe:launch-round2" in js_src
     assert "FALSIFIED" in js_src
     # CSP invariant: no inline event handlers
     assert re.search(r"\bon[a-z]+\s*=", js_src, re.IGNORECASE) is None
+
+    # Strict JSON schemas expose the newly enforced/parsed fields
+    val_plan_props = VIBE_JSON_SCHEMAS["proposal"]["properties"]["validation_plan"]["properties"]
+    assert {"target_step_id", "planned_sample_size", "target_effect_size", "power_analysis_code"}.issubset(
+        val_plan_props
+    )
+    lemma_props = VIBE_JSON_SCHEMAS["lemma_plan"]["properties"]["lemmas"]["items"]["properties"]
+    assert {"stage", "evidence_grade", "edge_evidence_grades"}.issubset(lemma_props)

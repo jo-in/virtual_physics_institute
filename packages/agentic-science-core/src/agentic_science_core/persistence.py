@@ -2147,18 +2147,32 @@ class PersistenceStore:
                 ),
             )
 
-    def load_evidence_bundle(self, bundle_id: str) -> dict[str, Any] | None:
-        """Load a persisted domain evidence bundle by `bundle_id`."""
-        sql = self._q(
-            """
-            SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
-            FROM vpi_evidence_bundles
-            WHERE bundle_id = ?
-            """
-        )
+    def load_evidence_bundle(
+        self, bundle_id: str, *, domain_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Load a persisted domain evidence bundle by `bundle_id`, scoped by `domain_id`."""
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        if eff_domain and eff_domain != "*":
+            sql = self._q(
+                """
+                SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+                FROM vpi_evidence_bundles
+                WHERE bundle_id = ? AND domain_id = ?
+                """
+            )
+            params: tuple[Any, ...] = (bundle_id, eff_domain)
+        else:
+            sql = self._q(
+                """
+                SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+                FROM vpi_evidence_bundles
+                WHERE bundle_id = ?
+                """
+            )
+            params = (bundle_id,)
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql, (bundle_id,))
+            cur.execute(sql, params)
             row = cur.fetchone()
         if row is None:
             return None
@@ -2171,33 +2185,35 @@ class PersistenceStore:
             "created_at": str(row[5]),
         }
 
-    def list_evidence_bundles(self, session_id: str = "", *, limit: int = 50) -> list[dict[str, Any]]:
-        """List persisted evidence bundles, optionally filtered by `session_id`."""
+    def list_evidence_bundles(
+        self, session_id: str = "", *, domain_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List persisted evidence bundles, optionally filtered by `session_id` and `domain_id`."""
         capped = max(1, min(200, int(limit)))
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        clauses: list[str] = []
+        params_list: list[Any] = []
         if session_id:
-            sql = self._q(
-                """
-                SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
-                FROM vpi_evidence_bundles
-                WHERE session_id = ?
-                ORDER BY created_at DESC, bundle_id ASC
-                LIMIT ?
-                """
-            )
-            params: tuple[Any, ...] = (session_id, capped)
-        else:
-            sql = self._q(
-                """
-                SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
-                FROM vpi_evidence_bundles
-                ORDER BY created_at DESC, bundle_id ASC
-                LIMIT ?
-                """
-            )
-            params = (capped,)
+            clauses.append("session_id = ?")
+            params_list.append(session_id)
+        if eff_domain and eff_domain != "*":
+            clauses.append("domain_id = ?")
+            params_list.append(eff_domain)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params_list.append(capped)
+        # Clauses are static column filters with parameterized values.
+        sql = self._q(
+            f"""
+            SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+            FROM vpi_evidence_bundles
+            {where_sql}
+            ORDER BY created_at DESC, bundle_id ASC
+            LIMIT ?
+            """  # nosec B608
+        )
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(sql, params)
+            cur.execute(sql, tuple(params_list))
             rows = cur.fetchall()
         return [
             {
@@ -2216,22 +2232,29 @@ class PersistenceStore:
         session_id: str,
         state_updates: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """Merge `state_updates` into a persisted session's `state_json` and return the updated state."""
-        record = self.load_session_record(session_id, domain_id="*")
-        if record is None:
-            return None
-        state = dict(record.get("state") or {})
-        state.update(state_updates)
-        now = datetime.now(UTC).isoformat()
-        sql = self._q(
+        """Atomically merge `state_updates` into a persisted session's `state_json`."""
+        select_tail = " FOR UPDATE" if self.backend == "postgresql" else ""
+        # Static SQL suffix (" FOR UPDATE" on PostgreSQL only).
+        select_sql = self._q(
+            f"SELECT state_json FROM vpi_sessions WHERE session_id = ?{select_tail}"  # nosec B608
+        )
+        update_sql = self._q(
             """
             UPDATE vpi_sessions
             SET state_json = ?, updated_at = ?
             WHERE session_id = ?
             """
         )
+        now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
-            conn.cursor().execute(sql, (json.dumps(state), now, session_id))
+            cur = conn.cursor()
+            cur.execute(select_sql, (session_id,))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            state = dict(json.loads(row[0]) or {})
+            state.update(state_updates)
+            cur.execute(update_sql, (json.dumps(state), now, session_id))
         return state
 
     def create_round2_session_record(
