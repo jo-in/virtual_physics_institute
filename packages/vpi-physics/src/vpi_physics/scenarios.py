@@ -79,10 +79,10 @@ def get_custom_problem_scaffold(problem: str) -> dict[str, Any]:
     Contains no canned QCD or Black Hole physics, equations, SymPy checks, or report prose.
     """
     proposer_slots = [
-        ("P1", "theorist", "Dr. Emmy Noether", False),
-        ("P2", "computational", "Dr. Lev Landau", False),
-        ("P3", "phenomenologist", "Dr. Vera Rubin", False),
-        ("P4", "scholar_1", "Maya Lin", True),
+        ("P1", "theorist", "Theory Chair", False),
+        ("P2", "computational", "Compute Lead", False),
+        ("P3", "phenomenologist", "Observational Lead", False),
+        ("P4", "scholar_1", "Geometry Fellow", True),
     ]
     proposals_gen1 = [
         {
@@ -110,7 +110,7 @@ def get_custom_problem_scaffold(problem: str) -> dict[str, Any]:
         "gen2_refined_proposal": {
             "proposal_id": "P1-G2",
             "author_id": "theorist",
-            "author_name": "Dr. Emmy Noether",
+            "author_name": "Theory Chair",
             "is_wildcard_scholar": False,
             "title": f"Refined Custom Framework: {problem[:72]}",
             "physical_regime": "Custom problem regime (awaiting live LLM formulation)",
@@ -141,7 +141,7 @@ def _qcd_k_string_blueprint(problem: str) -> dict[str, Any]:
             {
                 "proposal_id": "P1",
                 "author_id": "theorist",
-                "author_name": "Dr. Emmy Noether",
+                "author_name": "Theory Chair",
                 "is_wildcard_scholar": False,
                 "title": "Center-Symmetric Casimir-Sine Interpolating Flux-Tube Ansatz",
                 "physical_regime": "3+1D SU(N_c) pure Yang-Mills, N_c >= 3, N-ality k in {1..N_c-1}, large-N_c planar expansion",
@@ -221,7 +221,7 @@ theorem interpolating_center_symmetry (N k η : ℝ) (hN : N > 1) :
             {
                 "proposal_id": "P2",
                 "author_id": "computational",
-                "author_name": "Dr. Lev Landau",
+                "author_name": "Compute Lead",
                 "is_wildcard_scholar": False,
                 "title": "Truncated 1/Nc Pairwise Flux-Tube Binding Expansion",
                 "physical_regime": "3+1D SU(N_c) lattice flux-tube bound state model, fixed k << N_c",
@@ -261,7 +261,7 @@ print("VERIFIED:", f_k)
 """,
                 "repair_patch": {
                     "patched_by_id": "scholar_2",
-                    "patched_by_name": "Leo Alvarez",
+                    "patched_by_name": "Emergence Fellow",
                     "explanation": (
                         "Resuming all planar ladder exchanges shifts denominator N_c -> (N_c - 1), "
                         "converting k - k(k-1)/N_c into k(N_c - k)/(N_c - 1), which restores exact Z_{N_c} screening at k = N_c!"
@@ -291,7 +291,7 @@ theorem casimir_ladder_resummation (N k : ℝ) (hN : N > 1) :
             {
                 "proposal_id": "P3",
                 "author_id": "phenomenologist",
-                "author_name": "Dr. Vera Rubin",
+                "author_name": "Observational Lead",
                 "is_wildcard_scholar": False,
                 "title": "Empirical Concave Power-Law Lattice Fit",
                 "physical_regime": "Phenomenological fit to SU(4) and SU(6) intermediate-R Wilson loops (1 <= k <= N_c/2)",
@@ -335,7 +335,7 @@ theorem power_law_su4_conjugation : (4 - 1) ^ 3 = 1 ^ 3 := by
             {
                 "proposal_id": "P4",
                 "author_id": "scholar_1",
-                "author_name": "Maya Lin",
+                "author_name": "Geometry Fellow",
                 "is_wildcard_scholar": True,
                 "title": "Wildcard: Worldsheet Effective String Action with Universal Lüscher Term",
                 "physical_regime": "Long confining k-string worldsheet R >> sigma_k^{-1/2} in D = 4 spacetime dimensions",
@@ -394,7 +394,7 @@ fierz_chiral_check(-1);
         "critiques": [
             {
                 "reviewer_id": "referee",
-                "reviewer_name": "Dr. Wolfgang Pauli",
+                "reviewer_name": "Chief Referee",
                 "is_scholar_interjection": False,
                 "target_proposal_id": "P3",
                 "target_step_number": 2,
@@ -409,7 +409,7 @@ fierz_chiral_check(-1);
             },
             {
                 "reviewer_id": "referee",
-                "reviewer_name": "Dr. Wolfgang Pauli",
+                "reviewer_name": "Chief Referee",
                 "is_scholar_interjection": False,
                 "target_proposal_id": "P1",
                 "target_step_number": 2,
@@ -424,7 +424,7 @@ fierz_chiral_check(-1);
             },
             {
                 "reviewer_id": "scholar_1",
-                "reviewer_name": "Maya Lin",
+                "reviewer_name": "Geometry Fellow",
                 "is_scholar_interjection": True,
                 "target_proposal_id": "P1",
                 "target_step_number": 3,
@@ -434,14 +434,14 @@ fierz_chiral_check(-1);
                     "why intermediate-R lattice fits see O(1/N_c) Casimir terms while long-tube closed torelons approach O(1/N_c^2) Sine scaling."
                 ),
                 "suggested_fix_latex": r"V_k^{\mathrm{eff}}(R) = \sigma_1\left[(1-\eta(R))\frac{k(N_c-k)}{N_c-1} + \eta(R)\frac{\sin(\pi k/N_c)}{\sin(\pi/N_c)}\right]R - \frac{\pi}{12 R}",
-                "rebuttal": "Endorsed by Dr. Noether and Dr. Landau as the Generation 2 unified ansatz.",
+                "rebuttal": "Endorsed by Theory Chair and Compute Lead as the Generation 2 unified ansatz.",
                 "resolved": True,
             },
         ],
         "gen2_refined_proposal": {
             "proposal_id": "P1-G2",
             "author_id": "theorist",
-            "author_name": "Dr. Emmy Noether (with Maya Lin & Leo Alvarez)",
+            "author_name": "Theory Chair (with Geometry Fellow & Emergence Fellow)",
             "is_wildcard_scholar": False,
             "title": "Gen-2 Unified Scale-Dependent Casimir-Sine + Lüscher Confining Potential",
             "physical_regime": "3+1D SU(N_c) pure Yang-Mills across intermediate (Delta_G^{-1} > R) to asymptotic (R >> Delta_G^{-1}) separations",
@@ -536,10 +536,10 @@ We studied how to connect both models without breaking fundamental symmetry rule
 
 ### 2. What Competing Ideas We Tested
 The team tested four mathematical proposals across multiple verification cycles:
-* **Proposal P1 (Dr. Noether):** Combined the Casimir formula and the Sine formula with a crossover weight.
-* **Proposal P2 (Dr. Landau, patched by Leo Alvarez):** Used a pairwise tube-binding expansion. The first script failed screening at $k = N_c$. PhD scholar Leo Alvarez fixed the denominator to $N_c - 1$, which restored exact symmetry.
-* **Proposal P3 (Dr. Rubin):** Used a simple power-law curve $k^{1 - 1/N_c}$. Our automated math test proved that this formula breaks charge-conjugation symmetry, so the Referee disqualified it.
-* **Proposal P4 (Maya Lin, PhD Scholar):** Added the quantum string vibration energy $-\\pi / (12 R)$ at long distance $R$.
+* **Proposal P1 (Theory Chair):** Combined the Casimir formula and the Sine formula with a crossover weight.
+* **Proposal P2 (Compute Lead, patched by Emergence Fellow):** Used a pairwise tube-binding expansion. The first script failed screening at $k = N_c$. PhD scholar Emergence Fellow fixed the denominator to $N_c - 1$, which restored exact symmetry.
+* **Proposal P3 (Observational Lead):** Used a simple power-law curve $k^{1 - 1/N_c}$. Our automated math test proved that this formula breaks charge-conjugation symmetry, so the Referee disqualified it.
+* **Proposal P4 (Geometry Fellow, PhD Scholar):** Added the quantum string vibration energy $-\\pi / (12 R)$ at long distance $R$.
 
 ### 3. Why the Winning Solution Passed Verification
 In Generation 2, the team combined Proposal P1 and Proposal P4 into a single distance-dependent equation.
@@ -614,7 +614,7 @@ def _black_hole_blueprint(problem: str) -> dict[str, Any]:
             {
                 "proposal_id": "P1",
                 "author_id": "theorist",
-                "author_name": "Dr. Emmy Noether",
+                "author_name": "Theory Chair",
                 "is_wildcard_scholar": False,
                 "title": "Quantum Extremal Surface (QES) Generalized Entropy Saddle Competition",
                 "physical_regime": "Semiclassical 4D evaporating Schwarzschild black hole, G_N M^2 >> hbar c, natural units hbar = c = k_B = 1",
@@ -687,7 +687,7 @@ theorem schwarzschild_area_entropy_normalization (G M : ℝ) (hG : G > 0) :
             {
                 "proposal_id": "P2",
                 "author_id": "computational",
-                "author_name": "Dr. Lev Landau",
+                "author_name": "Compute Lead",
                 "is_wildcard_scholar": False,
                 "title": "Adiabatic Page-Time Crossover Differential Model",
                 "physical_regime": "Quasi-static 4D Hawking evaporation dM/dt = -kappa / (G_N^2 M^2)",
@@ -728,7 +728,7 @@ assert diff_at_page == 0, f"Saddle intersection error at guessed t_Page: {diff_a
 """,
                 "repair_patch": {
                     "patched_by_id": "scholar_2",
-                    "patched_by_name": "Leo Alvarez",
+                    "patched_by_name": "Emergence Fellow",
                     "explanation": (
                         "At S_BH = S_Hawk we have u = gamma/(1 + gamma), NOT 1/(1 + gamma). "
                         "Inverting (1 - t/t_evap)^{2/3} = gamma/(1 + gamma) yields t_Page/t_evap = 1 - (gamma/(1+gamma))^{3/2}!"
@@ -759,7 +759,7 @@ theorem page_saddle_intersection (S0 γ : ℝ) (hγ : γ > 0) (u : ℝ) (hu : u 
             {
                 "proposal_id": "P3",
                 "author_id": "phenomenologist",
-                "author_name": "Dr. Vera Rubin",
+                "author_name": "Observational Lead",
                 "is_wildcard_scholar": False,
                 "title": "Dimensionally Unnormalized Remnant Volume Cutoff Model",
                 "physical_regime": "Late-time Planckian remnant hypothesis without island wormholes",
@@ -788,7 +788,7 @@ assert sp.simplify(dim_area - dim_sbulk) == 0, f"FATAL dimensional mismatch: [Ar
             {
                 "proposal_id": "P4",
                 "author_id": "scholar_1",
-                "author_name": "Maya Lin",
+                "author_name": "Geometry Fellow",
                 "is_wildcard_scholar": True,
                 "title": "Wildcard: Replica Wormhole n -> 1 Renyi Saddle Analytic Continuation",
                 "physical_regime": "Euclidean gravitational path integral over n-sheeted replica manifolds M_n",
@@ -819,7 +819,7 @@ print("VERIFIED Replica continuation limit -d/dn ln Tr(rho^n)|_{n->1} =", S_vN)
         "critiques": [
             {
                 "reviewer_id": "referee",
-                "reviewer_name": "Dr. Wolfgang Pauli",
+                "reviewer_name": "Chief Referee",
                 "is_scholar_interjection": False,
                 "target_proposal_id": "P3",
                 "target_step_number": 1,
@@ -831,7 +831,7 @@ print("VERIFIED Replica continuation limit -d/dn ln Tr(rho^n)|_{n->1} =", S_vN)
             },
             {
                 "reviewer_id": "scholar_1",
-                "reviewer_name": "Maya Lin",
+                "reviewer_name": "Geometry Fellow",
                 "is_scholar_interjection": True,
                 "target_proposal_id": "P1",
                 "target_step_number": 3,
@@ -845,7 +845,7 @@ print("VERIFIED Replica continuation limit -d/dn ln Tr(rho^n)|_{n->1} =", S_vN)
         "gen2_refined_proposal": {
             "proposal_id": "P1-G2",
             "author_id": "theorist",
-            "author_name": "Dr. Emmy Noether (with Maya Lin & Leo Alvarez)",
+            "author_name": "Theory Chair (with Geometry Fellow & Emergence Fellow)",
             "is_wildcard_scholar": False,
             "title": "Gen-2 Unified Replica-QES Time-Dependent Page Curve with Subleading Log Correction",
             "physical_regime": "4D semiclassical evaporating Schwarzschild black hole for M(t) >> M_Planck",
@@ -916,10 +916,10 @@ We studied how quantum extremal islands restore information conservation during 
 
 ### 2. What Competing Ideas We Tested
 The team tested four models with automated symbolic math checks:
-* **Proposal P1 (Dr. Noether):** Located a quantum extremal surface just inside the black hole horizon.
-* **Proposal P2 (Dr. Landau, patched by Leo Alvarez):** Calculated the exact turnover time during mass decay. Leo Alvarez corrected an inverted fraction in the exponent so the two entropy curves intersect accurately.
-* **Proposal P3 (Dr. Rubin):** Added raw geometric area directly to dimensionless entropy without Newton's constant $G_N$. `SymPy` flagged a dimensional mismatch, so the Referee disqualified Proposal P3.
-* **Proposal P4 (Maya Lin, PhD Scholar):** Derived the minimum-entropy rule from connected replica wormhole geometries.
+* **Proposal P1 (Theory Chair):** Located a quantum extremal surface just inside the black hole horizon.
+* **Proposal P2 (Compute Lead, patched by Emergence Fellow):** Calculated the exact turnover time during mass decay. Emergence Fellow corrected an inverted fraction in the exponent so the two entropy curves intersect accurately.
+* **Proposal P3 (Observational Lead):** Added raw geometric area directly to dimensionless entropy without Newton's constant $G_N$. `SymPy` flagged a dimensional mismatch, so the Referee disqualified Proposal P3.
+* **Proposal P4 (Geometry Fellow, PhD Scholar):** Derived the minimum-entropy rule from connected replica wormhole geometries.
 
 ### 3. Why the Winning Solution Passed Verification
 In Generation 2, the team merged Proposals P1, P2, and P4 into one time-dependent Page curve.
@@ -982,7 +982,7 @@ def _qcd_vacuum_dark_energy_blueprint(problem: str) -> dict[str, Any]:
             {
                 "proposal_id": "P1",
                 "author_id": "theorist",
-                "author_name": "Dr. Emmy Noether",
+                "author_name": "Theory Chair",
                 "is_wildcard_scholar": False,
                 "title": "Zel'dovich-Subtracted QCD Topological Vacuum Scaling rho_DE = c_H H Lambda_QCD^3",
                 "physical_regime": "Spatially flat 3+1D FLRW cosmology, H << Lambda_QCD, natural units hbar = c = 1",
@@ -1057,7 +1057,7 @@ theorem qcd_vacuum_eos_de_sitter_limit (H Hdot : ℝ) (hH : H > 0) (hd : Hdot = 
             {
                 "proposal_id": "P2",
                 "author_id": "computational",
-                "author_name": "Dr. Lev Landau",
+                "author_name": "Compute Lead",
                 "is_wildcard_scholar": False,
                 "title": "Dynamical Topological Susceptibility & Smooth Phantom-Divide Crossing",
                 "physical_regime": "Late-time FLRW transition epoch around redshift z_t ~ 0.67 (x = a/a_t = (1+z_t)/(1+z))",
@@ -1096,7 +1096,7 @@ assert val_half < -1, f"Continuity sign error: expected w < -1 for x < 1, got {v
 """,
                 "repair_patch": {
                     "patched_by_id": "scholar_2",
-                    "patched_by_name": "Leo Alvarez",
+                    "patched_by_name": "Emergence Fellow",
                     "explanation": (
                         "FLRW conservation d(rho)/d(ln a) + 3(1 + w_eff)rho = 0 requires a MINUS sign: "
                         "w_eff = -1 - (x / (3 * rho)) * d(rho)/dx. With the minus sign, x < 1 gives w < -1 and x > 1 gives w > -1."
@@ -1129,7 +1129,7 @@ theorem qcd_de_phantom_divide_crossing (α x : ℝ) (hα : α > 0) (hx : x = 1) 
             {
                 "proposal_id": "P3",
                 "author_id": "phenomenologist",
-                "author_name": "Dr. Vera Rubin",
+                "author_name": "Observational Lead",
                 "is_wildcard_scholar": False,
                 "title": "Naive Perturbative Quartic Cutoff Plus Linear Hubble Sum",
                 "physical_regime": "Unrenormalized local QFT vacuum cutoff added directly to Hubble parameter",
@@ -1158,7 +1158,7 @@ assert sp.simplify(dim_lam4 - dim_H) == 0, f"FATAL dimensional mismatch: [Lambda
             {
                 "proposal_id": "P4",
                 "author_id": "scholar_1",
-                "author_name": "Maya Lin",
+                "author_name": "Geometry Fellow",
                 "is_wildcard_scholar": True,
                 "title": "Wildcard: Veneziano Ghost Topological Susceptibility Shift in Expanding FLRW",
                 "physical_regime": "Infrared expansion in H / Lambda_QCD << 1 for non-local QCD topological sectors",
@@ -1196,7 +1196,7 @@ print("VERIFIED Veneziano ghost IR hierarchy: term2/term1 =", ratio)
         "critiques": [
             {
                 "reviewer_id": "referee",
-                "reviewer_name": "Dr. Wolfgang Pauli",
+                "reviewer_name": "Chief Referee",
                 "is_scholar_interjection": False,
                 "target_proposal_id": "P3",
                 "target_step_number": 1,
@@ -1208,7 +1208,7 @@ print("VERIFIED Veneziano ghost IR hierarchy: term2/term1 =", ratio)
             },
             {
                 "reviewer_id": "scholar_1",
-                "reviewer_name": "Maya Lin",
+                "reviewer_name": "Geometry Fellow",
                 "is_scholar_interjection": True,
                 "target_proposal_id": "P1",
                 "target_step_number": 3,
@@ -1222,7 +1222,7 @@ print("VERIFIED Veneziano ghost IR hierarchy: term2/term1 =", ratio)
         "gen2_refined_proposal": {
             "proposal_id": "P1-G2",
             "author_id": "theorist",
-            "author_name": "Dr. Emmy Noether (with Maya Lin & Leo Alvarez)",
+            "author_name": "Theory Chair (with Geometry Fellow & Emergence Fellow)",
             "is_wildcard_scholar": False,
             "title": "Gen-2 Unified QCD Topological Vacuum Response with Smooth Phantom Crossing",
             "physical_regime": "Spatially flat 3+1D FLRW universe in natural units hbar = c = 1, H << Lambda_QCD",
@@ -1303,10 +1303,10 @@ We studied whether the strong nuclear force vacuum can explain evolving dark ene
 
 ### 2. What Competing Ideas We Tested
 The team tested four models with automated symbolic math checks:
-* **Proposal P1 (Dr. Noether):** Computed the vacuum energy shift between expanding space and flat space.
-* **Proposal P2 (Dr. Landau, patched by Leo Alvarez):** Modeled the smooth phantom crossing near redshift 0.67. Leo Alvarez fixed a sign error in the conservation equation.
-* **Proposal P3 (Dr. Rubin):** Added a quartic cutoff directly to the Hubble rate. `SymPy` caught the dimensional mismatch, so the Referee disqualified Proposal P3.
-* **Proposal P4 (Maya Lin, PhD Scholar):** Expanded the topological susceptibility in powers of the Hubble rate.
+* **Proposal P1 (Theory Chair):** Computed the vacuum energy shift between expanding space and flat space.
+* **Proposal P2 (Compute Lead, patched by Emergence Fellow):** Modeled the smooth phantom crossing near redshift 0.67. Emergence Fellow fixed a sign error in the conservation equation.
+* **Proposal P3 (Observational Lead):** Added a quartic cutoff directly to the Hubble rate. `SymPy` caught the dimensional mismatch, so the Referee disqualified Proposal P3.
+* **Proposal P4 (Geometry Fellow, PhD Scholar):** Expanded the topological susceptibility in powers of the Hubble rate.
 
 ### 3. Why the Winning Solution Passed Verification
 In Generation 2, the team combined Proposals P1, P2, and P4 into one consistent framework.

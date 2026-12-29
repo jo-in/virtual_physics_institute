@@ -72,9 +72,9 @@ async def test_phase3_live_multi_round_debate_is_dynamic_and_passes_prior_critiq
     session = _live_custom_session(budget_per_agent=25)
     session.phase = PhaseId.FORMALIZE_VERIFY
     session.proposals = [
-        _casimir_proposal("P1", "theorist", "Dr. Emmy Noether", "Zeta Casimir Framework"),
-        _casimir_proposal("P2", "computational", "Dr. Lev Landau", "Heat-Kernel Casimir Expansion"),
-        _casimir_proposal("P4", "scholar_1", "Maya Lin", "Worldline Casimir Path Integral"),
+        _casimir_proposal("P1", "theorist", "Theory Chair", "Zeta Casimir Framework"),
+        _casimir_proposal("P2", "computational", "Compute Lead", "Heat-Kernel Casimir Expansion"),
+        _casimir_proposal("P4", "scholar_1", "Geometry Fellow", "Worldline Casimir Path Integral"),
     ]
 
     critique_prompts: list[str] = []
@@ -123,8 +123,8 @@ async def test_phase3_live_honors_llm_severity_and_post_call_speech(
     session = _live_custom_session(budget_per_agent=10)  # 1 round
     session.phase = PhaseId.FORMALIZE_VERIFY
     session.proposals = [
-        _casimir_proposal("P1", "theorist", "Dr. Emmy Noether", "Zeta Casimir Framework"),
-        _casimir_proposal("P2", "computational", "Dr. Lev Landau", "Heat-Kernel Casimir Expansion"),
+        _casimir_proposal("P1", "theorist", "Theory Chair", "Zeta Casimir Framework"),
+        _casimir_proposal("P2", "computational", "Compute Lead", "Heat-Kernel Casimir Expansion"),
     ]
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
@@ -135,7 +135,7 @@ async def test_phase3_live_honors_llm_severity_and_post_call_speech(
                     "resolved": True,
                 }
             )
-        if "Dr. Wolfgang Pauli" in system_prompt:
+        if "Chief Referee" in system_prompt:
             return json.dumps(
                 {
                     "target_step_number": 1,
@@ -191,12 +191,12 @@ async def test_phase3_custom_live_skips_critique_when_reviewer_fails(
     session = _live_custom_session(budget_per_agent=10)
     session.phase = PhaseId.FORMALIZE_VERIFY
     session.proposals = [
-        _casimir_proposal("P1", "theorist", "Dr. Emmy Noether", "Zeta Casimir Framework"),
-        _casimir_proposal("P2", "computational", "Dr. Lev Landau", "Heat-Kernel Casimir Expansion"),
+        _casimir_proposal("P1", "theorist", "Theory Chair", "Zeta Casimir Framework"),
+        _casimir_proposal("P2", "computational", "Compute Lead", "Heat-Kernel Casimir Expansion"),
     ]
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
-        if "Dr. Wolfgang Pauli" in system_prompt:
+        if "Chief Referee" in system_prompt:
             raise RuntimeError("referee endpoint down")
         if "Return JSON: {rebuttal, resolved}" in user_prompt:
             return json.dumps({"rebuttal": "Rebuttal ok.", "resolved": False})

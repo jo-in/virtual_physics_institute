@@ -40,7 +40,7 @@ def _casimir_proposal(pid: str = "P1", author_id: str = "theorist") -> Proposal:
         proposal_id=pid,
         title="Zeta-Regularized Casimir Energy",
         author_id=author_id,
-        author_name="Dr. Emmy Noether" if author_id == "theorist" else author_id,
+        author_name="Theory Chair" if author_id == "theorist" else author_id,
         generation=1,
         physical_regime="3+1D QED between PEC parallel plates",
         assumptions=["Parallel plates at separation a"],
@@ -214,7 +214,7 @@ async def test_d3_gen2_scholar_bridge_context_feeds_theorist_synthesis(
             generation=1,
             round_number=1,
             reviewer_id="referee",
-            reviewer_name="Dr. Wolfgang Pauli",
+            reviewer_name="Chief Referee",
             target_proposal_id="P1",
             target_step_number=1,
             severity="MAJOR",
@@ -227,7 +227,7 @@ async def test_d3_gen2_scholar_bridge_context_feeds_theorist_synthesis(
     theorist_prompts: list[str] = []
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
-        if "Maya Lin" in system_prompt:
+        if "Geometry Fellow" in system_prompt:
             scholar_prompts.append(user_prompt)
             return json.dumps(
                 {

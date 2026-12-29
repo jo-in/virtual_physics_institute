@@ -335,7 +335,7 @@ def test_p1_30_evaluate_convergence_exempts_spec_verified_from_script_tests_clai
         proposal_id="P1",
         title="Spec Verified",
         author_id="theorist",
-        author_name="Dr. Noether",
+        author_name="Theory Chair",
         generation=2,
         physical_regime="Relativistic",
         assumptions=["Lorentz"],

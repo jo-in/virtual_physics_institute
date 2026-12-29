@@ -89,7 +89,7 @@ async def test_phase1_interactive_scratchpad_feeds_real_stdout_and_charges_budge
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
         nonlocal noether_turn
-        if "Dr. Emmy Noether" in system_prompt:
+        if "Theory Chair" in system_prompt:
             noether_prompts.append(user_prompt)
             noether_turn += 1
             if noether_turn == 1:
@@ -218,7 +218,7 @@ async def test_scratchpad_respects_turn_cap_and_closing_reserve(
     monkeypatch.setattr(session.llm, "_dispatch_provider", _always_compute)
     res = await session._call_agent_with_scratchpad(
         agent_id="theorist",
-        agent_role_prompt="You are Dr. Emmy Noether.",
+        agent_role_prompt="You are Theory Chair.",
         phase="grounding_and_brainstorm",
         generation=1,
         purpose="Test cap",
@@ -250,7 +250,7 @@ async def test_scratchpad_respects_turn_cap_and_closing_reserve(
     monkeypatch.setattr(session2.llm, "_dispatch_provider", _always_compute)
     await session2._call_agent_with_scratchpad(
         agent_id="theorist",
-        agent_role_prompt="You are Dr. Emmy Noether.",
+        agent_role_prompt="You are Theory Chair.",
         phase="grounding_and_brainstorm",
         generation=1,
         purpose="Test reserve",

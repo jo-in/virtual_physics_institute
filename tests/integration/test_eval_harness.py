@@ -178,7 +178,7 @@ async def test_mocked_live_ablation_sweep_and_artifact_export(
 
         # VPI Phase 1 brainstorm
         if "Propose an independent physics derivation graph" in user_prompt:
-            if "Dr. Emmy Noether" in system_prompt:
+            if "Theory Chair" in system_prompt:
                 return _casimir_json("Noether Initial Draft", BROKEN_CASIMIR_SYMPY)
             return _casimir_json("Verified Casimir Derivation", VALID_CASIMIR_SYMPY)
 

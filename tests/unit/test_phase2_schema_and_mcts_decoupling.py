@@ -70,7 +70,7 @@ def test_proposal_domain_payload_and_custom_report_headers() -> None:
         proposal_id="P-PHYS-1",
         title="QCD String",
         author_id="theorist",
-        author_name="Dr. Noether",
+        author_name="Theory Chair",
         physical_regime="Large-Nc",
         core_ansatz_latex="\\sigma_k",
         limiting_cases=["k=1"],

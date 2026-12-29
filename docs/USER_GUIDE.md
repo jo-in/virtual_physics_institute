@@ -35,18 +35,18 @@ The institute is modeled around five specialized rooms and six canonical researc
 |                                                                                   |
 |   +-----------------------+                    +------------------------------+   |
 |   |    📚 arXiv Library   | <--- Corridor ---> |      ∑ Chalkboard Hall       |   |
-|   |    Dr. Vera Rubin     |                    |      Dr. Emmy Noether        |   |
+|   |  Observational Lead   |                    |         Theory Chair         |   |
 |   +-----------------------+                    +------------------------------+   |
 |               ^                                                ^                  |
 |               |              +-------------------+             |                  |
 |               +------------> | ★ Scholars' Commons| <----------+                  |
-|                              | Maya Lin & Leo A. |                                |
+|                              | Geometry & Emerg. |                                |
 |               +------------> +-------------------+ <-----------+                  |
 |               |                                                |                  |
 |               v                                                v                  |
 |   +-----------------------+                    +------------------------------+   |
 |   |    ⚙️ Compute Lab     | <--- Corridor ---> |      ⚖️ Seminar Podium        |   |
-|   |    Dr. Lev Landau     |                    |      Dr. Wolfgang Pauli      |   |
+|   |     Compute Lead      |                    |        Chief Referee         |   |
 |   +-----------------------+                    +------------------------------+   |
 +-----------------------------------------------------------------------------------+
 ```
@@ -54,22 +54,22 @@ The institute is modeled around five specialized rooms and six canonical researc
 ### Specialist Profiles
 The six profiles provided out of the box are **default starter profiles**—they are not a fixed roster. You can add custom specialist profiles or remove (soft-deactivate) existing ones in **Research Team & Models** to tailor the institute to any domain or workflow (as long as at least 2 active researchers remain, including at least 1 non-referee author), and restore the starter team at any time with one click.
 
-1. **Dr. Emmy Noether (Formal Theorist)**
+1. **Theory Chair (Formal Theorist)**
    - **Location:** Chalkboard Hall.
    - **Role:** Formal theorist. Builds rigorous mathematical frameworks, verifies continuous and discrete symmetries, enforces Noether currents, Ward identities, and asymptotic limits.
-2. **Dr. Lev Landau (Computational Specialist)**
+2. **Compute Lead (Computational Specialist)**
    - **Location:** Compute Lab.
    - **Role:** Computational and lattice specialist. Derives asymptotic series expansions, performs natural-unit dimensional checks, executes symbolic proofs, and assesses non-perturbative scaling.
-3. **Dr. Vera Rubin (Phenomenologist)**
+3. **Observational Lead (Phenomenologist)**
    - **Location:** arXiv Library.
    - **Role:** Phenomenologist and observationalist. Grounds derivations against experimental bounds, PDG data, collider limits, and cosmological constraints.
-4. **Dr. Wolfgang Pauli (Adversarial Referee)**
+4. **Chief Referee (Adversarial Referee)**
    - **Location:** Seminar Podium.
    - **Role:** Adversarial referee. Probes for hidden assumptions, sign/prefactor errors, broken conservation laws, and applicable no-go theorems (e.g., Coleman-Mandula, Weinberg-Witten).
-5. **Maya Lin (PhD Scholar — Quantum Info & Geometry)**
+5. **Geometry Fellow (PhD Scholar — Quantum Info & Geometry)**
    - **Location:** Scholars' Commons.
    - **Role:** Cross-stage wildcard scholar. Injects holographic/entanglement dualities, geometric shortcuts, and lateral ansätze.
-6. **Leo Alvarez (PhD Scholar — Emergent & Non-Perturbative)**
+6. **Emergence Fellow (PhD Scholar — Emergent & Non-Perturbative)**
    - **Location:** Scholars' Commons.
    - **Role:** Cross-stage repair scholar. Formulates effective toy models, authors symbolic repair patches for broken derivations, and bridges deadlocked debates.
 
@@ -102,7 +102,7 @@ To enforce genuine adversarial rigor:
    - **Role-Tiered Reasoning (`reasoning_tiered`):** Concentrates frontier high-effort reasoning models on mathematical derivation, compute, and adversarial referee roles while assigning fast/low-cost models to summarization and utility roles.
    - **Local Ollama Multi-Family:** Distributes Qwen, DeepSeek-R1, Llama, and Mistral locally without external API dependencies.
    - **Custom Per-Agent Model Matrix:** Allows fine-grained per-agent selection of provider (including `openai_compatible` for OpenRouter, Groq, Together, Mistral, xAI, LiteLLM, or vLLM proxies), base URL, model name, and reasoning effort. (For private/local proxy hosts, list the hostname in `ASC_ALLOWED_LLM_HOSTS` / `VPI_ALLOWED_LLM_HOSTS`.)
-3. **Best Practice for Red-Teaming:** Ensure **Dr. Wolfgang Pauli** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `· Referee Indep ✓` (e.g. `4 families · Div 0.80 · Referee Indep ✓`) when configured properly.
+3. **Best Practice for Red-Teaming:** Ensure **Chief Referee** (`referee`) is assigned to an independent reasoning model family disjoint from the proposing theorists. The header metric will show `· Referee Indep ✓` (e.g. `4 families · Div 0.80 · Referee Indep ✓`) when configured properly.
 4. **Pre-Flight Connection Test:** In the **Launch Console**, click **🔌 Test Connection** (`POST /api/llm/test`) before starting a live session to validate API keys, model names, and provider-specific parameters. Live runs are fail-closed: repeated provider errors abort the phase rather than substituting canned demo data.
 
 ### Adding Custom Researchers
@@ -200,12 +200,12 @@ Each session runs through six sequential phases (optional Phase 0 `spec_formaliz
 - **Mechanism:** Ansätze are expanded into numbered LaTeX derivation steps and compiled with executable verification scripts.
 - **Multi-Prover Pipeline & Hardened Guarantees:** The Compute Lab runs verification through `SymPy`/`SciPy`/`mpmath`, `Cadabra2`, and `Lean 4` in isolated sandboxes with AST tautology/reachability checks and formula-coupling provenance.
 - **Inner Self-Repair Loop:** If a verification script fails, the author and repair scholars attempt automated patches before the derivation is finalized.
-- **Adversarial Referee Audit & Mechanical Downgrades:** Dr. Pauli inspects all verification scripts and can execute independent adversarial SymPy checks against passing proposals, mechanically downgrading weak or uncoupled self-checks (`SELF_VERIFIED_WEAK`).
+- **Adversarial Referee Audit & Mechanical Downgrades:** Chief Referee inspects all verification scripts and can execute independent adversarial SymPy checks against passing proposals, mechanically downgrading weak or uncoupled self-checks (`SELF_VERIFIED_WEAK`).
 - **Cross-Method Triangulation (`enable_triangulation`):** Runs sandboxed pairwise symbolic and numerical agreement checks across surviving passing proposals from different methodology tracks. Corroborated non-spec proposals are promoted to **`★ Script Passed · Triangulated`** (`TRIANGULATED_VERIFIED`, without downgrading `SPEC_VERIFIED`), the agreement matrix renders at the top of Chalkboard Hall, and any discrepancy is automatically injected as a `FATAL` critique for Phase 3 debate.
 
 ### Phase 3: Adversarial Debate & Step-Pinned Critiques
 - **Mechanism:** Competing derivations are posted to Chalkboard Hall.
-- **Exact Step Pinning:** Dr. Pauli and team members submit critiques linked directly to specific derivation steps (e.g., `Proposal P1 → Step 3: Missing factor of 2 in numerator violating parity`).
+- **Exact Step Pinning:** Chief Referee and team members submit critiques linked directly to specific derivation steps (e.g., `Proposal P1 → Step 3: Missing factor of 2 in numerator violating parity`).
 - **Mathematical Rebuttals:** Proposal authors submit formal counter-arguments or accept valid critiques.
 
 ### Phase 4: Referee Gate & Rubric Vote
@@ -379,7 +379,7 @@ Follow this step-by-step checklist when running a complex physics investigation:
 1. [ ] Configure Model Decorrelation:
        - Open "Research Team & Models".
        - Select "Role-Tiered Reasoning" or "Frontier Decorrelated" (or configure Custom Per-Agent Matrix).
-       - Ensure Dr. Pauli (Referee) is on an independent reasoning family.
+       - Ensure Chief Referee is on an independent reasoning family.
 
 2. [ ] Formulate Project Context & Ground Literature:
        - Open "📁 Projects" -> "➕ New Project".

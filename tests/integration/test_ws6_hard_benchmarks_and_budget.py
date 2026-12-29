@@ -107,7 +107,7 @@ async def test_compute_heavy_budget_policy_and_skip_ste100(
         proposal_id="P1",
         title="Exact Result",
         author_id="theorist",
-        author_name="Dr. Emmy Noether",
+        author_name="Theory Chair",
         physical_regime="Test",
         assumptions=["A"],
         core_ansatz_latex="E = 1/2",

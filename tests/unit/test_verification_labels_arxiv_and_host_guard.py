@@ -61,7 +61,7 @@ def test_display_status_and_markdown_reserve_verified_for_spec_verified() -> Non
     report_self = DualFormatReport(
         title="Self Checked Report",
         winning_proposal_id="P1",
-        contributors=["Dr. Emmy Noether"],
+        contributors=["Theory Chair"],
         generations_completed=1,
         total_llm_calls_used=4,
         ste100_plain_english_markdown="Summary.",
@@ -76,7 +76,7 @@ def test_display_status_and_markdown_reserve_verified_for_spec_verified() -> Non
     report_spec = DualFormatReport(
         title="Spec Verified Report",
         winning_proposal_id="P1",
-        contributors=["Dr. Emmy Noether"],
+        contributors=["Theory Chair"],
         generations_completed=1,
         total_llm_calls_used=4,
         ste100_plain_english_markdown="Summary.",
@@ -96,7 +96,7 @@ def test_mcts_reward_ranks_spec_verified_above_triangulated_and_adversarial() ->
             proposal_id="P1",
             title="Test",
             author_id="theorist",
-            author_name="Dr. Emmy Noether",
+            author_name="Theory Chair",
             physical_regime="Test",
             assumptions=[],
             core_ansatz_latex="E(a) = 1/a",
@@ -248,7 +248,7 @@ def test_report_markdown_and_session_snapshot_warnings() -> None:
     live_report = DualFormatReport(
         title="Live Study",
         winning_proposal_id="P1",
-        contributors=["Dr. Noether"],
+        contributors=["Theory Chair"],
         generations_completed=1,
         total_llm_calls_used=10,
         ste100_plain_english_markdown="Summary.",
@@ -264,7 +264,7 @@ def test_report_markdown_and_session_snapshot_warnings() -> None:
     sim_report = DualFormatReport(
         title="Seeded Benchmark Study",
         winning_proposal_id="P1",
-        contributors=["Dr. Noether"],
+        contributors=["Theory Chair"],
         generations_completed=2,
         total_llm_calls_used=20,
         ste100_plain_english_markdown="Summary.",

@@ -46,7 +46,7 @@ def _sample_proposal() -> Proposal:
         proposal_id="P1",
         title="Ground State Energy",
         author_id="theorist",
-        author_name="Dr. Emmy Noether",
+        author_name="Theory Chair",
         physical_regime="1D QM",
         assumptions=["hbar = 1"],
         core_ansatz_latex=r"E_0 = \frac{1}{2}\omega",
@@ -119,7 +119,7 @@ async def test_user_supplied_spec_grants_spec_verified_while_agent_draft_waits_f
                         )
                     ],
                     approved_by_user=False,
-                    authored_by="Dr. Emmy Noether",
+                    authored_by="Theory Chair",
                 ),
                 store=store,
                 pace_seconds=0.0,

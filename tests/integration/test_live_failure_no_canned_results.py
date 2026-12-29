@@ -192,7 +192,7 @@ async def test_live_preset_project_single_failure_surfaces_in_final_report_cavea
 
     async def _dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
         if "Propose an independent physics derivation graph" in user_prompt:
-            if "Dr. Lev Landau" in system_prompt:
+            if "Compute Lead" in system_prompt:
                 raise RuntimeError("transient upstream error")
             return _live_proposal_json("Harmonic Oscillator Live Ansatz")
         if user_prompt.startswith("Verification Digest:"):

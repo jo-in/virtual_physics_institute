@@ -165,7 +165,7 @@ def test_combined_markdown_deduplicates_referee_caveats() -> None:
     report = DualFormatReport(
         title="Oscillator",
         winning_proposal_id="P1",
-        contributors=["Dr. Emmy Noether"],
+        contributors=["Theory Chair"],
         generations_completed=1,
         total_llm_calls_used=10,
         ste100_plain_english_markdown="# Summary\nClean.",

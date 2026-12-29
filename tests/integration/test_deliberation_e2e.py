@@ -56,8 +56,8 @@ async def test_full_multigeneration_deliberation_and_dual_report(
 
     # 3. Cross-stage PhD Scholar contributions verified
     event_types = [e.event_type for e in session.events]
-    assert any(p.is_wildcard_scholar for p in session.proposals), "Maya Lin wildcard missing"
-    assert "scholar_patch_applied" in event_types, "Leo Alvarez SymPy rescue patch missing"
+    assert any(p.is_wildcard_scholar for p in session.proposals), "Geometry Fellow wildcard missing"
+    assert "scholar_patch_applied" in event_types, "Emergence Fellow SymPy rescue patch missing"
 
     # 4. Flawed P3 caught by SymPy and pruned by Referee Gate
     p3 = next(p for p in session.proposals if p.proposal_id == "P3")

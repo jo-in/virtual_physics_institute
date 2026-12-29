@@ -91,7 +91,7 @@ def test_mcts_reward_ranks_adversarial_above_self_above_weak_and_warning() -> No
             proposal_id="P1",
             title="Test",
             author_id="theorist",
-            author_name="Dr. Emmy Noether",
+            author_name="Theory Chair",
             physical_regime="Test",
             assumptions=[],
             core_ansatz_latex="E(a) = 1/a",
@@ -134,7 +134,7 @@ def test_report_markdown_renders_trust_level_warnings_and_adversarial_check() ->
     report = DualFormatReport(
         title="Test Report",
         winning_proposal_id="P1",
-        contributors=["Dr. Emmy Noether"],
+        contributors=["Theory Chair"],
         generations_completed=1,
         total_llm_calls_used=4,
         ste100_plain_english_markdown="Plain summary.",
