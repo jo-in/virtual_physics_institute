@@ -354,8 +354,9 @@ REFEREE_SIGNOFF_JSON_SCHEMA: dict[str, Any] = {
     "properties": {
         "approved": {"type": "boolean"},
         "caveats": {"type": "array", "items": {"type": "string"}},
+        "mismatches": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["approved", "caveats"],
+    "required": ["approved", "caveats", "mismatches"],
     "additionalProperties": False,
 }
 

@@ -335,6 +335,6 @@ def build_manuscript_lint_rewrite_prompt(
         "section if you cite prior papers by author and year).\n\n"
         f"Verified Script:\n```python\n{verified_code[:2500]}\n```\n\n"
         f"Verified Script Stdout:\n```text\n{verified_stdout[:1200]}\n```\n\n"
-        f"Draft Manuscript to Clean Up:\n{draft_markdown[:12000]}\n\n"
+        f"Draft Manuscript to Clean Up:\n{draft_markdown[:20000]}\n\n"
         "Return JSON: {title, technical_paper_markdown}"
     )

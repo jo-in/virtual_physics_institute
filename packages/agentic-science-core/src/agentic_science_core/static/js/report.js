@@ -157,11 +157,27 @@ export function renderFinalReport() {
           : "Automated Verification Checks"
       }</h3>
       ${scopeNote}
-      ${
-        r.final_verification_caveat
-          ? `<div class="empty-hint" style="border-left:3px solid #f59e0b;padding:6px 10px;margin-bottom:8px;"><strong>Caveat:</strong> ${escapeHtml(r.final_verification_caveat)}</div>`
-          : ""
-      }
+      ${(() => {
+        let renderedCaveat = r.final_verification_caveat || "";
+        const marker = "### Referee Sign-Off Caveats";
+        if (renderedCaveat && r.technical_paper_markdown && r.technical_paper_markdown.includes(marker)) {
+          const tail = r.technical_paper_markdown.split(marker, 2)[1] || "";
+          for (const line of tail.split(/\r?\n/)) {
+            const stripped = line.trim();
+            if (stripped.startsWith("- ")) {
+              const bullet = stripped.slice(2).trim();
+              if (bullet) {
+                const escaped = bullet.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                renderedCaveat = renderedCaveat.replace(new RegExp(`(?:^|\\s+)${escaped}(?=\\s|$)`, "g"), " ");
+              }
+            }
+          }
+          renderedCaveat = renderedCaveat.replace(/\s+/g, " ").trim();
+        }
+        return renderedCaveat
+          ? `<div class="empty-hint" style="border-left:3px solid #f59e0b;padding:6px 10px;margin-bottom:8px;"><strong>Caveat:</strong> ${escapeHtml(renderedCaveat)}</div>`
+          : "";
+      })()}
       ${
         r.final_verification.checks && r.final_verification.checks.length
           ? r.final_verification.checks

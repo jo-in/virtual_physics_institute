@@ -397,14 +397,29 @@ export async function handleWorldEvent(ev) {
       markTileUnread("lab");
       break;
 
-    case "manuscript_signed_off":
+    case "manuscript_signed_off": {
+      const mismatches = Array.isArray(p.mismatches) ? p.mismatches.filter(Boolean) : [];
+      const caveats = Array.isArray(p.caveats) ? p.caveats.filter(Boolean) : [];
+      const statusLabel = mismatches.length
+        ? "REJECTED (SCRIPT MISMATCHES)"
+        : p.approved
+          ? "APPROVED"
+          : "WITH RESERVATIONS";
+      const detailParts = [];
+      if (mismatches.length) {
+        detailParts.push(`Mismatches: ${mismatches.join(" · ")}`);
+      }
+      if (caveats.length) {
+        detailParts.push(caveats.join(" · "));
+      }
       appendFeedItem(
-        `Referee Manuscript Sign-off → ${p.approved ? "APPROVED" : "WITH RESERVATIONS"}`,
-        Array.isArray(p.caveats) && p.caveats.length ? p.caveats.join(" · ") : "Validity boundaries reviewed.",
-        false
+        `Referee Manuscript Sign-off → ${statusLabel}`,
+        detailParts.length ? detailParts.join(" | ") : "Validity boundaries reviewed.",
+        mismatches.length > 0
       );
       markTileUnread("report");
       break;
+    }
 
     case "llm_fallback":
       appendFeedItem(

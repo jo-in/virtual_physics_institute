@@ -73,6 +73,7 @@ from .report_lint import (
     has_blocking_lint_issues,
     lint_report_markdown,
     sanitize_caveat_text,
+    sanitize_markdown_hygiene,
 )
 
 if TYPE_CHECKING:
@@ -2213,7 +2214,12 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "theorist had no remaining budget."
         )
 
-    # Deterministic pre-publication lint gate for Part I & Part II (catches inline self-corrections & hygiene issues).
+    # Deterministic hygiene cleanup (literal \uXXXX escapes, consecutive duplicate words) before linting.
+    if is_custom_live:
+        ste100_md = sanitize_markdown_hygiene(ste100_md)
+        tech_paper_md = sanitize_markdown_hygiene(tech_paper_md)
+
+    # Deterministic pre-publication lint gate for Part I & Part II (catches inline self-corrections & bare LaTeX).
     ste_lint_issues: list[ReportLintIssue] = lint_report_markdown(ste100_md)
     if is_custom_live and has_blocking_lint_issues(ste_lint_issues):
         session._emit(
@@ -2281,11 +2287,13 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                 schema_name="vpi_technical_paper",
                 block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
             )
-            if rewrite_call.fallback_reason is None:
+            if rewrite_call.fallback_reason is not None:
+                session._check_live_llm_breaker("Phase 5 Part II lint rewrite")
+            else:
                 rewritten_md = rewrite_call.data.get("technical_paper_markdown")
                 rewritten_title = rewrite_call.data.get("title")
                 if isinstance(rewritten_md, str) and rewritten_md.strip():
-                    tech_paper_md = rewritten_md
+                    tech_paper_md = sanitize_markdown_hygiene(rewritten_md)
                 if isinstance(rewritten_title, str) and rewritten_title.strip():
                     report_title = rewritten_title.strip()
                 paper_lint_issues = lint_report_markdown(tech_paper_md)
@@ -2318,8 +2326,8 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                 "title": report_title,
                 "winning_proposal_id": winner.proposal_id,
                 "final_verification_status": final_verif.status,
-                "ste100_excerpt": ste100_md[:1200],
-                "technical_paper_excerpt": cur_paper_md[:12000],
+                "ste100_excerpt": ste100_md[:2000],
+                "technical_paper_excerpt": cur_paper_md[:20000],
                 "verified_script_code": final_code[:2000],
                 "verified_script_stdout": final_verif.stdout[:1200],
                 "manuscript_lint_issues": [
@@ -2402,6 +2410,8 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                     "manuscript_referee_mismatches_flagged",
                     {"mismatches": ref_mismatches, "attempt": 1},
                 )
+                correction_ran = False
+                recheck_ran = False
                 if paper_theorist_id is not None and session.budget.can_spend(
                     paper_theorist_id, allow_reserve=True
                 ):
@@ -2438,14 +2448,35 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                         schema_name="vpi_technical_paper",
                         block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
                     )
-                    if fix_call.fallback_reason is None:
+                    if fix_call.fallback_reason is not None:
+                        session._check_live_llm_breaker("Phase 5 Part II mismatch correction")
+                    else:
+                        correction_ran = True
                         fixed_md = fix_call.data.get("technical_paper_markdown")
                         fixed_title = fix_call.data.get("title")
                         if isinstance(fixed_md, str) and fixed_md.strip():
-                            tech_paper_md = fixed_md
+                            tech_paper_md = sanitize_markdown_hygiene(fixed_md)
                         if isinstance(fixed_title, str) and fixed_title.strip():
                             report_title = fixed_title.strip()
                         paper_lint_issues = lint_report_markdown(tech_paper_md)
+                        if has_blocking_lint_issues(paper_lint_issues):
+                            session._emit(
+                                "manuscript_lint_flagged",
+                                {
+                                    "part": "part2",
+                                    "issue_count": len(paper_lint_issues),
+                                    "issues": [
+                                        {"code": i.code, "message": i.message, "excerpt": i.excerpt}
+                                        for i in paper_lint_issues[:6]
+                                    ],
+                                },
+                            )
+                            post_fix_lint_note = (
+                                "Pre-publication lint gate flagged unresolved working or bare LaTeX "
+                                "in Part II after Referee mismatch correction."
+                            )
+                            if post_fix_lint_note not in caveat_parts:
+                                caveat_parts.append(post_fix_lint_note)
                         if session.budget.can_spend(signoff_referee_id, allow_reserve=True):
                             recheck, recheck_err = await _run_referee_signoff_pass(
                                 purpose_label="Phase-5 Final Referee Re-check",
@@ -2453,6 +2484,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                                 cur_paper_lint=paper_lint_issues,
                             )
                             if recheck is not None:
+                                recheck_ran = True
                                 signoff = recheck
                                 ref_mismatches = [
                                     cleaned
@@ -2463,14 +2495,21 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                                 caveat_parts.append(
                                     f"Referee re-check after mismatch correction did not complete ({recheck_err})."
                                 )
+                                session._check_live_llm_breaker("Phase 5 referee re-check")
 
-                # If mismatches still remain after the single correction pass, fail the verification.
+                # If mismatches still remain after the single correction cycle, fail the verification.
                 if ref_mismatches:
                     final_verif.status = "FAILED"
                     final_verif.trust_level = "UNVERIFIED"
                     mismatch_summary = "; ".join(ref_mismatches[:4])
+                    if correction_ran and recheck_ran:
+                        phase_detail = "after correction pass"
+                    elif correction_ran:
+                        phase_detail = "after correction pass (referee re-check could not complete)"
+                    else:
+                        phase_detail = "(correction pass could not run due to budget or LLM failure)"
                     fail_note = (
-                        "Manuscript rejected by Referee after correction pass due to remaining "
+                        f"Manuscript rejected by Referee {phase_detail} due to remaining "
                         f"script-vs-derivation mismatches: {mismatch_summary}"
                     )
                     final_verif.stderr = (

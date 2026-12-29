@@ -306,6 +306,17 @@ _DERIVATION_PRIMITIVES = frozenset(
         "matmul",
         "dot",
         "kron",
+        "collect",
+        "apart",
+        "trigsimp",
+        "cancel",
+        "ratsimp",
+        "factor",
+        "together",
+        "nsimplify",
+        "combsimp",
+        "gammasimp",
+        "powsimp",
     }
 )
 
@@ -367,10 +378,29 @@ def detect_hardcoded_intermediates(sympy_code: str) -> tuple[bool, int]:
         elif isinstance(node, ast.Name) and node.id in _DERIVATION_PRIMITIVES:
             uses_derivation = True
         elif isinstance(node, ast.Assign):
-            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                target_name = node.targets[0].id
-                if not target_name.startswith("_") and _is_pure_literal_expr(node.value):
-                    literal_assignments += 1
+            if len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name):
+                    if not target.id.startswith("_") and _is_pure_literal_expr(node.value):
+                        literal_assignments += 1
+                elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                    node.value, (ast.Tuple, ast.List)
+                ):
+                    for t_elt, v_elt in zip(target.elts, node.value.elts, strict=False):
+                        if (
+                            isinstance(t_elt, ast.Name)
+                            and not t_elt.id.startswith("_")
+                            and _is_pure_literal_expr(v_elt)
+                        ):
+                            literal_assignments += 1
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and not node.target.id.startswith("_")
+                and node.value is not None
+                and _is_pure_literal_expr(node.value)
+            ):
+                literal_assignments += 1
 
     return (not uses_derivation and literal_assignments >= 4), literal_assignments
 

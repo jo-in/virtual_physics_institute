@@ -572,8 +572,12 @@ class DualFormatReport(BaseModel):
                     stripped = line.strip()
                     if stripped.startswith("- "):
                         bullet = stripped[2:].strip()
-                        if bullet and bullet in rendered_caveat:
-                            rendered_caveat = rendered_caveat.replace(bullet, "").strip()
+                        if bullet:
+                            rendered_caveat = re.sub(
+                                rf"(?:^|\s+){re.escape(bullet)}(?=\s|$)",
+                                " ",
+                                rendered_caveat,
+                            )
                 rendered_caveat = " ".join(rendered_caveat.split())
             if rendered_caveat:
                 appendix_blocks.append(f"> **Caveat:** {rendered_caveat}\n")
