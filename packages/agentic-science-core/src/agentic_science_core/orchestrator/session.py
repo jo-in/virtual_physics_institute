@@ -1723,10 +1723,14 @@ class DeliberationSession:
                 if (accepts_var_kw or "papers" in sig.parameters) and self.papers:
                     extra_kwargs["papers"] = list(self.papers)
                 if accepts_var_kw or "enforce_quantitative_completeness" in sig.parameters:
-                    extra_kwargs["enforce_quantitative_completeness"] = self.phase in (
-                        PhaseId.FORMALIZE_VERIFY,
-                        PhaseId.REFEREE_GATE_VOTE,
-                        PhaseId.SYNTHESIZE_PUBLISH,
+                    extra_kwargs["enforce_quantitative_completeness"] = (
+                        self.lemma_graph is not None
+                        and self.phase
+                        in (
+                            PhaseId.FORMALIZE_VERIFY,
+                            PhaseId.REFEREE_GATE_VOTE,
+                            PhaseId.SYNTHESIZE_PUBLISH,
+                        )
                     )
             except (TypeError, ValueError):
                 pass

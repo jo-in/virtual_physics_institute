@@ -132,7 +132,16 @@ EBNA1_BL_CHL_DECISION_CARD = BioDecisionCard(
         quantitative_readout="IC50 ratio (EBV- / EBV+) and EBV episome copy-number loss prior to viability drop",
         falsification_criterion="IC50 ratio < 2x between EBV+ and matched EBV- lines, or viability drops without prior episome/target engagement.",
         abort_threshold="Halt expansion to cHL models if EBV- counter-screen shows comparable toxicity (ratio < 1.5x) or latency typing reveals Latency III drift.",
+        target_step_id="M2",
         replicates_and_power=">= 3 biological replicates x 3 technical replicates per dose point; power analysis tied to pilot CV.",
+        planned_sample_size=6,
+        target_effect_size=2.0,
+        power_analysis_code=(
+            "n_per_group = 6\n"
+            "effect_d = 2.0\n"
+            "ncp = effect_d * ((n_per_group / 2.0) ** 0.5)\n"
+            "assert ncp > 2.80, f'Underpowered: ncp={ncp:.2f}'\n"
+        ),
         estimated_cost_time_note="Low-moderate (~2-3 weeks in established BL lines prior to any primary/cHL co-culture work).",
     ),
 )
@@ -250,7 +259,16 @@ KRAS_G12C_DECISION_CARD = BioDecisionCard(
         quantitative_readout="Covalent KRAS G12C band-shift fraction, KRAS-GTP/total KRAS ratio, and 72 h IC50 selectivity ratio (G12D / G12C)",
         falsification_criterion="SHP2/SOS1 co-inhibition fails to increase covalent KRAS G12C band-shift or fails to sustain >=3x selective IC50 over G12D/WT.",
         abort_threshold="Halt combination escalation if G12D/WT counter-screen IC50 ratio < 3x or covalent band-shift shows no gain over monotherapy at 48 h.",
+        target_step_id="M2",
         replicates_and_power=">= 3 biological replicates x 3 technical replicates across 8-point dose matrix.",
+        planned_sample_size=6,
+        target_effect_size=2.2,
+        power_analysis_code=(
+            "n_per_group = 6\n"
+            "effect_d = 2.2\n"
+            "ncp = effect_d * ((n_per_group / 2.0) ** 0.5)\n"
+            "assert ncp > 2.80, f'Underpowered: ncp={ncp:.2f}'\n"
+        ),
         estimated_cost_time_note="Low-moderate (~2 weeks in standard BSL-1/2 cell lines).",
     ),
 )
@@ -364,7 +382,16 @@ ECOLI_TYR_DECISION_CARD = BioDecisionCard(
         quantitative_readout="Fold-change in specific L-tyrosine productivity (mg/gDCW/h) and fractional lysate activity retained at 1 mM L-tyrosine",
         falsification_criterion="fbr strain shows < 3x L-tyrosine titer over expression-matched WT, or lysate activity is equally inhibited (>70%) by 1 mM L-tyrosine.",
         abort_threshold="Halt downstream PEP/E4P (ppsA/tktA) engineering if lysate inhibition ratio < 2x or plasmid retention drops below 80%.",
+        target_step_id="M2",
         replicates_and_power=">= 3 biological replicate flasks per strain with time-course sampling (12 h, 24 h, 48 h).",
+        planned_sample_size=6,
+        target_effect_size=2.5,
+        power_analysis_code=(
+            "n_per_group = 6\n"
+            "effect_d = 2.5\n"
+            "ncp = effect_d * ((n_per_group / 2.0) ** 0.5)\n"
+            "assert ncp > 2.80, f'Underpowered: ncp={ncp:.2f}'\n"
+        ),
         estimated_cost_time_note="Low (~1-2 weeks in BSL-1 E. coli K-12).",
     ),
 )
