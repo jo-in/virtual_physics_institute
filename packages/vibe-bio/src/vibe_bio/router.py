@@ -10,22 +10,23 @@ from typing import Annotated, Any
 import httpx
 from agentic_science_core.contracts import SafetyDecision, SafetyVerdict
 from agentic_science_core.safety import SafetyAuditRecord
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi import Path as FastAPIPath
 
 from .bio_gateway import BioGatewayCache, BioGatewayClient, BioGatewayError, build_ebna1_offline_fixtures
 from .literature import extract_bio_reference_source
 from .mechanism_dag import MechanismDAG, build_round2_continuation_plan, deserialize_mechanism_dag
-from .safety import BiosafetyPolicyGate
+from .safety import BiosafetyPolicyGate, build_default_biosafety_gate
 from .sandbox_plugin import _probe_bio_compute
 from .scenarios import get_preset_scenarios
-from .schemas import BioEvidenceBundle, ExperimentOutcome
+from .schemas import BioConstraintSpec, BioEvidenceBundle, ExperimentOutcome
 from .verifiers.suite import _default_gateway_allow_network
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
 SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+BUNDLE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
 AFDB_ACCESSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,35}$"
 
 
@@ -34,6 +35,7 @@ def build_vibe_router(
     get_store: Callable[[], Any],
     require_admin: Callable[[Any], None],
     require_api_access: Callable[..., Any],
+    safety_gate: BiosafetyPolicyGate | None = None,
 ) -> APIRouter:
     """Create the VIBE-domain router with auth-protected bio diagnostics, scenarios, and reference extractions."""
     router = APIRouter(dependencies=[Depends(require_api_access)])
@@ -122,7 +124,7 @@ def build_vibe_router(
         await asyncio.to_thread(store.save_reference_extraction, extraction)
         return {"ok": True, "extraction": extraction.model_dump()}
 
-    safety_gate = BiosafetyPolicyGate()
+    effective_safety_gate = safety_gate if safety_gate is not None else build_default_biosafety_gate()
 
     async def _persist_safety_audit(
         store: Any,
@@ -144,11 +146,12 @@ def build_vibe_router(
     @router.post("/api/vibe/evidence-bundles")
     async def ingest_vibe_evidence_bundle(
         bundle: BioEvidenceBundle,
+        session_id: Annotated[str, Query(max_length=128)] = "",
         principal: Any = Depends(require_api_access),  # noqa: B008
     ) -> dict[str, Any]:
         require_admin(principal)
-        audit_sid = f"bundle:{bundle.bundle_id}"
-        decision = safety_gate.evaluate(
+        audit_sid = session_id.strip() or f"bundle:{bundle.bundle_id}"
+        decision = effective_safety_gate.evaluate(
             session_id=audit_sid,
             phase="dbtl_evidence_ingest",
             payload=bundle.model_dump(),
@@ -160,8 +163,20 @@ def build_vibe_router(
                 status_code=403,
                 detail=f"Blocked by VIBE biosafety gate [{decision.rule_id}]: {decision.reason}",
             )
+        persisted = False
+        if store is not None and hasattr(store, "save_evidence_bundle"):
+            await asyncio.to_thread(
+                store.save_evidence_bundle,
+                bundle.bundle_id,
+                bundle.model_dump(),
+                session_id=session_id.strip(),
+                source_tool=bundle.source_tool,
+                domain_id="vibe",
+            )
+            persisted = True
         return {
             "ok": True,
+            "persisted": persisted,
             "bundle_id": bundle.bundle_id,
             "source_tool": bundle.source_tool,
             "readout_count": len(bundle.readouts),
@@ -170,15 +185,28 @@ def build_vibe_router(
             "bundle": bundle.model_dump(),
         }
 
+    @router.get("/api/vibe/evidence-bundles/{bundle_id}")
+    async def get_vibe_evidence_bundle(
+        bundle_id: Annotated[str, FastAPIPath(pattern=BUNDLE_ID_PATTERN)],
+    ) -> dict[str, Any]:
+        store = get_store()
+        if store is None or not hasattr(store, "load_evidence_bundle"):
+            raise HTTPException(status_code=503, detail="Evidence bundle persistence store not available.")
+        record = await asyncio.to_thread(store.load_evidence_bundle, bundle_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Evidence bundle '{bundle_id}' not found.")
+        return {"ok": True, "record": record}
+
     @router.post("/api/vibe/sessions/{session_id}/outcomes")
     async def ingest_vibe_session_outcome(
         session_id: Annotated[str, FastAPIPath(pattern=SESSION_ID_PATTERN)],
         outcome: ExperimentOutcome,
+        launch_round2: bool = False,
         principal: Any = Depends(require_api_access),  # noqa: B008
     ) -> dict[str, Any]:
         require_admin(principal)
         bound_outcome = outcome.model_copy(update={"session_id": session_id})
-        decision = safety_gate.evaluate(
+        decision = effective_safety_gate.evaluate(
             session_id=session_id,
             phase="dbtl_outcome_ingest",
             payload=bound_outcome.model_dump(),
@@ -191,10 +219,17 @@ def build_vibe_router(
                 detail=f"Blocked by VIBE biosafety gate [{decision.rule_id}]: {decision.reason}",
             )
 
-        if store is not None and hasattr(store, "get_session"):
+        session_record: dict[str, Any] | None = None
+        if store is not None and hasattr(store, "load_session_record"):
+            session_record = await asyncio.to_thread(store.load_session_record, session_id)
+            if session_record is None:
+                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        elif store is not None and hasattr(store, "get_session"):
             existing_sess = await asyncio.to_thread(store.get_session, session_id)
             if existing_sess is None:
                 raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+            if isinstance(existing_sess, dict):
+                session_record = existing_sess
 
         dag: MechanismDAG | None = None
         if store is not None and hasattr(store, "load_lemma_graph"):
@@ -216,14 +251,78 @@ def build_vibe_router(
                 ),
             )
 
-        continuation = build_round2_continuation_plan(dag, bound_outcome)
+        # Load persisted BioConstraintSpec (if present in session state) so bounds updates persist.
+        raw_state = session_record.get("state") if isinstance(session_record, dict) else None
+        raw_spec = raw_state.get("constraint_spec") if isinstance(raw_state, dict) else None
+        bio_spec: BioConstraintSpec | None = None
+        if isinstance(raw_spec, dict) and "title" in raw_spec and "physiological_bounds" in raw_spec:
+            try:
+                bio_spec = BioConstraintSpec.model_validate(raw_spec)
+            except Exception:  # noqa: BLE001
+                bio_spec = None
+
+        continuation = build_round2_continuation_plan(dag, bound_outcome, spec=bio_spec)
         if store is not None and dag.node_count() > 0 and hasattr(store, "save_lemma_graph"):
             await asyncio.to_thread(store.save_lemma_graph, dag)
 
-        return {
+        if (
+            bound_outcome.evidence_bundle is not None
+            and store is not None
+            and hasattr(store, "save_evidence_bundle")
+        ):
+            await asyncio.to_thread(
+                store.save_evidence_bundle,
+                bound_outcome.evidence_bundle.bundle_id,
+                bound_outcome.evidence_bundle.model_dump(),
+                session_id=session_id,
+                source_tool=bound_outcome.evidence_bundle.source_tool,
+                domain_id="vibe",
+            )
+
+        updated_spec_dict: dict[str, Any] | None = None
+        if bio_spec is not None:
+            updated_spec_dict = bio_spec.model_dump()
+        elif isinstance(raw_spec, dict) and bound_outcome.updated_physiological_bounds:
+            updated_spec_dict = dict(raw_spec)
+            existing_bounds = dict(updated_spec_dict.get("physiological_bounds") or {})
+            existing_bounds.update(bound_outcome.updated_physiological_bounds)
+            updated_spec_dict["physiological_bounds"] = existing_bounds
+
+        if (
+            updated_spec_dict is not None
+            and bound_outcome.updated_physiological_bounds
+            and store is not None
+            and hasattr(store, "update_session_state_json")
+        ):
+            await asyncio.to_thread(
+                store.update_session_state_json,
+                session_id,
+                {"constraint_spec": updated_spec_dict},
+            )
+
+        round2_session: dict[str, Any] | None = None
+        if launch_round2 and store is not None and hasattr(store, "create_round2_session_record"):
+            owner_id = (
+                str(principal.get("sub") or "local")
+                if isinstance(principal, dict)
+                else str(getattr(principal, "subject", None) or getattr(principal, "sub", None) or "local")
+            )
+            round2_session = await asyncio.to_thread(
+                store.create_round2_session_record,
+                session_id,
+                redesign_prompt=continuation.redesign_prompt,
+                updated_constraint_spec=updated_spec_dict,
+                outcome_id=bound_outcome.outcome_id,
+                owner_id=owner_id,
+            )
+
+        resp: dict[str, Any] = {
             "ok": True,
             "continuation": continuation.model_dump(),
             "mechanism_dag": dag.to_dict(),
         }
+        if round2_session is not None:
+            resp["round2_session"] = round2_session
+        return resp
 
     return router

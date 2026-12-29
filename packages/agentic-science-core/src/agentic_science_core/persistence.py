@@ -339,6 +339,20 @@ CREATE TABLE IF NOT EXISTS vpi_safety_audit (
 
 CREATE INDEX IF NOT EXISTS idx_vpi_safety_audit_session ON vpi_safety_audit (session_id, created_at DESC);
 """
+_FALLBACK_EVIDENCE_BUNDLES_DDL = """
+-- 018: Persist domain evidence bundles (e.g., VIBE wet-lab / Biomni artifacts).
+
+CREATE TABLE IF NOT EXISTS vpi_evidence_bundles (
+    bundle_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT '',
+    domain_id TEXT NOT NULL DEFAULT 'vibe',
+    source_tool TEXT NOT NULL DEFAULT 'wet_lab',
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vpi_evidence_bundles_session ON vpi_evidence_bundles (session_id, created_at DESC);
+"""
 _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_world_events WHERE session_id = ?",
     "DELETE FROM vpi_budget_ledger WHERE session_id = ?",
@@ -346,6 +360,7 @@ _PRUNE_DELETE_STATEMENTS = (
     "DELETE FROM vpi_lemma_nodes WHERE session_id = ?",
     "DELETE FROM vpi_lemma_graphs WHERE session_id = ?",
     "DELETE FROM vpi_safety_audit WHERE session_id = ?",
+    "DELETE FROM vpi_evidence_bundles WHERE session_id = ?",
     "DELETE FROM vpi_sessions WHERE session_id = ?",
 )
 
@@ -611,6 +626,7 @@ class PersistenceStore:
             ("015_tier2_live_projects", _FALLBACK_TIER2_LIVE_PROJECTS_DDL),
             ("016_mcts_intrinsic_value", _FALLBACK_MCTS_INTRINSIC_VALUE_DDL),
             ("017_domain_id_and_safety_audit", _FALLBACK_DOMAIN_ID_AND_SAFETY_AUDIT_DDL),
+            ("018_evidence_bundles", _FALLBACK_EVIDENCE_BUNDLES_DDL),
         ]
         return base + self._domain_extra_migrations()
 
@@ -2088,3 +2104,196 @@ class PersistenceStore:
         if callable(deserializer):
             return deserializer(raw)
         return raw
+
+    # -----------------------------------------------------------------------
+    # Domain Evidence Bundles & DBTL Round-2 Session Continuation
+    # -----------------------------------------------------------------------
+
+    def save_evidence_bundle(
+        self,
+        bundle_id: str,
+        payload: dict[str, Any],
+        *,
+        session_id: str = "",
+        source_tool: str = "wet_lab",
+        domain_id: str | None = None,
+    ) -> None:
+        """Upsert a domain evidence bundle (e.g., VIBE wet-lab or Biomni artifact)."""
+        eff_domain = self._domain_id if domain_id is None else domain_id
+        now = datetime.now(UTC).isoformat()
+        sql = self._q(
+            """
+            INSERT INTO vpi_evidence_bundles (
+                bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (bundle_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                domain_id = excluded.domain_id,
+                source_tool = excluded.source_tool,
+                payload_json = excluded.payload_json,
+                created_at = excluded.created_at
+            """
+        )
+        with self._connect() as conn:
+            conn.cursor().execute(
+                sql,
+                (
+                    bundle_id,
+                    session_id,
+                    eff_domain,
+                    source_tool,
+                    json.dumps(payload),
+                    now,
+                ),
+            )
+
+    def load_evidence_bundle(self, bundle_id: str) -> dict[str, Any] | None:
+        """Load a persisted domain evidence bundle by `bundle_id`."""
+        sql = self._q(
+            """
+            SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+            FROM vpi_evidence_bundles
+            WHERE bundle_id = ?
+            """
+        )
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, (bundle_id,))
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "bundle_id": str(row[0]),
+            "session_id": str(row[1] or ""),
+            "domain_id": str(row[2] or self._domain_id),
+            "source_tool": str(row[3] or "wet_lab"),
+            "payload": json.loads(row[4]),
+            "created_at": str(row[5]),
+        }
+
+    def list_evidence_bundles(self, session_id: str = "", *, limit: int = 50) -> list[dict[str, Any]]:
+        """List persisted evidence bundles, optionally filtered by `session_id`."""
+        capped = max(1, min(200, int(limit)))
+        if session_id:
+            sql = self._q(
+                """
+                SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+                FROM vpi_evidence_bundles
+                WHERE session_id = ?
+                ORDER BY created_at DESC, bundle_id ASC
+                LIMIT ?
+                """
+            )
+            params: tuple[Any, ...] = (session_id, capped)
+        else:
+            sql = self._q(
+                """
+                SELECT bundle_id, session_id, domain_id, source_tool, payload_json, created_at
+                FROM vpi_evidence_bundles
+                ORDER BY created_at DESC, bundle_id ASC
+                LIMIT ?
+                """
+            )
+            params = (capped,)
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [
+            {
+                "bundle_id": str(r[0]),
+                "session_id": str(r[1] or ""),
+                "domain_id": str(r[2] or self._domain_id),
+                "source_tool": str(r[3] or "wet_lab"),
+                "payload": json.loads(r[4]),
+                "created_at": str(r[5]),
+            }
+            for r in rows
+        ]
+
+    def update_session_state_json(
+        self,
+        session_id: str,
+        state_updates: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Merge `state_updates` into a persisted session's `state_json` and return the updated state."""
+        record = self.load_session_record(session_id, domain_id="*")
+        if record is None:
+            return None
+        state = dict(record.get("state") or {})
+        state.update(state_updates)
+        now = datetime.now(UTC).isoformat()
+        sql = self._q(
+            """
+            UPDATE vpi_sessions
+            SET state_json = ?, updated_at = ?
+            WHERE session_id = ?
+            """
+        )
+        with self._connect() as conn:
+            conn.cursor().execute(sql, (json.dumps(state), now, session_id))
+        return state
+
+    def create_round2_session_record(
+        self,
+        prior_session_id: str,
+        *,
+        redesign_prompt: str,
+        updated_constraint_spec: dict[str, Any] | None = None,
+        outcome_id: str = "",
+        owner_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Create and persist a linked DBTL Round-2 session seeded from a prior session and redesign prompt."""
+        prior = self.load_session_record(prior_session_id, domain_id="*")
+        if prior is None:
+            return None
+        prior_state = dict(prior.get("state") or {})
+        prev_round = int(prior_state.get("dbtl_round_number") or 1)
+        next_round = prev_round + 1
+        new_session_id = f"r{next_round}-{secrets.token_hex(6)}"
+
+        directives = [str(d) for d in (prior_state.get("directives") or []) if str(d).strip()]
+        if redesign_prompt.strip():
+            directives.append(redesign_prompt.strip())
+
+        next_spec = (
+            updated_constraint_spec
+            if updated_constraint_spec is not None
+            else prior_state.get("constraint_spec")
+        )
+        next_state: dict[str, Any] = {
+            "directives": directives,
+            "constraint_spec": next_spec,
+            "papers": prior_state.get("papers") or [],
+            "parent_session_id": prior_session_id,
+            "parent_outcome_id": outcome_id,
+            "dbtl_round_number": next_round,
+            "redesign_prompt": redesign_prompt.strip(),
+        }
+        self.upsert_session(
+            session_id=new_session_id,
+            problem=str(prior.get("problem") or ""),
+            scenario_key=str(prior.get("scenario_key") or "custom"),
+            phase="spec_formalization",
+            generation=0,
+            max_generations=int(prior.get("max_generations") or 2),
+            budget_per_agent=int(prior.get("budget_per_agent") or 3),
+            search_mode=str(prior.get("search_mode") or "mcts"),
+            mcts_rollouts=int(prior.get("mcts_rollouts") or 6),
+            exploration_c=float(prior.get("exploration_c") or 1.41),
+            decorrelation_preset=str(prior.get("decorrelation_preset") or "none"),
+            redacted_config=dict(prior.get("config") or {}),
+            runtime_state=next_state,
+            owner_id=owner_id if owner_id is not None else str(prior.get("owner_id") or "local"),
+            project_id=str(prior.get("project_id") or ""),
+            domain_id=str(prior.get("domain_id") or self._domain_id),
+        )
+        return {
+            "session_id": new_session_id,
+            "parent_session_id": prior_session_id,
+            "parent_outcome_id": outcome_id,
+            "dbtl_round_number": next_round,
+            "phase": "spec_formalization",
+            "project_id": str(prior.get("project_id") or ""),
+            "domain_id": str(prior.get("domain_id") or self._domain_id),
+        }

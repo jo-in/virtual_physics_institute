@@ -49,7 +49,7 @@ from .mechanism_dag import (
 from .payloads import VIBE_BLOCK_FIELDS, VIBE_JSON_SCHEMAS
 from .report_fallback import build_vibe_paper_fallback, build_vibe_ste100_fallback
 from .router import build_vibe_router
-from .safety import BiosafetyPolicyGate
+from .safety import BiosafetyPolicyGate, build_default_biosafety_gate
 from .sandbox_plugin import _probe_bio_compute, run_bio_compute
 from .sandbox_profile import build_vibe_sandbox_profile
 from .scenarios import (
@@ -193,7 +193,7 @@ class VibeDomainPlugin:
                 "part2": "Part II — Mechanistic Analysis, Contradictions & Validation Matrix",
             },
         )
-        self._safety_gate = BiosafetyPolicyGate()
+        self._safety_gate = build_default_biosafety_gate()
         self._sandbox_profile = build_vibe_sandbox_profile()
 
     @property
@@ -443,6 +443,7 @@ class VibeDomainPlugin:
                 get_store=get_store,
                 require_admin=require_admin,
                 require_api_access=require_api_access,
+                safety_gate=self._safety_gate,
             )
         ]
 
