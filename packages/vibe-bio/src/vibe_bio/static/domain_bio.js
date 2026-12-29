@@ -83,25 +83,100 @@ export function renderEntityBadge(entity) {
   return `<span class="vibe-entity-badge" data-registry="${registry}" data-accession="${accession}" data-status="${status}">${label} (${registry}:${accession})${provBadge}</span>`;
 }
 
-export function renderMechanismDagSvg(dag) {
+export function renderMechanismDagSvg(dag, bottleneckReport = null) {
   const nodes = Object.values(dag?.nodes ?? {});
   if (nodes.length === 0) {
     return '<p class="vibe-empty-dag">No mechanism steps recorded.</p>';
   }
+  const bottleneck = bottleneckReport?.bottleneck_edge ?? null;
+  const propagatedGrades = bottleneckReport?.propagated_node_grades ?? {};
+  const bannerHeight = bottleneck ? 34 : 0;
   const width = 640;
-  const rowHeight = 64;
-  const height = Math.max(80, nodes.length * rowHeight + 24);
-  const items = nodes.map((node, idx) => {
-    const y = 16 + idx * rowHeight;
-    const title = escapeHtml(node?.title ?? node?.step_id ?? "Step");
+  const rowHeight = 68;
+  const height = Math.max(84, bannerHeight + nodes.length * rowHeight + 24);
+  const parts = [];
+  if (bottleneck) {
+    const edgeLabel = escapeHtml(
+      `Bottleneck edge: ${bottleneck.source_id ?? "?"} -> ${bottleneck.target_id ?? "?"} ` +
+        `(${bottleneck.edge_evidence_grade ?? "HYPOTHESIZED"}, leverage=${bottleneck.leverage_score ?? 0})`,
+    );
+    parts.push(
+      `<rect x="16" y="8" width="608" height="24" rx="4" fill="#451a03" stroke="#f59e0b" data-bottleneck-banner="true" />`,
+      `<text x="28" y="24" fill="#fde68a" font-size="11">${edgeLabel}</text>`,
+    );
+  }
+  nodes.forEach((node, idx) => {
+    const y = 16 + bannerHeight + idx * rowHeight;
+    const stepId = String(node?.step_id ?? "");
+    const title = escapeHtml(node?.title ?? (stepId || "Step"));
     const grade = escapeHtml(node?.evidence_grade ?? "HYPOTHESIZED");
-    return [
-      `<rect x="16" y="${y}" width="608" height="44" rx="6" fill="#1e293b" stroke="#475569" />`,
+    const propGrade = propagatedGrades[stepId] ? escapeHtml(propagatedGrades[stepId]) : "";
+    const status = String(node?.verification_status ?? "PENDING").toUpperCase();
+    const isFalsified = status === "FALSIFIED";
+    const isBottleneckTarget = Boolean(bottleneck && bottleneck.target_id === stepId);
+    const negNotes = Array.isArray(node?.negative_result_notes) ? node.negative_result_notes.length : 0;
+
+    let fill = "#1e293b";
+    let stroke = "#475569";
+    if (isFalsified) {
+      fill = "#450a0a";
+      stroke = "#ef4444";
+    } else if (isBottleneckTarget) {
+      fill = "#292524";
+      stroke = "#f59e0b";
+    } else if (status === "VERIFIED") {
+      stroke = "#10b981";
+    }
+
+    const subtitleParts = [grade];
+    if (propGrade && propGrade !== grade) {
+      subtitleParts.push(`propagated: ${propGrade}`);
+    }
+    subtitleParts.push(`status: ${escapeHtml(status)}`);
+    if (negNotes > 0) {
+      subtitleParts.push(`negative notes: ${negNotes}`);
+    }
+    if (isBottleneckTarget) {
+      subtitleParts.push("BOTTLENECK");
+    }
+
+    parts.push(
+      `<g data-step-id="${escapeHtml(stepId)}" data-status="${escapeHtml(status)}" data-bottleneck="${isBottleneckTarget ? "true" : "false"}">`,
+      `<rect x="16" y="${y}" width="608" height="48" rx="6" fill="${fill}" stroke="${stroke}" />`,
       `<text x="28" y="${y + 20}" fill="#f8fafc" font-size="13">${title}</text>`,
-      `<text x="28" y="${y + 36}" fill="#94a3b8" font-size="11">${grade}</text>`,
-    ].join("");
+      `<text x="28" y="${y + 38}" fill="#cbd5e1" font-size="11">${subtitleParts.join(" | ")}</text>`,
+      `</g>`,
+    );
   });
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" class="vibe-mechanism-dag">${items.join("")}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" class="vibe-mechanism-dag">${parts.join("")}</svg>`;
+}
+
+export function renderRound2ContinuationCard(continuation, round2Session = null) {
+  if (!continuation) {
+    return "";
+  }
+  const priorSid = escapeHtml(continuation.prior_session_id ?? "");
+  const verdict = escapeHtml(continuation.verdict ?? "");
+  const falsified = (continuation.falsified_step_ids ?? []).map((id) => escapeHtml(id)).join(", ") || "None";
+  const surviving = (continuation.surviving_step_ids ?? []).map((id) => escapeHtml(id)).join(", ") || "None";
+  const bottleneck = escapeHtml(continuation.bottleneck_edge_summary ?? "");
+  const negItems = (continuation.negative_result_memory ?? [])
+    .slice(0, 5)
+    .map((m) => `<li>${escapeHtml(m)}</li>`)
+    .join("");
+  const negBlock = negItems ? `<ul class="vibe-neg-memory">${negItems}</ul>` : "";
+  const r2Action = round2Session?.session_id
+    ? `<span class="vibe-round2-badge" data-round2-session-id="${escapeHtml(round2Session.session_id)}">Round ${escapeHtml(round2Session.dbtl_round_number ?? 2)} Session: ${escapeHtml(round2Session.session_id)}</span>`
+    : `<button type="button" class="vibe-round2-launch-btn" data-action="launch-round2" data-prior-session-id="${priorSid}">Launch DBTL Round-2 Redesign</button>`;
+  return [
+    `<section class="vibe-round2-card" data-prior-session-id="${priorSid}" data-verdict="${verdict}">`,
+    `<h4>DBTL Round-2 Continuation (${verdict})</h4>`,
+    `<p><strong>Falsified:</strong> ${falsified} | <strong>Surviving:</strong> ${surviving}</p>`,
+    bottleneck ? `<p class="vibe-bottleneck-note">${bottleneck}</p>` : "",
+    negBlock,
+    `<div class="vibe-round2-actions">${r2Action}</div>`,
+    `</section>`,
+  ].join("");
 }
 
 function applyBrandIconAndFavicon() {
@@ -161,6 +236,24 @@ function applyVibeLaunchConsoleLabels() {
   setCheckboxLabelText("skip-ste100-toggle", "Skip Part I (DBTL Decision Card) summary to save calls");
 }
 
+let _round2ListenerAttached = false;
+
+function attachRound2ActionListener() {
+  if (typeof document === "undefined" || _round2ListenerAttached) return;
+  _round2ListenerAttached = true;
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target.closest('[data-action="launch-round2"]') : null;
+    if (!target) return;
+    const priorSessionId = target.getAttribute("data-prior-session-id") || "";
+    document.dispatchEvent(
+      new CustomEvent("vibe:launch-round2", {
+        bubbles: true,
+        detail: { priorSessionId },
+      }),
+    );
+  });
+}
+
 export function initDomainModule(manifest) {
   state.domainModule = {
     domainId: DOMAIN_ID,
@@ -174,8 +267,10 @@ export function initDomainModule(manifest) {
     renderKbProvenanceBadge,
     renderEntityBadge,
     renderMechanismDagSvg,
+    renderRound2ContinuationCard,
     safeHttpUrl,
   };
   applyBrandIconAndFavicon();
   applyVibeLaunchConsoleLabels();
+  attachRound2ActionListener();
 }

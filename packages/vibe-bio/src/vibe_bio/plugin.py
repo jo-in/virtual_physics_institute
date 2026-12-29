@@ -49,7 +49,7 @@ from .mechanism_dag import (
 from .payloads import VIBE_BLOCK_FIELDS, VIBE_JSON_SCHEMAS
 from .report_fallback import build_vibe_paper_fallback, build_vibe_ste100_fallback
 from .router import build_vibe_router
-from .safety import BiosafetyPolicyGate
+from .safety import BiosafetyPolicyGate, build_default_biosafety_gate
 from .sandbox_plugin import _probe_bio_compute, run_bio_compute
 from .sandbox_profile import build_vibe_sandbox_profile
 from .scenarios import (
@@ -193,7 +193,7 @@ class VibeDomainPlugin:
                 "part2": "Part II — Mechanistic Analysis, Contradictions & Validation Matrix",
             },
         )
-        self._safety_gate = BiosafetyPolicyGate()
+        self._safety_gate = build_default_biosafety_gate()
         self._sandbox_profile = build_vibe_sandbox_profile()
 
     @property
@@ -315,8 +315,9 @@ class VibeDomainPlugin:
             "- Populate `canonical_entities` with verified registry entries (UniProt, HGNC, NCBI_Tax, PDB, AlphaFold, PubChem, ChEMBL).\n"
             "- Populate `citations` with real PMID/DOI strings (e.g. 'PMID:...').\n"
             "- Populate `validation_plan` with assay_type, model_system, perturbation, positive_control, "
-            "negative_control, dominant_confounder, disambiguating_control, quantitative_readout, "
-            "falsification_criterion, and abort_threshold."
+            "negative_control, dominant_confounder, distinct disambiguating_control, quantitative_readout, "
+            "falsification_criterion, numeric abort_threshold, target_step_id (when a MechanismDAG is active), "
+            "planned_sample_size, target_effect_size, and executable power_analysis_code."
         )
 
     def block_fields(self) -> Mapping[str, tuple[str, ...]]:
@@ -443,6 +444,7 @@ class VibeDomainPlugin:
                 get_store=get_store,
                 require_admin=require_admin,
                 require_api_access=require_api_access,
+                safety_gate=self._safety_gate,
             )
         ]
 

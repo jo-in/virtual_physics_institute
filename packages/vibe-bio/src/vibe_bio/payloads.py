@@ -60,7 +60,11 @@ _VALIDATION_PLAN_SCHEMA: dict[str, Any] = {
         "quantitative_readout": {"type": "string"},
         "falsification_criterion": {"type": "string"},
         "abort_threshold": {"type": "string"},
+        "target_step_id": {"type": "string"},
         "replicates_and_power": {"type": "string"},
+        "power_analysis_code": {"type": "string"},
+        "planned_sample_size": {"type": ["integer", "null"], "minimum": 1},
+        "target_effect_size": {"type": ["number", "null"], "exclusiveMinimum": 0},
         "estimated_cost_time_note": {"type": "string"},
     },
     "required": [
@@ -121,12 +125,52 @@ VIBE_BLOCK_FIELDS: Mapping[str, tuple[str, ...]] = {
     "lemma_proof": ("latex", "sympy_code"),
 }
 
+VIBE_LEMMA_PLAN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "conventions": LEMMA_PLAN_JSON_SCHEMA["properties"]["conventions"],
+        "lemmas": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    **LEMMA_PLAN_JSON_SCHEMA["properties"]["lemmas"]["items"]["properties"],
+                    "stage": {
+                        "type": "string",
+                        "enum": [
+                            "molecular_event",
+                            "cellular_pathway",
+                            "physiological_phenotype",
+                            "assay_readout",
+                        ],
+                    },
+                    "evidence_grade": {
+                        "type": "string",
+                        "enum": ["ESTABLISHED", "INFERRED", "HYPOTHESIZED"],
+                    },
+                    "edge_evidence_grades": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "string",
+                            "enum": ["ESTABLISHED", "INFERRED", "HYPOTHESIZED"],
+                        },
+                    },
+                },
+                "required": list(LEMMA_PLAN_JSON_SCHEMA["properties"]["lemmas"]["items"]["required"]),
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": list(LEMMA_PLAN_JSON_SCHEMA["required"]),
+    "additionalProperties": False,
+}
+
 VIBE_JSON_SCHEMAS: Mapping[str, dict[str, Any]] = {
     "proposal": VIBE_PROPOSAL_JSON_SCHEMA,
     "proposal_with_scratchpad": VIBE_PROPOSAL_WITH_SCRATCHPAD_JSON_SCHEMA,
     "repair_patch": REPAIR_PATCH_JSON_SCHEMA,
     "constraint_spec": CONSTRAINT_SPEC_JSON_SCHEMA,
-    "lemma_plan": LEMMA_PLAN_JSON_SCHEMA,
+    "lemma_plan": VIBE_LEMMA_PLAN_JSON_SCHEMA,
     "lemma_proof": LEMMA_PROOF_JSON_SCHEMA,
     "lemma_proof_with_scratchpad": LEMMA_PROOF_WITH_SCRATCHPAD_JSON_SCHEMA,
 }

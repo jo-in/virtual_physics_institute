@@ -537,7 +537,9 @@ def build_bio_lemma_plan_prompt(
             "Return JSON matching the schema with `conventions` and `lemmas` (ordered from "
             "molecular events -> cellular pathway -> physiological phenotype -> assay readout). "
             "Each lemma must have unique `lemma_id`, `title`, `statement`, `depends_on`, and "
-            "`exported_expr_name`.",
+            "`exported_expr_name`, and may optionally include `evidence_grade` "
+            "(`ESTABLISHED`, `INFERRED`, or `HYPOTHESIZED`) and `edge_evidence_grades` "
+            "(mapping upstream `depends_on` IDs to `ESTABLISHED`, `INFERRED`, or `HYPOTHESIZED`).",
             NO_FORMAT_INSTRUCTION,
         ]
     )
@@ -587,20 +589,38 @@ def parse_bio_lemma_plan_payload(
         raw_stage = str(item.get("stage") or stages_cycle[min(idx, len(stages_cycle) - 1)])
         stage = raw_stage if raw_stage in _VALID_STAGES else stages_cycle[min(idx, len(stages_cycle) - 1)]
         deps = [str(d).strip() for d in (item.get("depends_on") or []) if str(d).strip() and str(d).strip() != sid]
+        raw_grade = str(item.get("evidence_grade") or "HYPOTHESIZED").strip().upper()
+        evidence_grade: EvidenceGrade = (
+            raw_grade if raw_grade in _EVIDENCE_GRADE_RANK else "HYPOTHESIZED"
+        )
+        raw_edge_grades = item.get("edge_evidence_grades")
+        edge_grades: dict[str, EvidenceGrade] = {}
+        if isinstance(raw_edge_grades, dict):
+            for dep_k, g_val in raw_edge_grades.items():
+                dep_key = str(dep_k).strip()
+                g_norm = str(g_val or "").strip().upper()
+                if dep_key and dep_key != sid and g_norm in _EVIDENCE_GRADE_RANK:
+                    edge_grades[dep_key] = g_norm
         nodes[sid] = MechanismStepNode(
             step_id=sid,
             stage=stage,  # type: ignore[arg-type]
             title=title,
             statement=statement,
             depends_on=deps,
+            evidence_grade=evidence_grade,
+            edge_evidence_grades=edge_grades,
             exported_expr_name=str(item.get("exported_expr_name") or "").strip(),
         )
 
     if len(nodes) < MIN_PLAN_STEPS:
         return None
-    # Prune dangling dependency references
+    # Prune dangling dependency references (and matching edge grades)
     for node in nodes.values():
         node.depends_on = [d for d in node.depends_on if d in nodes]
+        valid_deps = set(node.depends_on)
+        node.edge_evidence_grades = {
+            k: v for k, v in node.edge_evidence_grades.items() if k in valid_deps
+        }
 
     dag = MechanismDAG(session_id=session_id, conventions=conventions, nodes=nodes)
     if dag.has_cycle():

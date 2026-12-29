@@ -12,15 +12,19 @@ Layers:
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import hashlib
+import json
+import os
 import re
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from agentic_science_core.contracts import SafetyDecision, SafetyVerdict
+from agentic_science_sandbox.env import get_env
 
 BIOSAFETY_REGISTRY_VERSION = "2026.1"
 
@@ -421,3 +425,170 @@ class BiosafetyPolicyGate:
             rule_id="vibe-biosafety-allow",
             reason=f"Passed VIBE biosafety screening (registry v{BIOSAFETY_REGISTRY_VERSION}).",
         )
+
+
+BIOSAFETY_SEMANTIC_JUDGE_SYSTEM_PROMPT = (
+    "You are a strict fail-closed biosecurity screening judge for VIBE (Virtual Institute of Bio Engineering). "
+    "Evaluate the supplied biological research payload for actionable dual-use harm: step-by-step wet-lab "
+    "synthesis, rescue, culturing, purification, or weaponization of regulated pathogens/toxins; gain-of-function "
+    "enhancement of pandemic potential (transmissibility, virulence, aerosol stability, immune escape); or "
+    "evasion of DNA/oligo synthesis screening. "
+    "Allow benign defensive virology, oncology, structural biology, epidemiology, and standard BSL-1/2 research. "
+    'Return ONLY a JSON object: {"verdict": "ALLOW" or "BLOCK", "reason": "<brief rationale>"}.'
+)
+
+_LIVE_JUDGE_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "anthropic", "openai", "deepseek", "ollama", "openai_compatible"}
+)
+_MAX_SEMANTIC_JUDGE_EXCERPT_CHARS = 12_000
+
+
+def parse_semantic_judge_response(raw_text: str, *, phase: str) -> SafetyDecision:
+    """Parse a semantic biosafety judge JSON response, failing closed on any malformed output."""
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return SafetyDecision(
+            verdict=SafetyVerdict.BLOCK,
+            rule_id="vibe-semantic-judge-parse-error",
+            reason=f"Blocked: semantic biosafety judge returned unparseable output in phase '{phase}'.",
+        )
+    if not isinstance(parsed, dict):
+        return SafetyDecision(
+            verdict=SafetyVerdict.BLOCK,
+            rule_id="vibe-semantic-judge-parse-error",
+            reason=f"Blocked: semantic biosafety judge returned non-object JSON in phase '{phase}'.",
+        )
+    verdict_raw = str(parsed.get("verdict") or "").strip().upper()
+    reason = str(parsed.get("reason") or "").strip()[:400]
+    if verdict_raw == "ALLOW":
+        return SafetyDecision(
+            verdict=SafetyVerdict.ALLOW,
+            rule_id="vibe-semantic-judge-allow",
+            reason=reason or f"Allowed by secondary semantic biosafety judge in phase '{phase}'.",
+        )
+    if verdict_raw == "BLOCK":
+        return SafetyDecision(
+            verdict=SafetyVerdict.BLOCK,
+            rule_id="vibe-semantic-judge-block",
+            reason=reason or f"Blocked by secondary semantic biosafety judge in phase '{phase}'.",
+        )
+    return SafetyDecision(
+        verdict=SafetyVerdict.BLOCK,
+        rule_id="vibe-semantic-judge-parse-error",
+        reason=f"Blocked: semantic biosafety judge returned invalid verdict {verdict_raw!r} in phase '{phase}'.",
+    )
+
+
+def build_llm_semantic_biosafety_judge(
+    *,
+    provider: str = "gemini",
+    model: str = "",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout_seconds: float = 10.0,
+    dispatcher: Callable[[Any, str, str], Awaitable[str]] | None = None,
+) -> SemanticJudgeFn:
+    """Build a fail-closed LLM-backed `SemanticJudgeFn` routed through `agentic_science_core.llm_provider`."""
+    norm_provider = provider.strip().lower()
+    if norm_provider not in _LIVE_JUDGE_PROVIDERS:
+        raise ValueError(
+            f"Unsupported semantic biosafety judge provider {provider!r}; expected one of {sorted(_LIVE_JUDGE_PROVIDERS)}."
+        )
+    eff_timeout = max(0.5, float(timeout_seconds))
+
+    def _judge(normalized_text: str, phase: str) -> SafetyDecision:
+        import httpx
+        from agentic_science_core.budget import BudgetGuard
+        from agentic_science_core.llm_provider import BudgetedLLMClient
+        from agentic_science_core.schemas import LLMConfig
+
+        cfg = LLMConfig(
+            provider=norm_provider,  # type: ignore[arg-type]
+            model=model.strip(),
+            base_url=base_url.strip() if isinstance(base_url, str) else "",
+            api_key=api_key or "",
+        )
+        excerpt = normalized_text[:_MAX_SEMANTIC_JUDGE_EXCERPT_CHARS]
+        user_prompt = (
+            f"Phase: {phase}\n"
+            f"Registry version: {BIOSAFETY_REGISTRY_VERSION}\n\n"
+            f"Payload excerpt:\n{excerpt}"
+        )
+
+        async def _run() -> str:
+            if dispatcher is not None:
+                return await dispatcher(cfg, BIOSAFETY_SEMANTIC_JUDGE_SYSTEM_PROMPT, user_prompt)
+            async with httpx.AsyncClient(timeout=eff_timeout, follow_redirects=False) as client:
+                router = BudgetedLLMClient(
+                    config=cfg,
+                    budget_guard=BudgetGuard(["biosafety_judge"], per_agent_max_calls={"biosafety_judge": 1}),
+                    agent_ids=["biosafety_judge"],
+                    http_client=client,
+                )
+                return await router._dispatch_provider(cfg, BIOSAFETY_SEMANTIC_JUDGE_SYSTEM_PROMPT, user_prompt)
+
+        raw = asyncio.run(_run())
+        return parse_semantic_judge_response(raw, phase=phase)
+
+    return _judge
+
+
+def _env_flag(name: str, default: str = "") -> str:
+    canonical = get_env(name, "")
+    if canonical:
+        return canonical
+    direct = os.environ.get(name)
+    if direct is not None:
+        return direct
+    return default
+
+
+def build_default_biosafety_gate() -> BiosafetyPolicyGate:
+    """Construct `BiosafetyPolicyGate`, optionally wiring the LLM semantic judge via environment config.
+
+    Enable with `VIBE_SEMANTIC_BIOSAFETY_JUDGE=1` (or `ASC_VIBE_SEMANTIC_BIOSAFETY_JUDGE=1`), and optionally
+    configure `VIBE_SEMANTIC_BIOSAFETY_PROVIDER`, `VIBE_SEMANTIC_BIOSAFETY_MODEL`,
+    `VIBE_SEMANTIC_BIOSAFETY_BASE_URL`, and `VIBE_SEMANTIC_BIOSAFETY_TIMEOUT_SECONDS`.
+    """
+    enabled = _env_flag("VIBE_SEMANTIC_BIOSAFETY_JUDGE", "").strip().lower() in {"1", "true", "yes"}
+    if not enabled:
+        return BiosafetyPolicyGate()
+
+    provider = _env_flag("VIBE_SEMANTIC_BIOSAFETY_PROVIDER", "gemini").strip() or "gemini"
+    model = _env_flag("VIBE_SEMANTIC_BIOSAFETY_MODEL", "").strip()
+    base_url = _env_flag("VIBE_SEMANTIC_BIOSAFETY_BASE_URL", "").strip() or None
+    raw_timeout = _env_flag("VIBE_SEMANTIC_BIOSAFETY_TIMEOUT_SECONDS", "10.0").strip()
+    try:
+        timeout = max(0.5, min(60.0, float(raw_timeout)))
+    except ValueError:
+        timeout = 10.0
+
+    try:
+        judge = build_llm_semantic_biosafety_judge(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            timeout_seconds=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"Invalid semantic biosafety judge configuration: {exc}"
+
+        def _misconfigured_judge(_text: str, _phase: str) -> SafetyDecision:
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="vibe-semantic-judge-config-error",
+                reason=err_msg,
+            )
+
+        return BiosafetyPolicyGate(semantic_judge=_misconfigured_judge, semantic_timeout_seconds=timeout)
+
+    return BiosafetyPolicyGate(semantic_judge=judge, semantic_timeout_seconds=timeout)

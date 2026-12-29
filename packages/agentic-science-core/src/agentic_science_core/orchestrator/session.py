@@ -1718,6 +1718,20 @@ class DeliberationSession:
                     extra_kwargs["session_id"] = self.session_id
                 if accepts_var_kw or "phase" in sig.parameters:
                     extra_kwargs["phase"] = self.phase.value
+                if (accepts_var_kw or "mechanism_dag" in sig.parameters) and self.lemma_graph is not None:
+                    extra_kwargs["mechanism_dag"] = self.lemma_graph
+                if (accepts_var_kw or "papers" in sig.parameters) and self.papers:
+                    extra_kwargs["papers"] = list(self.papers)
+                if accepts_var_kw or "enforce_quantitative_completeness" in sig.parameters:
+                    extra_kwargs["enforce_quantitative_completeness"] = (
+                        self.lemma_graph is not None
+                        and self.phase
+                        in (
+                            PhaseId.FORMALIZE_VERIFY,
+                            PhaseId.REFEREE_GATE_VOTE,
+                            PhaseId.SYNTHESIZE_PUBLISH,
+                        )
+                    )
             except (TypeError, ValueError):
                 pass
             artifact = await verify_fn(
