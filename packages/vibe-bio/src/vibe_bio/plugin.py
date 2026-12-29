@@ -308,8 +308,9 @@ class VibeDomainPlugin:
     def proposal_prompt_instructions(self) -> str:
         return (
             "BIOENGINEERING PROPOSAL REQUIREMENTS:\n"
-            "- Write a quantitative Python verification script in `sympy_code` (using numpy/scipy/sympy/mpmath/Bio/rdkit) "
-            "assigning the primary quantitative observable to `RESULT_METRIC` with non-trivial assertions.\n"
+            "- Write a quantitative Python verification script in `sympy_code` (using numpy/scipy/sympy/mpmath/Bio/rdkit "
+            "or `import vibe_sandbox_helpers` for offline FBA stoichiometry, dimensional, thermodynamic, primer, ORF/mutation, "
+            "and SMILES/PAINS/warhead checks) assigning the primary quantitative observable to `RESULT_METRIC` with non-trivial assertions.\n"
             "- Populate `canonical_entities` with verified registry entries (UniProt, HGNC, NCBI_Tax, PDB, AlphaFold, PubChem, ChEMBL).\n"
             "- Populate `citations` with real PMID/DOI strings (e.g. 'PMID:...').\n"
             "- Populate `validation_plan` with assay_type, model_system, perturbation, positive_control, "

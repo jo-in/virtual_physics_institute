@@ -22,6 +22,7 @@ VIBE_ALLOWED_MODULES: frozenset[str] = frozenset(
         "mpmath",
         "Bio",
         "rdkit",
+        "vibe_sandbox_helpers",
     }
 )
 
@@ -37,6 +38,8 @@ VIBE_FORBIDDEN_SUBMODULES: frozenset[str] = frozenset(
         "Bio.PDB.PDBList",
         "Bio.PDB.PDBParser",
         "Bio.PDB.MMCIFParser",
+        "Bio.PDB.FastMMCIFParser",
+        "Bio.PDB.MMCIF2Dict",
         "Bio.PDB.PDBIO",
         "Bio.SeqIO",
         "Bio.AlignIO",
@@ -60,9 +63,13 @@ VIBE_FORBIDDEN_SUBMODULES: frozenset[str] = frozenset(
 VIBE_FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {
         "MolFromMolFile",
+        "MolFromMol2File",
         "MolFromPDBFile",
         "MolToMolFile",
+        "MolToPDBFile",
         "SDMolSupplier",
+        "ForwardSDMolSupplier",
+        "SmilesMolSupplier",
         "SDWriter",
         "read_sbml_model",
         "write_sbml_model",

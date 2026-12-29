@@ -12,6 +12,7 @@ import asyncio
 import json
 import math
 import secrets
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -77,6 +78,8 @@ class SensitivityReport(BaseModel):
     correlated_pairs_swept: list[tuple[str, str]] = Field(default_factory=list)
     interaction_fragile: bool = False
     fragile_to_unknowns: bool = False
+    runs_executed: int = 0
+    budget_exhausted: bool = False
     trust_tier: BioTrustTier = "MODEL_CONSERVATION_CHECKED"
     perturbations: list[ParameterPerturbationResult] = Field(default_factory=list)
     joint_perturbations: list[JointPerturbationResult] = Field(default_factory=list)
@@ -260,10 +263,17 @@ async def analyze_parameter_sensitivity_async(
     lhs_log10_span: float = 1.0,
     include_correlated_pairs: bool = True,
     max_params: int = 4,
+    max_total_runs: int = 12,
+    max_total_seconds: float = 20.0,
     timeout_seconds: float = 10.0,
     seed: int = 42,
 ) -> SensitivityReport:
-    """Perturb top-level numeric parameters via 1D, log-space, correlated-pair, and LHS sweeps."""
+    """Perturb top-level numeric parameters via 1D, log-space, correlated-pair, and LHS sweeps.
+
+    Runs local 1D sweeps first, skips redundant log-space order-of-magnitude sweeps for parameters
+    already flagged as fragile in 1D, and enforces overall `max_total_runs` and `max_total_seconds`
+    budgets to keep live verification and CI fast.
+    """
     if not code or not code.strip() or "RESULT_METRIC" not in code:
         return SensitivityReport(
             trust_tier="MODEL_CONSERVATION_CHECKED",
@@ -277,7 +287,11 @@ async def analyze_parameter_sensitivity_async(
             summary="No top-level scalar numeric parameters found to sweep.",
         )
 
-    base_ok, base_metric, base_err = await _eval_metric_with_asserts(code, timeout_seconds=timeout_seconds)
+    deadline = time.monotonic() + max(1.0, float(max_total_seconds))
+    remaining_budget_s = max(1.0, deadline - time.monotonic())
+    base_ok, base_metric, base_err = await _eval_metric_with_asserts(
+        code, timeout_seconds=min(timeout_seconds, remaining_budget_s)
+    )
     if not base_ok or base_metric is None:
         return SensitivityReport(
             trust_tier="UNVERIFIED",
@@ -286,36 +300,18 @@ async def analyze_parameter_sensitivity_async(
 
     param_map = dict(params)
     param_names = [p for p, _ in params]
+    run_cap = max(0, int(max_total_runs))
+    runs_used = 0
+    budget_exhausted = False
 
-    # Build deduplicated 1D sweep specs (local multipliers + log-space order-of-magnitude multipliers).
-    one_d_specs: list[tuple[str, float, float, Literal["local_1d", "log_order_of_magnitude"]]] = []
+    # Stage 1: local 1D sweep specs.
+    local_1d_specs: list[tuple[str, float, float, Literal["local_1d", "log_order_of_magnitude"]]] = []
+    seen_per_param: dict[str, list[float]] = {p: [] for p in param_names}
     for pname, orig_val in params:
-        seen_mults: list[float] = []
         for mult in multipliers:
-            if mult > 0.0 and not any(math.isclose(mult, m, rel_tol=1e-9) for m in seen_mults):
-                seen_mults.append(mult)
-                one_d_specs.append((pname, orig_val, mult, "local_1d"))
-        for mult in log_space_multipliers:
-            if mult > 0.0 and not any(math.isclose(mult, m, rel_tol=1e-9) for m in seen_mults):
-                seen_mults.append(mult)
-                one_d_specs.append((pname, orig_val, mult, "log_order_of_magnitude"))
-
-    # Build multi-parameter joint specs: correlated pairs + log-space LHS draws.
-    correlated_pairs = detect_correlated_parameter_pairs(param_names) if include_correlated_pairs else []
-    joint_specs: list[tuple[int, Literal["correlated_pair", "lhs_joint"], dict[str, float]]] = []
-    sample_idx = 0
-    for p_left, p_right in correlated_pairs:
-        # Anti-correlated adversarial draws (one down, one up) expose ratio/Kd/Km-Vmax fragility.
-        for m_left, m_right in ((0.25, 4.0), (4.0, 0.25)):
-            joint_specs.append((sample_idx, "correlated_pair", {p_left: m_left, p_right: m_right}))
-            sample_idx += 1
-
-    if len(param_names) >= 2 and lhs_samples > 0:
-        for draw in generate_lhs_multipliers(
-            param_names, n_samples=lhs_samples, log10_span=lhs_log10_span, seed=seed
-        ):
-            joint_specs.append((sample_idx, "lhs_joint", draw))
-            sample_idx += 1
+            if mult > 0.0 and not any(math.isclose(mult, m, rel_tol=1e-9) for m in seen_per_param[pname]):
+                seen_per_param[pname].append(mult)
+                local_1d_specs.append((pname, orig_val, mult, "local_1d"))
 
     async def _run_1d(
         spec: tuple[str, float, float, Literal["local_1d", "log_order_of_magnitude"]],
@@ -323,7 +319,10 @@ async def analyze_parameter_sensitivity_async(
         pname, orig_val, mult, kind = spec
         new_val = orig_val * mult
         rewritten = _rewrite_parameter_value(code, pname, new_val)
-        ok, pert_metric, detail = await _eval_metric_with_asserts(rewritten, timeout_seconds=timeout_seconds)
+        rem = max(0.5, deadline - time.monotonic())
+        ok, pert_metric, detail = await _eval_metric_with_asserts(
+            rewritten, timeout_seconds=min(timeout_seconds, rem)
+        )
         assert_failed = not ok
         flipped = _is_qualitative_flip(base_metric, pert_metric) if (ok and pert_metric is not None) else False
         return ParameterPerturbationResult(
@@ -344,7 +343,10 @@ async def analyze_parameter_sensitivity_async(
         idx, strategy, mult_dict = spec
         pert_vals = {k: param_map[k] * v for k, v in mult_dict.items()}
         rewritten = _rewrite_parameters(code, pert_vals)
-        ok, pert_metric, detail = await _eval_metric_with_asserts(rewritten, timeout_seconds=timeout_seconds)
+        rem = max(0.5, deadline - time.monotonic())
+        ok, pert_metric, detail = await _eval_metric_with_asserts(
+            rewritten, timeout_seconds=min(timeout_seconds, rem)
+        )
         assert_failed = not ok
         flipped = _is_qualitative_flip(base_metric, pert_metric) if (ok and pert_metric is not None) else False
         return JointPerturbationResult(
@@ -358,8 +360,69 @@ async def analyze_parameter_sensitivity_async(
             detail=detail or (f"RESULT_METRIC={pert_metric:.4g}" if pert_metric is not None else ""),
         )
 
-    perturbations = list(await asyncio.gather(*(_run_1d(s) for s in one_d_specs)))
-    joint_perturbations = list(await asyncio.gather(*(_run_joint(s) for s in joint_specs)))
+    perturbations: list[ParameterPerturbationResult] = []
+    if local_1d_specs:
+        if time.monotonic() >= deadline or runs_used >= run_cap:
+            budget_exhausted = True
+        else:
+            allowed_1d = local_1d_specs[: max(0, run_cap - runs_used)]
+            if len(allowed_1d) < len(local_1d_specs):
+                budget_exhausted = True
+            runs_used += len(allowed_1d)
+            perturbations.extend(await asyncio.gather(*(_run_1d(s) for s in allowed_1d)))
+
+    fragile_1d = {
+        p_res.parameter
+        for p_res in perturbations
+        if p_res.assertion_failed or p_res.sign_or_threshold_flipped
+    }
+
+    # Stage 2: log-space order-of-magnitude sweeps (skip parameters already fragile in local 1D).
+    log_1d_specs: list[tuple[str, float, float, Literal["local_1d", "log_order_of_magnitude"]]] = []
+    for pname, orig_val in params:
+        if pname in fragile_1d:
+            continue
+        for mult in log_space_multipliers:
+            if mult > 0.0 and not any(math.isclose(mult, m, rel_tol=1e-9) for m in seen_per_param[pname]):
+                seen_per_param[pname].append(mult)
+                log_1d_specs.append((pname, orig_val, mult, "log_order_of_magnitude"))
+
+    if log_1d_specs:
+        if time.monotonic() >= deadline or runs_used >= run_cap:
+            budget_exhausted = True
+        else:
+            allowed_log = log_1d_specs[: max(0, run_cap - runs_used)]
+            if len(allowed_log) < len(log_1d_specs):
+                budget_exhausted = True
+            runs_used += len(allowed_log)
+            perturbations.extend(await asyncio.gather(*(_run_1d(s) for s in allowed_log)))
+
+    # Stage 3: multi-parameter joint specs (correlated pairs prioritized before LHS draws).
+    correlated_pairs = detect_correlated_parameter_pairs(param_names) if include_correlated_pairs else []
+    joint_specs: list[tuple[int, Literal["correlated_pair", "lhs_joint"], dict[str, float]]] = []
+    sample_idx = 0
+    for p_left, p_right in correlated_pairs:
+        for m_left, m_right in ((0.25, 4.0), (4.0, 0.25)):
+            joint_specs.append((sample_idx, "correlated_pair", {p_left: m_left, p_right: m_right}))
+            sample_idx += 1
+
+    if len(param_names) >= 2 and lhs_samples > 0:
+        for draw in generate_lhs_multipliers(
+            param_names, n_samples=lhs_samples, log10_span=lhs_log10_span, seed=seed
+        ):
+            joint_specs.append((sample_idx, "lhs_joint", draw))
+            sample_idx += 1
+
+    joint_perturbations: list[JointPerturbationResult] = []
+    if joint_specs:
+        if time.monotonic() >= deadline or runs_used >= run_cap:
+            budget_exhausted = True
+        else:
+            allowed_joint = joint_specs[: max(0, run_cap - runs_used)]
+            if len(allowed_joint) < len(joint_specs):
+                budget_exhausted = True
+            runs_used += len(allowed_joint)
+            joint_perturbations = list(await asyncio.gather(*(_run_joint(s) for s in allowed_joint)))
 
     fragile_set: list[str] = []
     log_fragile_set: list[str] = []
@@ -407,6 +470,8 @@ async def analyze_parameter_sensitivity_async(
         correlated_pairs_swept=correlated_pairs,
         interaction_fragile=interaction_fragile,
         fragile_to_unknowns=is_fragile,
+        runs_executed=runs_used,
+        budget_exhausted=budget_exhausted,
         trust_tier=tier,
         perturbations=perturbations,
         joint_perturbations=joint_perturbations,

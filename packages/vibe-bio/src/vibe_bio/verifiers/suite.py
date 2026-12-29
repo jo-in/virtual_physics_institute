@@ -23,6 +23,13 @@ except ImportError:
         del prover, status, duration_seconds
         return None
 
+from vibe_sandbox_helpers import (
+    check_fba_stoichiometric_feasibility,
+    check_orf_and_mutation_indexing,
+    check_primer_sanity,
+    check_thermodynamic_feasibility,
+)
+
 from vibe_bio.bio_gateway import BioGatewayClient, build_ebna1_offline_fixtures
 from vibe_bio.safety import BiosafetyPolicyGate
 from vibe_bio.sandbox_plugin import run_bio_compute
@@ -31,6 +38,87 @@ from vibe_bio.schemas import CanonicalBioEntity, ExperimentalValidationPlan
 from .bio_kb_verifier import verify_entities_against_kb
 from .bio_rigor_gate import verify_rigor_and_safety
 from .sensitivity import analyze_parameter_sensitivity_async, sensitivity_report_to_check
+
+
+def _run_structured_offline_sanity_checks(payload: Mapping[str, Any] | None) -> ProverCheckResult | None:
+    """Run deterministic offline primer/ORF/stoichiometry/thermodynamic checks when declared in `payload`."""
+    if not isinstance(payload, Mapping):
+        return None
+    domain_payload = payload.get("domain_payload")
+    src: Mapping[str, Any] = domain_payload if isinstance(domain_payload, Mapping) else payload
+
+    notes: list[str] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    ran = False
+
+    primers = src.get("primers")
+    if isinstance(primers, Mapping) and primers.get("forward"):
+        ran = True
+        p_res = check_primer_sanity(
+            str(primers["forward"]),
+            reverse_primer_seq=str(primers["reverse"]) if primers.get("reverse") else None,
+        )
+        notes.append(f"primer(len={p_res.length}, GC={p_res.gc_percent}%, Tm={p_res.tm_celsius}C)")
+        warnings.extend(p_res.warnings)
+        errors.extend(p_res.errors)
+
+    if src.get("cds_sequence"):
+        ran = True
+        raw_muts = src.get("mutations")
+        muts = [str(m) for m in raw_muts] if isinstance(raw_muts, (list, tuple)) else []
+        ref_prot = str(src["reference_protein"]) if src.get("reference_protein") else None
+        o_res = check_orf_and_mutation_indexing(
+            cds_sequence=str(src["cds_sequence"]),
+            reference_protein=ref_prot,
+            mutations=muts,
+        )
+        notes.append(f"orf(in_frame={o_res.in_frame}, aa_len={len(o_res.translated_protein)})")
+        warnings.extend(o_res.warnings)
+        errors.extend(o_res.errors)
+
+    stoich = src.get("stoichiometry")
+    if isinstance(stoich, Mapping) and "matrix" in stoich and "lower_bounds" in stoich and "upper_bounds" in stoich:
+        ran = True
+        f_res = check_fba_stoichiometric_feasibility(
+            stoich["matrix"],
+            stoich["lower_bounds"],
+            stoich["upper_bounds"],
+            objective=stoich.get("objective"),
+            atom_matrix=stoich.get("atom_matrix"),
+            exchange_reaction_indices=stoich.get("exchange_reaction_indices", ()),
+        )
+        notes.append(f"fba({f_res.status}: {f_res.detail})")
+        if not f_res.feasible:
+            errors.append(f"FBA/stoichiometric infeasibility: {f_res.detail}")
+
+    thermo = src.get("thermodynamics")
+    if isinstance(thermo, Mapping) and "delta_g0_prime_kj_mol" in thermo:
+        ran = True
+        t_res = check_thermodynamic_feasibility(
+            float(thermo["delta_g0_prime_kj_mol"]),
+            substrate_concs_m=thermo.get("substrate_concs_m"),
+            product_concs_m=thermo.get("product_concs_m"),
+            expected_direction=thermo.get("expected_direction", "forward"),
+            cycle_rate_pairs=thermo.get("cycle_rate_pairs"),
+            haldane_params=thermo.get("haldane_params"),
+        )
+        notes.append(f"thermo({t_res.detail})")
+        if not t_res.feasible:
+            errors.extend(t_res.violations)
+
+    if not ran:
+        return None
+
+    status: VerificationStatus = "FAILED" if errors else ("WARNING" if warnings else "VERIFIED")
+    return ProverCheckResult(
+        prover="bio_offline_sanity",
+        engine_used="vibe-sandbox-helpers",
+        code="structured_payload_checks",
+        status=status,
+        stdout="; ".join(notes),
+        stderr="; ".join(errors or warnings),
+    )
 
 
 def _default_gateway_allow_network() -> bool:
@@ -99,6 +187,12 @@ async def run_bio_verification_suite_async(
         )
         checks.append(p1)
         warnings.append("No quantitative bio-modeling script provided (Pillar 1 skipped).")
+
+    offline_chk = _run_structured_offline_sanity_checks(payload)
+    if offline_chk is not None:
+        checks.append(offline_chk)
+        if offline_chk.status == "WARNING":
+            warnings.append(offline_chk.stderr or "Offline bio sanity check returned warning.")
 
     p2 = await verify_entities_against_kb(entities, gw, expected_taxid=expected_taxid)
     checks.append(p2)

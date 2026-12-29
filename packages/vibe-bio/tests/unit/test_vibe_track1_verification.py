@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import subprocess  # nosec B404
 import sys
 
@@ -24,6 +23,7 @@ from vibe_bio.verifiers import (
     detect_correlated_parameter_pairs,
     generate_lhs_multipliers,
     run_bio_verification_suite_async,
+    validate_smiles_with_rdkit,
 )
 
 
@@ -109,6 +109,21 @@ async def test_sensitivity_catches_joint_interaction_and_log_space_fragility() -
     assert rep_log.fragile_to_unknowns is True
     assert "affinity_ratio" in rep_log.log_space_fragile_parameters
 
+    # 1D-first pruning skips log_order_of_magnitude for params already fragile in local_1d,
+    # and max_total_runs caps total perturbation executions.
+    rep_pruned = await analyze_parameter_sensitivity_async(
+        "k_on = 2.0\nk_off = 1.0\nRESULT_METRIC = k_on / k_off\nassert RESULT_METRIC > 1.0\n",
+        multipliers=(0.2, 5.0),
+        log_space_multipliers=(0.1, 10.0),
+        lhs_samples=4,
+        max_total_runs=5,
+        timeout_seconds=10.0,
+    )
+    assert rep_pruned.fragile_to_unknowns is True
+    assert all(p.sweep_kind == "local_1d" for p in rep_pruned.perturbations)
+    assert rep_pruned.runs_executed <= 5
+    assert rep_pruned.budget_exhausted is True
+
 
 @pytest.mark.unit
 async def test_suite_runs_sensitivity_sweep_by_default_and_supports_opt_out() -> None:
@@ -158,6 +173,24 @@ async def test_suite_runs_sensitivity_sweep_by_default_and_supports_opt_out() ->
         run_sensitivity_sweep=False,
     )
     assert all(c.prover != "bio_sensitivity" for c in artifact_opt_out.checks)
+
+    # Structured offline sanity checks wired into suite.py
+    artifact_offline = await run_bio_verification_suite_async(
+        "baseline_ratio = 50.0\nRESULT_METRIC = baseline_ratio\nassert RESULT_METRIC > 1.0\n",
+        entities=entities,
+        citations=["PMID:30190596"],
+        validation_plan=_valid_plan(),
+        payload={
+            "primers": {"forward": "GCTAGCTAGTCAGTCATGCACG", "reverse": "CGTGCATGACTGACTAGCTAGC"},
+            "cds_sequence": "ATGACTGAATATAAACTTGTGGTAGTTGGAGCTGGTTAA",
+            "mutations": ["G12C"],
+            "thermodynamics": {"delta_g0_prime_kj_mol": -10.0, "expected_direction": "forward"},
+        },
+        run_sensitivity_sweep=False,
+    )
+    offline_checks = [c for c in artifact_offline.checks if c.prover == "bio_offline_sanity"]
+    assert len(offline_checks) == 1
+    assert offline_checks[0].status == "VERIFIED", offline_checks[0].stderr
 
 
 @pytest.mark.unit
@@ -273,6 +306,27 @@ def test_thermodynamic_feasibility_delta_g_detailed_balance_and_haldane() -> Non
     assert haldane_bad.feasible is False
     assert haldane_bad.haldane_ok is False
 
+    # Extreme concentration exponents stay in log-space without math domain error,
+    # and non-finite Haldane parameters are rejected cleanly.
+    extreme_q = check_thermodynamic_feasibility(
+        delta_g0_prime_kj_mol=0.0,
+        substrate_concs_m={"S": 1.0},
+        product_concs_m={"P": 1e-200},
+        product_stoich={"P": 5.0},
+        expected_direction="forward",
+    )
+    assert extreme_q.feasible is True
+    assert extreme_q.reaction_quotient is None
+    assert extreme_q.delta_g_kj_mol is not None and extreme_q.delta_g_kj_mol < 0.0
+
+    inf_haldane = check_thermodynamic_feasibility(
+        delta_g0_prime_kj_mol=0.0,
+        expected_direction="any",
+        haldane_params={"k_cat_f": float("inf"), "k_m_s": 2.0, "k_cat_r": 1.0, "k_m_p": 5.0},
+    )
+    assert inf_haldane.feasible is False
+    assert inf_haldane.haldane_ok is False
+
 
 @pytest.mark.unit
 def test_offline_primer_orf_mutation_and_molecule_assay_helpers() -> None:
@@ -324,13 +378,20 @@ def test_offline_primer_orf_mutation_and_molecule_assay_helpers() -> None:
     assert aspirin.covalent_warheads == []
 
     acrylamide = check_molecule_assay_sanity("C=CC(=O)Nc1ccccc1", expect_covalent=False)
-    assert acrylamide.ok is True
+    assert acrylamide.ok is False
     assert "acrylamide" in acrylamide.covalent_warheads
-    assert any("Unexpected covalent warhead" in w for w in acrylamide.warnings)
+    assert any("Unexpected covalent warhead" in e for e in acrylamide.errors)
+
+    acrylamide_cov = check_molecule_assay_sanity("C=CC(=O)Nc1ccccc1", expect_covalent=True)
+    assert acrylamide_cov.ok is True
+    assert "acrylamide" in acrylamide_cov.covalent_warheads
+
+    ok_smi, _canon, alerts = validate_smiles_with_rdkit("C=CC(=O)Nc1ccccc1")
+    assert ok_smi is True
+    assert any("acrylamide" in a for a in alerts)
 
     bad_smi = check_molecule_assay_sanity("C1(CC")
     assert bad_smi.ok is False
-    assert math.isfinite(1.0)
 
 
 @pytest.mark.unit
@@ -354,18 +415,27 @@ def test_vibe_sandbox_zero_egress_isolation_and_profile_hardening() -> None:
     )
     assert proc.returncode == 0, proc.stderr
 
-    # Verify scipy.optimize.linprog is allowed while newly blocked I/O bio submodules are rejected.
+    # Verify scipy.optimize.linprog and vibe_sandbox_helpers are allowed while vibe_bio and I/O bio APIs are rejected.
     profile = build_vibe_sandbox_profile()
     validate_verification_ast(
-        "from scipy.optimize import linprog\nassert callable(linprog)\n",
+        "from scipy.optimize import linprog\n"
+        "from vibe_sandbox_helpers import check_dimensional_consistency\n"
+        "assert callable(linprog) and callable(check_dimensional_consistency)\n",
         require_assertion=True,
         profile=profile,
     )
     for bad in (
+        "import vibe_bio\nassert True",
         "import Bio.AlignIO\nassert True",
         "import Bio.KEGG\nassert True",
         "from Bio.PDB import PDBParser\nassert True",
+        "from Bio.PDB import FastMMCIFParser\nassert True",
+        "from Bio.PDB import MMCIF2Dict\nassert True",
         "from rdkit.Chem import PandasTools\nassert True",
+        "x = MolFromMol2File('a.mol2')\nassert True",
+        "x = MolToPDBFile(None, 'a.pdb')\nassert True",
+        "x = SmilesMolSupplier('a.smi')\nassert True",
+        "x = ForwardSDMolSupplier('a.sdf')\nassert True",
     ):
         with pytest.raises(UnsafeVerificationCodeError):
             validate_verification_ast(bad, require_assertion=True, profile=profile)

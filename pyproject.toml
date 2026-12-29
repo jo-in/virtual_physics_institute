@@ -92,6 +92,7 @@ files = [
     "packages/agentic-science-core/src/agentic_science_core",
     "packages/vpi-physics/src/vpi_physics",
     "packages/vibe-bio/src/vibe_bio",
+    "packages/vibe-bio/src/vibe_sandbox_helpers",
     "packages/vci-chemistry/src/vci_chemistry",
     "backend",
     "sandbox_service",

@@ -7,12 +7,12 @@ import time
 from collections.abc import Sequence
 
 from agentic_science_sandbox.models import ProverCheckResult
+from vibe_sandbox_helpers import check_molecule_assay_sanity
 
 from vibe_bio.bio_gateway import BioGatewayClient
 from vibe_bio.schemas import CanonicalBioEntity
 
 _POINT_MUTATION_RE = re.compile(r"^(?:[A-Za-z0-9_]+:)?([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY*])$")
-_SMILES_ALLOWED_RE = re.compile(r"^[A-Za-z0-9@+\-\[\]\(\)\\/=#$%.:*~]+$")
 _ENTITY_ACCESSION_RE = re.compile(
     r"\b(UniProt|HGNC|NCBI_Tax|PDB|AlphaFold|AFDB|ChEMBL):([A-Za-z0-9][A-Za-z0-9_.\-]{1,35})\b",
     re.IGNORECASE,
@@ -63,55 +63,17 @@ def parse_point_mutation(mutation: str) -> tuple[str, int, str] | None:
     return match.group(1), int(match.group(2)), match.group(3)
 
 
-def _balanced_smiles_delimiters(smiles: str) -> bool:
-    paren = 0
-    bracket = 0
-    for ch in smiles:
-        if ch == "(":
-            paren += 1
-        elif ch == ")":
-            paren -= 1
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            bracket -= 1
-        if paren < 0 or bracket < 0:
-            return False
-    return paren == 0 and bracket == 0
-
-
 def validate_smiles_with_rdkit(smiles: str) -> tuple[bool, str, list[str]]:
-    """Validate chemical SMILES/valence and check PAINS/Brenk alerts via RDKit (with syntax fallback)."""
-    raw = (smiles or "").strip()
-    if not raw:
-        return False, "Empty SMILES string.", []
-
-    try:
-        from rdkit import Chem
-        from rdkit.Chem import FilterCatalog
-    except ImportError:
-        if not _SMILES_ALLOWED_RE.match(raw) or not _balanced_smiles_delimiters(raw):
-            return False, f"Invalid SMILES syntax: {raw!r}.", []
-        return True, raw, ["RDKit not installed; performed syntax-only SMILES check (PAINS skipped)."]
-
-    mol = Chem.MolFromSmiles(raw)
-    if mol is None:
-        return False, f"Invalid SMILES or valence error: {raw!r}.", []
-
-    canonical = str(Chem.MolToSmiles(mol, canonical=True))
-    alerts: list[str] = []
-    try:
-        params = FilterCatalog.FilterCatalogParams()
-        params.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
-        params.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.BRENK)
-        catalog = FilterCatalog.FilterCatalog(params)
-        for match in catalog.GetMatches(mol):
-            desc = str(match.GetDescription()).strip()
-            if desc and desc not in alerts:
-                alerts.append(desc)
-    except Exception as exc:  # noqa: BLE001
-        alerts.append(f"PAINS/Brenk catalog check skipped ({type(exc).__name__}).")
-    return True, canonical, alerts
+    """Validate chemical SMILES/valence, physicochemical bounds, PAINS/Brenk, and covalent warheads."""
+    res = check_molecule_assay_sanity(smiles)
+    if not res.ok:
+        return False, "; ".join(res.errors) or f"Invalid SMILES: {smiles!r}.", []
+    alerts = list(res.warnings)
+    if res.covalent_warheads:
+        wh_msg = f"Covalent warhead(s) detected: {', '.join(res.covalent_warheads)}."
+        if wh_msg not in alerts:
+            alerts.append(wh_msg)
+    return True, res.canonical_smiles, alerts
 
 
 async def verify_entities_against_kb(
