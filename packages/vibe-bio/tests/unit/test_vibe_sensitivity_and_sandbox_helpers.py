@@ -1,4 +1,4 @@
-"""Unit tests for VIBE Track 1 (Issue #81): Pillar 1 quantitative, sensitivity, and offline sandbox rigor."""
+"""Unit tests for VIBE Pillar 1 sensitivity sweeps and offline stoichiometry, thermodynamic, sequence, and assay helpers."""
 
 from __future__ import annotations
 
