@@ -94,6 +94,7 @@ class MechanismStepNode(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     entities_involved: list[str] = Field(default_factory=list)
     evidence_grade: EvidenceGrade = "HYPOTHESIZED"
+    edge_evidence_grades: dict[str, EvidenceGrade] = Field(default_factory=dict)
     supporting_citations: list[str] = Field(default_factory=list)
     quantitative_code: str = ""
     verification_status: str = "PENDING"
@@ -138,8 +139,33 @@ class MechanismStepNode(BaseModel):
         return self.step_id
 
 
+class MechanismEdgeAssessment(BaseModel):
+    """Weakest-link evidence grading and experimental leverage for a directed MechanismDAG edge."""
+
+    source_id: str
+    target_id: str
+    edge_evidence_grade: EvidenceGrade = "HYPOTHESIZED"
+    propagated_evidence_grade: EvidenceGrade = "HYPOTHESIZED"
+    propagated_trust_tier: BioTrustTier = "UNVERIFIED"
+    downstream_reach: int = 1
+    leverage_score: float = 0.0
+    rationale: str = ""
+
+
+class MechanismBottleneckReport(BaseModel):
+    """Weakest-link DAG propagation and highest-leverage unverified edge report."""
+
+    propagated_node_grades: dict[str, EvidenceGrade] = Field(default_factory=dict)
+    propagated_node_trust_tiers: dict[str, BioTrustTier] = Field(default_factory=dict)
+    edges: list[MechanismEdgeAssessment] = Field(default_factory=list)
+    bottleneck_edge: MechanismEdgeAssessment | None = None
+    weakest_overall_grade: EvidenceGrade = "HYPOTHESIZED"
+    weakest_overall_trust_tier: BioTrustTier = "UNVERIFIED"
+    summary: str = ""
+
+
 class ExperimentalValidationPlan(BaseModel):
-    """Confounder-hardened wet-lab validation plan with abort threshold."""
+    """Confounder-hardened wet-lab validation plan with abort threshold and quantitative power binding."""
 
     assay_type: str
     model_system: str
@@ -151,7 +177,11 @@ class ExperimentalValidationPlan(BaseModel):
     quantitative_readout: str
     falsification_criterion: str
     abort_threshold: str
+    target_step_id: str = ""
     replicates_and_power: str = ""
+    power_analysis_code: str = ""
+    planned_sample_size: int | None = Field(default=None, ge=1)
+    target_effect_size: float | None = Field(default=None, gt=0.0)
     estimated_cost_time_note: str = ""
 
 

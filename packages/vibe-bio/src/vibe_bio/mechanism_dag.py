@@ -18,13 +18,42 @@ from pydantic import BaseModel, Field
 
 from .sandbox_plugin import run_bio_compute
 from .sandbox_profile import build_vibe_sandbox_profile
-from .schemas import MechanismStepNode
+from .schemas import (
+    BioTrustTier,
+    EvidenceGrade,
+    MechanismBottleneckReport,
+    MechanismEdgeAssessment,
+    MechanismStepNode,
+)
 
 MIN_PLAN_STEPS = 2
 MAX_PLAN_STEPS = 8
 _VALID_STAGES: frozenset[str] = frozenset(
     {"molecular_event", "cellular_pathway", "physiological_phenotype", "assay_readout"}
 )
+_EVIDENCE_GRADE_RANK: dict[EvidenceGrade, int] = {
+    "HYPOTHESIZED": 0,
+    "INFERRED": 1,
+    "ESTABLISHED": 2,
+}
+_TRUST_TIER_RANK: dict[BioTrustTier, int] = {
+    "UNVERIFIED": 0,
+    "SELF_VERIFIED_WEAK": 1,
+    "FRAGILE_TO_UNKNOWNS": 2,
+    "CONTESTED_IN_LITERATURE": 3,
+    "MODEL_CONSERVATION_CHECKED": 4,
+    "CONSISTENT_WITH_PUBLIC_KB": 5,
+    "UNCERTAINTY_QUANTIFIED": 6,
+    "TRACKS_CONVERGED_IN_SILICO": 7,
+}
+
+
+def _min_evidence_grade(*grades: EvidenceGrade) -> EvidenceGrade:
+    return min(grades, key=lambda g: _EVIDENCE_GRADE_RANK.get(g, 0))
+
+
+def _min_trust_tier(*tiers: BioTrustTier) -> BioTrustTier:
+    return min(tiers, key=lambda t: _TRUST_TIER_RANK.get(t, 0))
 
 
 class _AssertStripper(ast.NodeTransformer):
@@ -142,6 +171,122 @@ class MechanismDAG(BaseModel):
 
     def failing_lemmas(self) -> list[MechanismStepNode]:
         return [node for node in self.nodes.values() if node.verification_status == "FAILED"]
+
+    def _downstream_reach(self, step_id: str) -> int:
+        """Count nodes transitively reachable downstream from `step_id` (inclusive)."""
+        children: dict[str, list[str]] = {sid: [] for sid in self.nodes}
+        for sid, node in self.nodes.items():
+            for dep in node.depends_on:
+                if dep in children:
+                    children[dep].append(sid)
+        visited: set[str] = {step_id}
+        stack = [step_id]
+        while stack:
+            cur = stack.pop()
+            for nxt in children.get(cur, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        return len(visited)
+
+    def propagate_evidence_grades(self) -> tuple[dict[str, EvidenceGrade], dict[str, BioTrustTier]]:
+        """Propagate weakest-link `EvidenceGrade` and `BioTrustTier` topologically down DAG edges."""
+        if self.has_cycle():
+            raise ValueError("MechanismDAG contains a cycle; cannot propagate evidence grades.")
+        prop_grades: dict[str, EvidenceGrade] = {}
+        prop_tiers: dict[str, BioTrustTier] = {}
+        for sid in self.topological_order():
+            node = self.nodes[sid]
+            cur_grade: EvidenceGrade = node.evidence_grade
+            cur_tier: BioTrustTier = node.trust_tier
+            for dep_id in node.depends_on:
+                if dep_id not in self.nodes:
+                    continue
+                edge_grade = node.edge_evidence_grades.get(dep_id, cur_grade)
+                dep_grade = prop_grades.get(dep_id, self.nodes[dep_id].evidence_grade)
+                dep_tier = prop_tiers.get(dep_id, self.nodes[dep_id].trust_tier)
+                cur_grade = _min_evidence_grade(cur_grade, edge_grade, dep_grade)
+                cur_tier = _min_trust_tier(cur_tier, dep_tier)
+            prop_grades[sid] = cur_grade
+            prop_tiers[sid] = cur_tier
+        return prop_grades, prop_tiers
+
+    def analyze_bottlenecks(self) -> MechanismBottleneckReport:
+        """Grade every DAG edge by weakest-link evidence and surface the highest-leverage bottleneck."""
+        if not self.nodes:
+            return MechanismBottleneckReport(summary="MechanismDAG has no nodes.")
+        if self.has_cycle():
+            return MechanismBottleneckReport(summary="MechanismDAG contains a cycle; bottleneck analysis skipped.")
+
+        prop_grades, prop_tiers = self.propagate_evidence_grades()
+        edges: list[MechanismEdgeAssessment] = []
+        for target_id in self.topological_order():
+            target = self.nodes[target_id]
+            reach = self._downstream_reach(target_id)
+            for dep_id in dict.fromkeys(target.depends_on):
+                if dep_id not in self.nodes:
+                    continue
+                src = self.nodes[dep_id]
+                local_edge_grade = target.edge_evidence_grades.get(
+                    dep_id, _min_evidence_grade(src.evidence_grade, target.evidence_grade)
+                )
+                edge_prop_grade = _min_evidence_grade(prop_grades[dep_id], local_edge_grade, target.evidence_grade)
+                edge_prop_tier = _min_trust_tier(prop_tiers[dep_id], target.trust_tier)
+
+                # Higher weakness weight for HYPOTHESIZED (3) > INFERRED (2) > ESTABLISHED (1),
+                # boosted when either endpoint is not VERIFIED or trust tier is weak/unverified.
+                grade_weakness = 3 - _EVIDENCE_GRADE_RANK.get(local_edge_grade, 0)
+                unverified_bonus = 1.5 if (
+                    target.verification_status != "VERIFIED" or src.verification_status != "VERIFIED"
+                ) else 1.0
+                tier_weakness = 1.0 + (7 - _TRUST_TIER_RANK.get(edge_prop_tier, 0)) / 7.0
+                leverage = round(grade_weakness * unverified_bonus * tier_weakness * (1.0 + reach), 3)
+
+                edges.append(
+                    MechanismEdgeAssessment(
+                        source_id=dep_id,
+                        target_id=target_id,
+                        edge_evidence_grade=local_edge_grade,
+                        propagated_evidence_grade=edge_prop_grade,
+                        propagated_trust_tier=edge_prop_tier,
+                        downstream_reach=reach,
+                        leverage_score=leverage,
+                        rationale=(
+                            f"Edge {dep_id} -> {target_id}: local={local_edge_grade}, "
+                            f"propagated={edge_prop_grade}/{edge_prop_tier}, reach={reach}."
+                        ),
+                    )
+                )
+
+        # Prioritize unverified / non-ESTABLISHED edges for experimental testing.
+        unverified_or_weak = [
+            e
+            for e in edges
+            if e.edge_evidence_grade != "ESTABLISHED"
+            or self.nodes[e.target_id].verification_status != "VERIFIED"
+            or self.nodes[e.source_id].verification_status != "VERIFIED"
+        ]
+        candidates = unverified_or_weak or edges
+        bottleneck = max(candidates, key=lambda e: (e.leverage_score, e.downstream_reach)) if candidates else None
+
+        weakest_grade = _min_evidence_grade(*prop_grades.values())
+        weakest_tier = _min_trust_tier(*prop_tiers.values())
+        summary = (
+            f"Highest-leverage bottleneck edge: {bottleneck.source_id} -> {bottleneck.target_id} "
+            f"(grade={bottleneck.edge_evidence_grade}, propagated={bottleneck.propagated_evidence_grade}, "
+            f"reach={bottleneck.downstream_reach}, leverage={bottleneck.leverage_score:.2f})."
+            if bottleneck is not None
+            else f"No directed edges in MechanismDAG (weakest grade={weakest_grade})."
+        )
+        return MechanismBottleneckReport(
+            propagated_node_grades=prop_grades,
+            propagated_node_trust_tiers=prop_tiers,
+            edges=edges,
+            bottleneck_edge=bottleneck,
+            weakest_overall_grade=weakest_grade,
+            weakest_overall_trust_tier=weakest_tier,
+            summary=summary,
+        )
 
     def _transitive_deps(self, step_id: str) -> list[str]:
         seen: set[str] = set()
