@@ -79,6 +79,7 @@ class AuditPayload(_Payload):
 class SignoffPayload(_Payload):
     approved: bool
     caveats: list[_ShortItem] = Field(max_length=_MAX_LIST)
+    mismatches: list[_ShortItem] = Field(default_factory=list, max_length=_MAX_LIST)
 
 
 class CompSignoffPayload(_Payload):
@@ -583,8 +584,9 @@ REFEREE_SIGNOFF_JSON_SCHEMA: dict[str, Any] = {
     "properties": {
         "approved": {"type": "boolean"},
         "caveats": {"type": "array", "items": {"type": "string"}},
+        "mismatches": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["approved", "caveats"],
+    "required": ["approved", "caveats", "mismatches"],
     "additionalProperties": False,
 }
 

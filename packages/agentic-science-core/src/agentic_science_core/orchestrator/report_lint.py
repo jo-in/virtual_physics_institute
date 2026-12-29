@@ -33,9 +33,11 @@ _SELF_CORRECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "self_correction_recompute",
         re.compile(
             r"\b(?:Actually,\s+let\s+(?:us|me)\s+(?:re-?compute|re-?evaluate|re-?calculate|check)"
-            r"|Let\s+(?:us|me)\s+(?:re-?compute|re-?evaluate|re-?calculate)\b"
+            r"|Let\s+(?:us|me)\s+(?:re-?compute|re-?evaluate|re-?calculate|double-?check)\b"
+            r"|(?:Re-?evaluating|Re-?computing|Re-?calculating|Double-?checking)\s+(?:carefully|this|that|now|again)\b"
+            r"|^(?:Re-?evaluating|Re-?computing|Re-?calculating)\s*:"
             r"|Oops[,!]|Sorry,\s+(?:that|I|let))\b",
-            re.IGNORECASE,
+            re.IGNORECASE | re.MULTILINE,
         ),
     ),
     (

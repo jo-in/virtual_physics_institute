@@ -2300,77 +2300,187 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
         signoff_referee_id, allow_reserve=True
     ):
         signoff_referee = session.agents[signoff_referee_id]
-        session._move_agent(
-            signoff_referee_id,
-            ZoneId.CHALKBOARD,
-            "Signing off validity boundaries on final manuscript",
-            "Reviewing manuscript validity boundaries, caveats, and verification status.",
-        )
-        manuscript_digest = {
-            "title": report_title,
-            "winning_proposal_id": winner.proposal_id,
-            "final_verification_status": final_verif.status,
-            "ste100_excerpt": ste100_md[:1200],
-            "technical_paper_excerpt": tech_paper_md[:12000],
-            "verified_script_code": final_code[:2000],
-            "verified_script_stdout": final_verif.stdout[:1200],
-            "manuscript_lint_issues": [
-                f"[part1:{i.code}] {i.excerpt}" for i in ste_lint_issues[:4]
-            ]
-            + [
-                f"[part2:{i.code}] {i.excerpt}" for i in paper_lint_issues[:6]
-            ],
-            "unresolved_critiques": [
-                {
-                    "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
-                    "severity": c.severity,
-                    "objection": c.objection[:180],
-                }
-                for c in session.critiques
-                if not c.resolved
-            ][-6:],
-        }
-        signoff_fallback: dict[str, Any] = {
-            "approved": final_verif.status == "VERIFIED" and not has_blocking_lint_issues(paper_lint_issues),
-            "caveats": [],
-        }
         signoff_live = session.llm.is_live_for_agent(signoff_referee_id)
-        signoff_call = await session.llm.call_agent_json_ex(
-            agent_id=signoff_referee_id,
-            agent_Role_prompt=(
-                f"You are {signoff_referee.profile.name}, {signoff_referee.profile.role_title}."
-            ),
-            phase=session.phase.value,
-            generation=session.generation,
-            purpose="Phase-5 Final Referee Sign-off",
-            user_prompt=(
-                f"Manuscript Digest: {json.dumps(manuscript_digest)}\n"
-                "Confirm validity boundaries and perform a final consistency audit: "
-                "(1) compare every intermediate expression, coefficient, or matrix element stated "
-                "in technical_paper_excerpt against verified_script_code and verified_script_stdout; "
-                "(2) reject (set approved=false and record an explicit caveat) if the manuscript "
-                "contains inline self-corrections, unresolved working, or equations contradicting the "
-                "verified script; (3) list any validity-boundary caveats in plain UTF-8 text (no raw "
-                "\\uXXXX escapes). Return JSON: {approved (bool), caveats (list[str])}."
-            ),
-            fallback_payload=signoff_fallback,
-            allow_reserve=True,
-            json_schema=REFEREE_SIGNOFF_JSON_SCHEMA,
-            schema_name="vpi_referee_signoff",
-        )
-        if signoff_live and signoff_call.fallback_reason is not None:
-            signoff_referee.status_text = f"Sign-off failed ({signoff_call.fallback_reason})"
-            caveat_parts.append(
-                f"Final referee sign-off did not complete ({signoff_call.fallback_reason})."
+
+        async def _run_referee_signoff_pass(
+            *,
+            purpose_label: str,
+            cur_paper_md: str,
+            cur_paper_lint: list[ReportLintIssue],
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            session._move_agent(
+                signoff_referee_id,
+                ZoneId.CHALKBOARD,
+                "Signing off validity boundaries on final manuscript",
+                "Reviewing manuscript validity boundaries, script-vs-prose consistency, and verification status.",
             )
-            session._check_live_llm_breaker("Phase 5 referee sign-off")
-        else:
-            signoff = coerce_payload(
-                signoff_call.data,
+            manuscript_digest = {
+                "title": report_title,
+                "winning_proposal_id": winner.proposal_id,
+                "final_verification_status": final_verif.status,
+                "ste100_excerpt": ste100_md[:1200],
+                "technical_paper_excerpt": cur_paper_md[:12000],
+                "verified_script_code": final_code[:2000],
+                "verified_script_stdout": final_verif.stdout[:1200],
+                "manuscript_lint_issues": [
+                    f"[part1:{i.code}] {i.excerpt}" for i in ste_lint_issues[:4]
+                ]
+                + [
+                    f"[part2:{i.code}] {i.excerpt}" for i in cur_paper_lint[:6]
+                ],
+                "unresolved_critiques": [
+                    {
+                        "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
+                        "severity": c.severity,
+                        "objection": c.objection[:180],
+                    }
+                    for c in session.critiques
+                    if not c.resolved
+                ][-6:],
+            }
+            signoff_fallback: dict[str, Any] = {
+                "approved": final_verif.status == "VERIFIED" and not has_blocking_lint_issues(cur_paper_lint),
+                "caveats": [],
+                "mismatches": [],
+            }
+            call = await session.llm.call_agent_json_ex(
+                agent_id=signoff_referee_id,
+                agent_Role_prompt=(
+                    f"You are {signoff_referee.profile.name}, {signoff_referee.profile.role_title}."
+                ),
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose=purpose_label,
+                user_prompt=(
+                    f"Manuscript Digest: {json.dumps(manuscript_digest)}\n"
+                    "Confirm validity boundaries and perform a final consistency audit: "
+                    "(1) compare every intermediate expression, matrix element, and coefficient stated "
+                    "in technical_paper_excerpt against verified_script_code and verified_script_stdout, "
+                    "listing EVERY disagreeing matrix element, coefficient, or equation in `mismatches` "
+                    "(return [] if all match); "
+                    "(2) set `approved=false` if `mismatches` is non-empty or if the manuscript contains "
+                    "inline self-corrections or unresolved working; "
+                    "(3) put physical validity-boundary notes in `caveats` in plain UTF-8 text (no raw "
+                    "\\uXXXX escapes), kept separate from `mismatches`. "
+                    "Return JSON: {approved (bool), caveats (list[str]), mismatches (list[str])}."
+                ),
+                fallback_payload=signoff_fallback,
+                allow_reserve=True,
+                json_schema=REFEREE_SIGNOFF_JSON_SCHEMA,
+                schema_name="vpi_referee_signoff",
+            )
+            if signoff_live and call.fallback_reason is not None:
+                return None, call.fallback_reason
+            coerced = coerce_payload(
+                call.data,
                 SignoffPayload,
                 signoff_fallback,
                 context="phase5:referee_signoff",
             )
+            return coerced, None
+
+        signoff, signoff_err = await _run_referee_signoff_pass(
+            purpose_label="Phase-5 Final Referee Sign-off",
+            cur_paper_md=tech_paper_md,
+            cur_paper_lint=paper_lint_issues,
+        )
+        if signoff is None:
+            signoff_referee.status_text = f"Sign-off failed ({signoff_err})"
+            caveat_parts.append(
+                f"Final referee sign-off did not complete ({signoff_err})."
+            )
+            session._check_live_llm_breaker("Phase 5 referee sign-off")
+        else:
+            ref_mismatches = [
+                cleaned
+                for m in signoff.get("mismatches", [])
+                if (cleaned := sanitize_caveat_text(str(m)))
+            ]
+            # If the Referee found Part II vs executed-script mismatches, send back ONCE for correction.
+            if is_custom_live and ref_mismatches:
+                session._emit(
+                    "manuscript_referee_mismatches_flagged",
+                    {"mismatches": ref_mismatches, "attempt": 1},
+                )
+                if paper_theorist_id is not None and session.budget.can_spend(
+                    paper_theorist_id, allow_reserve=True
+                ):
+                    paper_theorist = session.agents[paper_theorist_id]
+                    session._move_agent(
+                        paper_theorist_id,
+                        ZoneId.CHALKBOARD,
+                        "Correcting Part II equations flagged by Referee against executed script",
+                        "Revising intermediate matrix elements and coefficients to match the verified script.",
+                    )
+                    fix_call = await session.llm.call_agent_json_ex(
+                        agent_id=paper_theorist_id,
+                        agent_Role_prompt=(
+                            f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title}. "
+                            "Fix every discrepancy flagged by the Referee so every stated matrix element, "
+                            "intermediate expression, and coefficient matches the executed script."
+                        ),
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose="Phase-5 Part II Referee Mismatch Correction",
+                        user_prompt=build_manuscript_lint_rewrite_prompt(
+                            report_title,
+                            tech_paper_md,
+                            [f"[referee_mismatch] {m}" for m in ref_mismatches],
+                            final_code,
+                            final_verif.stdout,
+                        ),
+                        fallback_payload={
+                            "title": report_title,
+                            "technical_paper_markdown": tech_paper_md,
+                        },
+                        allow_reserve=True,
+                        json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
+                        schema_name="vpi_technical_paper",
+                        block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
+                    )
+                    if fix_call.fallback_reason is None:
+                        fixed_md = fix_call.data.get("technical_paper_markdown")
+                        fixed_title = fix_call.data.get("title")
+                        if isinstance(fixed_md, str) and fixed_md.strip():
+                            tech_paper_md = fixed_md
+                        if isinstance(fixed_title, str) and fixed_title.strip():
+                            report_title = fixed_title.strip()
+                        paper_lint_issues = lint_report_markdown(tech_paper_md)
+                        if session.budget.can_spend(signoff_referee_id, allow_reserve=True):
+                            recheck, recheck_err = await _run_referee_signoff_pass(
+                                purpose_label="Phase-5 Final Referee Re-check",
+                                cur_paper_md=tech_paper_md,
+                                cur_paper_lint=paper_lint_issues,
+                            )
+                            if recheck is not None:
+                                signoff = recheck
+                                ref_mismatches = [
+                                    cleaned
+                                    for m in signoff.get("mismatches", [])
+                                    if (cleaned := sanitize_caveat_text(str(m)))
+                                ]
+                            elif recheck_err:
+                                caveat_parts.append(
+                                    f"Referee re-check after mismatch correction did not complete ({recheck_err})."
+                                )
+
+                # If mismatches still remain after the single correction pass, fail the verification.
+                if ref_mismatches:
+                    final_verif.status = "FAILED"
+                    final_verif.trust_level = "UNVERIFIED"
+                    mismatch_summary = "; ".join(ref_mismatches[:4])
+                    fail_note = (
+                        "Manuscript rejected by Referee after correction pass due to remaining "
+                        f"script-vs-derivation mismatches: {mismatch_summary}"
+                    )
+                    final_verif.stderr = (
+                        f"{final_verif.stderr}\n{fail_note}".strip()
+                        if final_verif.stderr
+                        else fail_note
+                    )
+                    if fail_note not in caveat_parts:
+                        caveat_parts.append(fail_note)
+
             ref_caveats = [
                 cleaned
                 for c in signoff["caveats"]
@@ -2382,19 +2492,23 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                         caveat_parts.append(cav)
                 bullets = "\n".join(f"- {cav}" for cav in ref_caveats)
                 tech_paper_md = f"{tech_paper_md.rstrip()}\n\n### Referee Sign-Off Caveats\n{bullets}\n"
-                status_word = "approved" if signoff["approved"] else "conditional"
+                status_word = "approved" if (signoff["approved"] and not ref_mismatches) else "rejected"
                 signoff_referee.last_speech = (
                     f"Referee sign-off ({status_word}): {'; '.join(ref_caveats)[:220]}"
                 )
             else:
                 signoff_referee.last_speech = (
                     "Verified validity boundaries, limiting cases, and STE-100 clarity."
-                    if signoff["approved"]
-                    else "Referee sign-off completed with reservations."
+                    if (signoff["approved"] and not ref_mismatches)
+                    else "Referee sign-off rejected manuscript due to unresolved mismatches."
                 )
             session._emit(
                 "manuscript_signed_off",
-                {"approved": bool(signoff["approved"]), "caveats": ref_caveats},
+                {
+                    "approved": bool(signoff["approved"]) and not bool(ref_mismatches),
+                    "caveats": ref_caveats,
+                    "mismatches": ref_mismatches,
+                },
             )
 
     if session.live_llm_failures:
