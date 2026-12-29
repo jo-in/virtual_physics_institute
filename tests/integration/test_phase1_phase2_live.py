@@ -60,7 +60,7 @@ def _make_failed_proposal(proposal_id: str = "P1", author_id: str = "theorist") 
         proposal_id=proposal_id,
         title="Broken Casimir Normalization",
         author_id=author_id,
-        author_name="Dr. Emmy Noether" if author_id == "theorist" else "Dr. Lev Landau",
+        author_name="Theory Chair" if author_id == "theorist" else "Compute Lead",
         generation=1,
         physical_regime="3+1D QED",
         assumptions=["Parallel plates"],
@@ -103,7 +103,7 @@ async def test_phase1_passes_live_arxiv_constraint_text_and_neutral_speech(
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
         seen_prompts.append(user_prompt)
-        if "Dr. Lev Landau" in system_prompt:
+        if "Compute Lead" in system_prompt:
             raise RuntimeError("simulated single-agent failure")
         return _casimir_proposal_json(
             title="Zeta-Regularized Casimir Plate Energy",
@@ -191,7 +191,7 @@ async def test_phase2_live_repairs_failed_p1_across_multiple_retries(
     p1 = session.proposals[0]
     assert p1.verification.status == "VERIFIED"
     assert p1.verification.repair_attempts == 2
-    assert p1.verification.patched_by == "Leo Alvarez"
+    assert p1.verification.patched_by == "Emergence Fellow"
 
     patches = [e for e in session.events if e.event_type == "scholar_patch_applied"]
     assert len(patches) == 2
@@ -236,7 +236,7 @@ async def test_phase2_live_falls_back_to_author_when_scholar2_budget_exhausted(
 
     p1 = session.proposals[0]
     assert p1.verification.status == "VERIFIED"
-    assert p1.verification.patched_by == "Dr. Emmy Noether"
+    assert p1.verification.patched_by == "Theory Chair"
     assert session.budget.used("scholar_2") == 4
 
 

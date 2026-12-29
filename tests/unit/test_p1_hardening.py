@@ -95,7 +95,7 @@ def test_p1_11_mcts_intrinsic_ranking_and_progressive_widening() -> None:
             proposal_id=pid,
             title=f"Prop {pid}",
             author_id="theorist",
-            author_name="Noether",
+            author_name="Theory Chair",
             generation=1,
             physical_regime="test",
             assumptions=["a1"],
@@ -115,7 +115,7 @@ def test_p1_11_mcts_intrinsic_ranking_and_progressive_widening() -> None:
         branch_label="Strong",
         proposal=p_strong,
         author_id="theorist",
-        author_name="Noether",
+        author_name="Theory Chair",
         blackboard_snapshot={},
     )
     tree.backpropagate("N-P1", 0.95)
@@ -125,7 +125,7 @@ def test_p1_11_mcts_intrinsic_ranking_and_progressive_widening() -> None:
         branch_label="Weak Child",
         proposal=p_weak,
         author_id="theorist",
-        author_name="Noether",
+        author_name="Theory Chair",
         blackboard_snapshot={},
     )
     tree.backpropagate("N-P2", 0.2)

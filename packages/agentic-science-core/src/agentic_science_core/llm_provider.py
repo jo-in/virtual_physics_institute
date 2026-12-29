@@ -395,7 +395,7 @@ DECORRELATION_PRESET_SPECS: dict[str, dict[str, Any]] = {
     },
     "frontier_decorrelated": {
         "label": "Frontier Multi-Lab Decorrelated (Gemini + Claude + o3 + DeepSeek)",
-        "description": "Assigns distinct frontier reasoning families across proposers and isolates Dr. Pauli (Referee) on Anthropic Claude.",
+        "description": "Assigns distinct frontier reasoning families across proposers and isolates the Chief Referee on Anthropic Claude.",
         "assignments": {
             "theorist": LLMConfig(
                 provider="gemini", model="gemini-3.8-flash", reasoning_effort="high"

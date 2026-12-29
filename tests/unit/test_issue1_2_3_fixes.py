@@ -53,7 +53,7 @@ def test_issue1_coerce_script_assessments_and_report_markdown() -> None:
     rep = DualFormatReport(
         title="Neutron Lifetime Study",
         winning_proposal_id="P1",
-        contributors=["Dr. Noether"],
+        contributors=["Theory Chair"],
         generations_completed=2,
         total_llm_calls_used=12,
         ste100_plain_english_markdown="Summary.",
@@ -188,7 +188,7 @@ def test_issue3_incomplete_report_markdown_marks_incomplete_prominently() -> Non
     rep = DualFormatReport(
         title="Casimir Energy Study",
         winning_proposal_id="P1",
-        contributors=["Dr. Noether"],
+        contributors=["Theory Chair"],
         generations_completed=1,
         total_llm_calls_used=8,
         ste100_plain_english_markdown="Partial summary.",
@@ -207,7 +207,7 @@ def _make_prop(pid: str, score: float, trust: str, *, tests_claim: bool | None =
         proposal_id=pid,
         title=f"Proposal {pid}",
         author_id="theorist",
-        author_name="Noether",
+        author_name="Theory Chair",
         generation=2,
         physical_regime="test",
         assumptions=["a1"],

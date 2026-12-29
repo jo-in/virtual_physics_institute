@@ -42,7 +42,7 @@ def _make_proposal(pid: str, sympy_code: str, ansatz: str = r"\mathcal{E}(a) = -
         proposal_id=pid,
         title=f"Casimir Ansatz {pid}",
         author_id="theorist",
-        author_name="Dr. Emmy Noether",
+        author_name="Theory Chair",
         physical_regime="3+1D PEC parallel plates",
         assumptions=["Natural units hbar = c = 1"],
         core_ansatz_latex=ansatz,

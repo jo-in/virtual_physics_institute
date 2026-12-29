@@ -39,7 +39,7 @@ def _casimir_proposal(pid: str = "P1") -> Proposal:
         proposal_id=pid,
         title="Zeta-Regularized Casimir Plate Energy",
         author_id="theorist",
-        author_name="Dr. Emmy Noether",
+        author_name="Theory Chair",
         generation=1,
         physical_regime="3+1D QED between parallel PEC plates",
         assumptions=["Dirichlet/PEC plates at separation a"],
@@ -73,9 +73,9 @@ async def test_e1_custom_live_phase5_verifies_winner_and_never_falls_back_to_qcd
     session.phase = PhaseId.REFEREE_GATE_VOTE
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
-        if "Dr. Vera Rubin" in system_prompt or "Dr. Emmy Noether" in system_prompt:
+        if "Observational Lead" in system_prompt or "Theory Chair" in system_prompt:
             raise RuntimeError("drafting endpoint down")
-        if "Dr. Lev Landau" in system_prompt:
+        if "Compute Lead" in system_prompt:
             return json.dumps({"verified": True, "summary": "SymPy check passed."})
         return json.dumps({"approved": True, "caveats": []})
 
@@ -110,7 +110,7 @@ async def test_e2_phase5_computational_and_referee_signoffs_receive_context_and_
             generation=1,
             round_number=1,
             reviewer_id="referee",
-            reviewer_name="Dr. Wolfgang Pauli",
+            reviewer_name="Chief Referee",
             target_proposal_id="P1",
             target_step_number=1,
             severity="MAJOR",
@@ -124,12 +124,12 @@ async def test_e2_phase5_computational_and_referee_signoffs_receive_context_and_
     referee_prompts: list[str] = []
 
     async def _fake_dispatch(cfg: LLMConfig, system_prompt: str, user_prompt: str) -> str:
-        if "Dr. Lev Landau" in system_prompt:
+        if "Compute Lead" in system_prompt:
             comp_prompts.append(user_prompt)
             return json.dumps(
                 {"verified": True, "summary": "SymPy confirmed zeta(-3)=1/120 exactly."}
             )
-        if "Dr. Vera Rubin" in system_prompt:
+        if "Observational Lead" in system_prompt:
             return json.dumps(
                 {
                     "ste100_markdown": (
@@ -138,7 +138,7 @@ async def test_e2_phase5_computational_and_referee_signoffs_receive_context_and_
                     )
                 }
             )
-        if "Dr. Emmy Noether" in system_prompt:
+        if "Theory Chair" in system_prompt:
             return json.dumps(
                 {
                     "title": "Casimir Energy Between Parallel Conducting Plates",

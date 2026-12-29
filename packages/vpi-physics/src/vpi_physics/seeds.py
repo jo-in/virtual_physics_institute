@@ -6,82 +6,92 @@ from datetime import UTC, datetime
 from typing import Any
 
 PHYSICS_SEED_MARKER = "seed:physics:v1"
+PHYSICS_SEED_V2_MARKER = "seed:physics:v2"
+
+_LEGACY_TO_ROLE_ROSTER_RENAMES: tuple[tuple[str, str, str, str], ...] = (
+    ("theorist", "Dr. Emmy Noether", "Theory Chair", "TC"),
+    ("computational", "Dr. Lev Landau", "Compute Lead", "CL"),
+    ("phenomenologist", "Dr. Vera Rubin", "Observational Lead", "OL"),
+    ("referee", "Dr. Wolfgang Pauli", "Chief Referee", "CR"),
+    ("scholar_1", "Maya Lin", "Geometry Fellow", "GF"),
+    ("scholar_2", "Leo Alvarez", "Emergence Fellow", "EF"),
+)
 
 _DEFAULT_RESEARCHERS: tuple[tuple[Any, ...], ...] = (
     (
         "theorist",
-        "Dr. Emmy Noether",
+        "Theory Chair",
         "Formal Theorist",
         "Symmetries, gauge/Lorentz invariance, unitarity, anomaly cancellation, asymptotic limits",
         "chalkboard",
         0,
         "#60a5fa",
-        "EN",
+        "TC",
         1,
         1,
         "formal_theorist",
     ),
     (
         "computational",
-        "Dr. Lev Landau",
+        "Compute Lead",
         "Computational & Lattice Specialist",
         "SymPy symbolic proofs, natural-unit dimensional checks, non-perturbative & lattice scaling",
         "compute_lab",
         0,
         "#34d399",
-        "LL",
+        "CL",
         1,
         1,
         "computational",
     ),
     (
         "phenomenologist",
-        "Dr. Vera Rubin",
+        "Observational Lead",
         "Phenomenologist & Observationalist",
         "arXiv literature grounding, PDG/collider/cosmological bounds, falsifiable observables",
         "library",
         0,
         "#f59e0b",
-        "VR",
+        "OL",
         1,
         1,
         "phenomenologist",
     ),
     (
         "referee",
-        "Dr. Wolfgang Pauli",
+        "Chief Referee",
         "Adversarial Referee",
         "Counterexamples, hidden assumptions, sign/prefactor errors, and no-go theorems",
         "podium",
         0,
         "#f87171",
-        "WP",
+        "CR",
         1,
         1,
         "referee",
     ),
     (
         "scholar_1",
-        "Maya Lin",
+        "Geometry Fellow",
         "PhD Scholar (Quantum Info & Geometry)",
         "Cross-stage wildcard: holographic/entanglement dualities, geometric shortcuts, lateral ansätze",
         "scholars_commons",
         1,
         "#c084fc",
-        "ML",
+        "GF",
         1,
         1,
         "scholar",
     ),
     (
         "scholar_2",
-        "Leo Alvarez",
+        "Emergence Fellow",
         "PhD Scholar (Emergent & Non-Perturbative)",
         "Cross-stage wildcard: effective toy models, SymPy rescue patches, bridging deadlocked derivations",
         "scholars_commons",
         1,
         "#2dd4bf",
-        "LA",
+        "EF",
         1,
         1,
         "repair_scholar",
@@ -248,56 +258,49 @@ _DEFAULT_PROJECTS: tuple[tuple[Any, ...], ...] = (
 
 
 def seed_physics_defaults(store: Any) -> bool:
-    """Seed canonical VPI researchers and projects once per store.
+    """Seed canonical VPI researchers and projects once per store (v1 + v2).
 
-    Guarded by ``PHYSICS_SEED_MARKER`` in ``<prefix>schema_migrations`` so that
-    user-deleted projects or soft-deleted researchers are never resurrected on restart.
-    Returns ``True`` if seeding ran, or ``False`` if the marker was already present.
+    Guarded by ``PHYSICS_SEED_MARKER`` and ``PHYSICS_SEED_V2_MARKER`` in
+    ``<prefix>schema_migrations`` so that user-deleted projects, soft-deleted
+    researchers, or user-customized names are never overwritten on restart.
+    Returns ``True`` if any seed step ran, or ``False`` if all markers were already present.
     """
     now = datetime.now(UTC).isoformat()
+    seeded_any = False
     with store.connection() as conn:
         cur = conn.cursor()
+        insert_marker_sql = store.adapt_sql(
+            """
+            INSERT INTO vpi_schema_migrations (version, applied_at)
+            VALUES (?, ?)
+            ON CONFLICT (version) DO NOTHING
+            """
+        )
+
         cur.execute(
             store.adapt_sql("SELECT version FROM vpi_schema_migrations WHERE version = ?"),
             (PHYSICS_SEED_MARKER,),
         )
-        if cur.fetchone() is not None:
-            return False
-
-        insert_researcher_sql = store.adapt_sql(
-            """
-            INSERT INTO vpi_researchers (
-                agent_id, name, role_title, specialty, home_zone,
-                is_scholar, avatar_color, initials, is_default, is_active,
-                created_at, updated_at, role
+        if cur.fetchone() is None:
+            insert_researcher_sql = store.adapt_sql(
+                """
+                INSERT INTO vpi_researchers (
+                    agent_id, name, role_title, specialty, home_zone,
+                    is_scholar, avatar_color, initials, is_default, is_active,
+                    created_at, updated_at, role
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (agent_id) DO NOTHING
+                """
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (agent_id) DO NOTHING
-            """
-        )
-        update_role_sql = store.adapt_sql(
-            """
-            UPDATE vpi_researchers
-            SET role = ?
-            WHERE agent_id = ? AND is_default = 1 AND role = 'proposer'
-            """
-        )
-        for row in _DEFAULT_RESEARCHERS:
-            (
-                agent_id,
-                name,
-                role_title,
-                specialty,
-                home_zone,
-                is_scholar,
-                avatar_color,
-                initials,
-                is_default,
-                is_active,
-                role,
-            ) = row
-            cur.execute(
-                insert_researcher_sql,
+            update_role_sql = store.adapt_sql(
+                """
+                UPDATE vpi_researchers
+                SET role = ?
+                WHERE agent_id = ? AND is_default = 1 AND role = 'proposer'
+                """
+            )
+            for row in _DEFAULT_RESEARCHERS:
                 (
                     agent_id,
                     name,
@@ -309,60 +312,87 @@ def seed_physics_defaults(store: Any) -> bool:
                     initials,
                     is_default,
                     is_active,
-                    now,
-                    now,
                     role,
-                ),
-            )
-            cur.execute(update_role_sql, (role, agent_id))
+                ) = row
+                cur.execute(
+                    insert_researcher_sql,
+                    (
+                        agent_id,
+                        name,
+                        role_title,
+                        specialty,
+                        home_zone,
+                        is_scholar,
+                        avatar_color,
+                        initials,
+                        is_default,
+                        is_active,
+                        now,
+                        now,
+                        role,
+                    ),
+                )
+                cur.execute(update_role_sql, (role, agent_id))
 
-        insert_project_sql = store.adapt_sql(
-            """
-            INSERT INTO vpi_projects (
-                project_id, title, core_question, boundary_conditions, symmetries, known_constraints,
-                search_mode, is_default, requires_live_llm, created_at, updated_at, domain_id
+            insert_project_sql = store.adapt_sql(
+                """
+                INSERT INTO vpi_projects (
+                    project_id, title, core_question, boundary_conditions, symmetries, known_constraints,
+                    search_mode, is_default, requires_live_llm, created_at, updated_at, domain_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (project_id) DO NOTHING
+                """
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (project_id) DO NOTHING
-            """
-        )
-        for proj in _DEFAULT_PROJECTS:
-            cur.execute(insert_project_sql, proj)
+            for proj in _DEFAULT_PROJECTS:
+                cur.execute(insert_project_sql, proj)
 
-        # Back-fill pre-007 preset sessions that were unassigned or temporarily assigned to 'legacy'.
-        cur.execute(
-            store.adapt_sql(
-                """
-                UPDATE vpi_sessions
-                SET project_id = scenario_key
-                WHERE project_id IN ('', 'legacy')
-                  AND EXISTS (
-                      SELECT 1 FROM vpi_projects p
-                      WHERE p.project_id = vpi_sessions.scenario_key
-                        AND p.core_question = vpi_sessions.problem
-                  )
-                """
+            # Back-fill pre-007 preset sessions that were unassigned or temporarily assigned to 'legacy'.
+            cur.execute(
+                store.adapt_sql(
+                    """
+                    UPDATE vpi_sessions
+                    SET project_id = scenario_key
+                    WHERE project_id IN ('', 'legacy')
+                      AND EXISTS (
+                          SELECT 1 FROM vpi_projects p
+                          WHERE p.project_id = vpi_sessions.scenario_key
+                            AND p.core_question = vpi_sessions.problem
+                      )
+                    """
+                )
             )
-        )
-        # Remove empty 'legacy' placeholder project if all pre-007 sessions were matched to presets.
-        cur.execute(
-            store.adapt_sql(
-                """
-                DELETE FROM vpi_projects
-                WHERE project_id = 'legacy'
-                  AND NOT EXISTS (SELECT 1 FROM vpi_sessions WHERE project_id = 'legacy')
-                """
+            # Remove empty 'legacy' placeholder project if all pre-007 sessions were matched to presets.
+            cur.execute(
+                store.adapt_sql(
+                    """
+                    DELETE FROM vpi_projects
+                    WHERE project_id = 'legacy'
+                      AND NOT EXISTS (SELECT 1 FROM vpi_sessions WHERE project_id = 'legacy')
+                    """
+                )
             )
-        )
 
+            cur.execute(insert_marker_sql, (PHYSICS_SEED_MARKER, now))
+            seeded_any = True
+
+        # v2: Migrate legacy historical-scientist roster names to role-based titles
+        # for existing stores without overwriting any user-customized names.
         cur.execute(
-            store.adapt_sql(
-                """
-                INSERT INTO vpi_schema_migrations (version, applied_at)
-                VALUES (?, ?)
-                ON CONFLICT (version) DO NOTHING
-                """
-            ),
-            (PHYSICS_SEED_MARKER, now),
+            store.adapt_sql("SELECT version FROM vpi_schema_migrations WHERE version = ?"),
+            (PHYSICS_SEED_V2_MARKER,),
         )
-    return True
+        if cur.fetchone() is None:
+            rename_sql = store.adapt_sql(
+                """
+                UPDATE vpi_researchers
+                SET name = ?, initials = ?, updated_at = ?
+                WHERE agent_id = ? AND is_default = 1 AND name = ?
+                """
+            )
+            for agent_id, legacy_name, new_name, new_initials in _LEGACY_TO_ROLE_ROSTER_RENAMES:
+                cur.execute(rename_sql, (new_name, new_initials, now, agent_id, legacy_name))
+            cur.execute(insert_marker_sql, (PHYSICS_SEED_V2_MARKER, now))
+            seeded_any = True
+
+    return seeded_any

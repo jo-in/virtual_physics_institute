@@ -35,7 +35,7 @@ async def test_phase5_lint_gate_rewrites_dirty_manuscript_and_sanitizes_caveats(
         proposal_id="P-G1-1",
         generation=1,
         author_id=next(iter(session.agents)),
-        author_name="Dr. Emmy Noether",
+        author_name="Theory Chair",
         title="Quartic-Sextic Oscillator",
         core_ansatz_latex=r"E_0 = \frac{1}{2} + \frac{3}{4}g + \frac{15}{8}h",
         steps=[
@@ -164,7 +164,7 @@ async def test_phase5_referee_mismatch_loop_corrects_once_and_fails_if_unresolve
         proposal_id="P-G1-1",
         generation=1,
         author_id=next(iter(session.agents)),
-        author_name="Dr. Emmy Noether",
+        author_name="Theory Chair",
         title="Quartic-Sextic Oscillator",
         core_ansatz_latex=r"E_0 = \frac{1}{2} + \frac{3}{4}g",
         steps=[],

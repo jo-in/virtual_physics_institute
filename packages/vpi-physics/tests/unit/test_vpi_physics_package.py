@@ -166,3 +166,67 @@ def test_backend_app_import_creates_only_vpi_tables_when_asc_domain_unset(
         conn.close()
     assert "vpi_sessions" in tables
     assert not any(t.startswith("asc_") for t in tables), f"Unexpected asc_* tables: {sorted(tables)}"
+
+
+@pytest.mark.unit
+def test_seed_physics_v2_migrates_legacy_roster_names_preserving_custom(tmp_path: Path) -> None:
+    """Existing stores seeded under v1 migrate legacy real names to role titles without clobbering custom edits."""
+    from agentic_science_core.persistence import PersistenceStore
+    from vpi_physics.seeds import PHYSICS_SEED_MARKER, PHYSICS_SEED_V2_MARKER, seed_physics_defaults
+
+    db_path = tmp_path / "legacy_roster.db"
+    store = PersistenceStore(database_url=f"sqlite:///{db_path.as_posix()}")
+    try:
+        # Simulate a legacy v1-seeded database with historical scientist names plus one user-edited default.
+        with store.connection() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM vpi_researchers")
+            cur.execute(
+                "DELETE FROM vpi_schema_migrations WHERE version IN (?, ?)",
+                (PHYSICS_SEED_MARKER, PHYSICS_SEED_V2_MARKER),
+            )
+            cur.execute(
+                "INSERT INTO vpi_schema_migrations (version, applied_at) VALUES (?, '2026-01-01T00:00:00+00:00')",
+                (PHYSICS_SEED_MARKER,),
+            )
+            legacy_rows = [
+                ("theorist", "Dr. Emmy Noether", "EN"),
+                ("computational", "Custom User Name", "CU"),
+                ("phenomenologist", "Dr. Vera Rubin", "VR"),
+                ("referee", "Dr. Wolfgang Pauli", "WP"),
+                ("scholar_1", "Maya Lin", "ML"),
+                ("scholar_2", "Leo Alvarez", "LA"),
+            ]
+            for agent_id, name, initials in legacy_rows:
+                cur.execute(
+                    """
+                    INSERT INTO vpi_researchers (
+                        agent_id, name, role_title, specialty, home_zone,
+                        is_scholar, avatar_color, initials, is_default, is_active,
+                        created_at, updated_at, role
+                    )
+                    VALUES (?, ?, 'Role', 'Spec', 'chalkboard', 0, '#60a5fa', ?, 1, 1, '2026-01-01', '2026-01-01', 'proposer')
+                    """,
+                    (agent_id, name, initials),
+                )
+
+        assert seed_physics_defaults(store) is True
+        by_id = {r.agent_id: r for r in store.list_researchers(include_inactive=True)}
+        assert by_id["theorist"].name == "Theory Chair"
+        assert by_id["theorist"].initials == "TC"
+        # User-customized default researcher name must be preserved.
+        assert by_id["computational"].name == "Custom User Name"
+        assert by_id["computational"].initials == "CU"
+        assert by_id["phenomenologist"].name == "Observational Lead"
+        assert by_id["phenomenologist"].initials == "OL"
+        assert by_id["referee"].name == "Chief Referee"
+        assert by_id["referee"].initials == "CR"
+        assert by_id["scholar_1"].name == "Geometry Fellow"
+        assert by_id["scholar_1"].initials == "GF"
+        assert by_id["scholar_2"].name == "Emergence Fellow"
+        assert by_id["scholar_2"].initials == "EF"
+
+        # Re-running is a no-op once both v1 and v2 markers are present.
+        assert seed_physics_defaults(store) is False
+    finally:
+        store.close()

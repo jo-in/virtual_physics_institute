@@ -546,7 +546,7 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
             )
         await session._pause()
 
-        # Inner Self-Repair Loop + PhD Scholar Rescue Hook (Leo Alvarez)
+        # Inner Self-Repair Loop + PhD Scholar Rescue Hook (Emergence Fellow)
         if prop.verification.status == "FAILED":
             scholar_id = session.role_agent("repair_scholar")
             scholar_live = scholar_id is not None and session.llm.is_live_for_agent(scholar_id)
@@ -1766,7 +1766,7 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
     pre_theorist_speech = (
         f"Synthesizing Generation {session.generation} unified framework ({pid})..."
         if theorist_live
-        else f"Posting {synth_tpl['title']} ({pid}) incorporating Dr. Pauli's scale-crossover critique."
+        else f"Posting {synth_tpl['title']} ({pid}) incorporating Chief Referee's scale-crossover critique."
     )
     session._move_agent(
         theorist_id,

@@ -18,12 +18,12 @@ from backend.schemas import ArxivPaper, LLMConfig
 PROBLEM = "Derive the Casimir energy per unit area between parallel conducting plates in 3+1D."
 DEFAULT_IDS = {"theorist", "computational", "phenomenologist", "referee", "scholar_1", "scholar_2"}
 DEFAULT_NAMES = (
-    "Emmy Noether",
-    "Lev Landau",
-    "Vera Rubin",
-    "Wolfgang Pauli",
-    "Maya Lin",
-    "Leo Alvarez",
+    "Theory Chair",
+    "Compute Lead",
+    "Observational Lead",
+    "Chief Referee",
+    "Geometry Fellow",
+    "Emergence Fellow",
 )
 VALID_SYMPY = (
     "import sympy as sp\n"

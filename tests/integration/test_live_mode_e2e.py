@@ -118,14 +118,14 @@ async def test_live_custom_mcts_deliberation_end_to_end(
 
         if "Propose an independent physics derivation graph" in user_prompt:
             recorded["phase1"].append(user_prompt)
-            if "Dr. Lev Landau" in system_prompt:
+            if "Compute Lead" in system_prompt:
                 raise RuntimeError("computational provider timeout")
-            if "Dr. Emmy Noether" in system_prompt:
+            if "Theory Chair" in system_prompt:
                 return _casimir_proposal_payload(
                     title="Zeta-Regularized Casimir Plate Energy",
                     sympy_code="import sympy as sp\nassert 1 == 2, 'wrong prefactor'",
                 )
-            if "Dr. Vera Rubin" in system_prompt:
+            if "Observational Lead" in system_prompt:
                 return _casimir_proposal_payload("Experimental Casimir Pressure Bound")
             return _casimir_proposal_payload("Worldline Casimir Path Integral")
 
@@ -158,7 +158,7 @@ async def test_live_custom_mcts_deliberation_end_to_end(
 
         if "Return JSON: {target_step_number, severity," in user_prompt:
             recorded["phase3_critique"].append(user_prompt)
-            is_pauli = "Dr. Wolfgang Pauli" in system_prompt
+            is_pauli = "Chief Referee" in system_prompt
             return json.dumps(
                 {
                     "target_step_number": 2,
@@ -283,7 +283,7 @@ async def test_live_custom_mcts_deliberation_end_to_end(
     p1 = next(p for p in session.proposals if p.proposal_id == "P1")
     assert p1.verification.status == "VERIFIED"
     assert p1.verification.repair_attempts == 2
-    assert p1.verification.patched_by == "Leo Alvarez"
+    assert p1.verification.patched_by == "Emergence Fellow"
 
     # 4. Dynamic Phase 3 debate across 2 rounds
     assert len(session.critiques) == 6

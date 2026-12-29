@@ -95,7 +95,7 @@ def test_safety_gate_allow_warn_block_and_audit_persistence(tmp_path: Path) -> N
             Proposal(
                 proposal_id="P1",
                 author_id="theorist",
-                author_name="Dr. Emmy Noether",
+                author_name="Theory Chair",
                 title="Draft",
                 physical_regime="test",
                 core_ansatz_latex="x = 1",
