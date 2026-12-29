@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+_SHA256_HEX_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_SAFE_PROVENANCE_URI_RE = re.compile(r"^(?:https?://|s3://|gs://|doi:)\S+$", re.IGNORECASE)
 
 EvidenceGrade = Literal["ESTABLISHED", "INFERRED", "HYPOTHESIZED"]
 BioTrustTier = Literal[
@@ -197,9 +201,6 @@ class BioDecisionCard(BaseModel):
     fragile_parameters: list[str] = Field(default_factory=list)
 
 
-_SHA256_HEX_RE = r"^[a-fA-F0-9]{64}$"
-
-
 class EvidenceTableSummary(BaseModel):
     """Compact summary of a wet-lab or computational (e.g. Biomni) tabular artifact."""
 
@@ -208,6 +209,15 @@ class EvidenceTableSummary(BaseModel):
     columns: list[str] = Field(default_factory=list, max_length=128)
     summary_stats: dict[str, float] = Field(default_factory=dict)
     dataset_sha256: str = Field(default="", pattern=r"^(?:|[a-fA-F0-9]{64})$")
+
+    @model_validator(mode="after")
+    def _validate_summary_stats(self) -> EvidenceTableSummary:
+        if len(self.summary_stats) > 64:
+            raise ValueError("summary_stats may contain at most 64 entries.")
+        for key in self.summary_stats:
+            if len(key) > 128:
+                raise ValueError(f"summary_stats key too long (>128 chars): {key[:32]!r}")
+        return self
 
 
 class QuantitativeReadoutItem(BaseModel):
@@ -221,6 +231,12 @@ class QuantitativeReadoutItem(BaseModel):
     ci_low: float | None = None
     ci_high: float | None = None
     sample_size: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_ci_bounds(self) -> QuantitativeReadoutItem:
+        if self.ci_low is not None and self.ci_high is not None and self.ci_low > self.ci_high:
+            raise ValueError(f"ci_low ({self.ci_low}) must be <= ci_high ({self.ci_high}).")
+        return self
 
 
 class BioEvidenceBundle(BaseModel):
@@ -236,14 +252,19 @@ class BioEvidenceBundle(BaseModel):
     provenance_uri: str = Field(default="", max_length=512)
 
     @model_validator(mode="after")
-    def _validate_dataset_hashes(self) -> BioEvidenceBundle:
-        import re
-
+    def _validate_bundle_fields(self) -> BioEvidenceBundle:
         if len(self.dataset_hashes) > 64:
             raise ValueError("dataset_hashes may contain at most 64 entries.")
         for key, digest in self.dataset_hashes.items():
-            if not re.fullmatch(_SHA256_HEX_RE, digest.strip()):
+            if len(key) > 128:
+                raise ValueError(f"dataset_hashes key too long (>128 chars): {key[:32]!r}")
+            if not _SHA256_HEX_RE.fullmatch(digest.strip()):
                 raise ValueError(f"dataset_hashes[{key!r}] must be a 64-character SHA-256 hex digest.")
+        uri = self.provenance_uri.strip()
+        if uri and not _SAFE_PROVENANCE_URI_RE.fullmatch(uri):
+            raise ValueError(
+                "provenance_uri must use an allowed scheme (http://, https://, s3://, gs://, or doi:)."
+            )
         return self
 
 
@@ -262,6 +283,15 @@ class ExperimentOutcome(BaseModel):
     updated_physiological_bounds: dict[str, str] = Field(default_factory=dict)
     evidence_bundle: BioEvidenceBundle | None = None
     summary: str = Field(default="", max_length=8_000)
+
+    @model_validator(mode="after")
+    def _validate_bounds_dict(self) -> ExperimentOutcome:
+        if len(self.updated_physiological_bounds) > 64:
+            raise ValueError("updated_physiological_bounds may contain at most 64 entries.")
+        for key, val in self.updated_physiological_bounds.items():
+            if len(key) > 128 or len(val) > 512:
+                raise ValueError(f"updated_physiological_bounds[{key[:32]!r}] exceeds key/value length bounds.")
+        return self
 
 
 class Round2ContinuationPlan(BaseModel):

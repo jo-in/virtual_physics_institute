@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from vibe_bio.evals import (
@@ -110,6 +110,27 @@ def test_bio_evidence_bundle_and_experiment_outcome_validation() -> None:
     with pytest.raises(ValidationError):
         QuantitativeReadoutItem(metric_name="m", value=1.0, p_value=1.5)
 
+    # Inverted confidence interval rejected
+    with pytest.raises(ValidationError, match="ci_low"):
+        QuantitativeReadoutItem(metric_name="m", value=1.0, ci_low=2.0, ci_high=1.0)
+
+    # Unsafe provenance_uri schemes rejected; safe schemes accepted
+    with pytest.raises(ValidationError, match="provenance_uri"):
+        BioEvidenceBundle(bundle_id="b-xss", provenance_uri="javascript:alert(1)")
+    with pytest.raises(ValidationError, match="provenance_uri"):
+        BioEvidenceBundle(bundle_id="b-file", provenance_uri="file:///etc/passwd")
+    assert BioEvidenceBundle(bundle_id="b-doi", provenance_uri="doi:10.1000/test").provenance_uri == "doi:10.1000/test"
+
+    # Oversized summary_stats / updated_physiological_bounds dicts rejected
+    with pytest.raises(ValidationError, match="at most 64"):
+        EvidenceTableSummary(name="big", row_count=10, summary_stats={f"k{i}": float(i) for i in range(65)})
+    with pytest.raises(ValidationError, match="at most 64"):
+        ExperimentOutcome(
+            outcome_id="o-big",
+            verdict="INCONCLUSIVE",
+            updated_physiological_bounds={f"k{i}": "1" for i in range(65)},
+        )
+
 
 @pytest.mark.unit
 def test_dbtl_round2_continuation_falsifies_branch_updates_bounds_and_roundtrips() -> None:
@@ -150,19 +171,33 @@ def test_dbtl_round2_continuation_falsifies_branch_updates_bounds_and_roundtrips
 @pytest.mark.unit
 def test_router_dbtl_evidence_and_outcome_endpoints_enforce_validation_and_biosafety() -> None:
     saved_dags: dict[str, MechanismDAG] = {"sess-dbtl-r1": _sample_branching_dag()}
+    audit_records: list[object] = []
 
     class _DummyStore:
+        def get_session(self, sid: str) -> object | None:
+            return {"session_id": sid} if sid in saved_dags else None
+
         def load_lemma_graph(self, sid: str) -> MechanismDAG | None:
             return saved_dags.get(sid)
 
         def save_lemma_graph(self, dag: MechanismDAG) -> None:
             saved_dags[dag.session_id] = dag
 
+        def save_safety_audit(self, record: object) -> str:
+            audit_records.append(record)
+            return f"sa-{len(audit_records)}"
+
+    is_admin = True
+
+    def _require_admin(_p: object) -> None:
+        if not is_admin:
+            raise HTTPException(status_code=403, detail="Admin privileges required.")
+
     app = FastAPI()
     app.include_router(
         build_vibe_router(
             get_store=lambda: _DummyStore(),
-            require_admin=lambda _p: None,
+            require_admin=_require_admin,
             require_api_access=lambda: {"sub": "tester"},
         )
     )
@@ -211,12 +246,37 @@ def test_router_dbtl_evidence_and_outcome_endpoints_enforce_validation_and_biosa
     assert body["ok"] is True
     assert body["continuation"]["falsified_step_ids"] == ["M2"]
     assert saved_dags["sess-dbtl-r1"].nodes["M2"].verification_status == "FALSIFIED"
+    # Every biosafety evaluation (allow + block) persisted to vibe_safety_audit
+    assert len(audit_records) == 3
 
-    # Direct helper call sanity
-    direct_plan = build_round2_continuation_plan(_sample_branching_dag(), ExperimentOutcome(
+    # 4. Unknown target_step_id returns 422; unknown session returns 404; non-admin returns 403
+    resp_bad_step = client.post(
+        "/api/vibe/sessions/sess-dbtl-r1/outcomes",
+        json={"outcome_id": "out-bad", "target_step_id": "M99", "verdict": "FALSIFIED"},
+    )
+    assert resp_bad_step.status_code == 422
+
+    resp_missing_sess = client.post(
+        "/api/vibe/sessions/nonexistent-sess/outcomes",
+        json={"outcome_id": "out-miss", "target_step_id": "M2", "verdict": "FALSIFIED"},
+    )
+    assert resp_missing_sess.status_code == 404
+
+    is_admin = False
+    resp_non_admin = client.post(
+        "/api/vibe/evidence-bundles",
+        json={"bundle_id": "b-unauth", "source_tool": "wet_lab"},
+    )
+    assert resp_non_admin.status_code == 403
+
+    # Direct helper call sanity: SUPPORTED updates both trust_tier and trust_level
+    sup_dag = _sample_branching_dag()
+    direct_plan = build_round2_continuation_plan(sup_dag, ExperimentOutcome(
         outcome_id="o2", target_step_id="M3", verdict="SUPPORTED", observed_metric=0.4
     ))
     assert direct_plan.falsified_step_ids == []
+    assert sup_dag.nodes["M3"].trust_tier == "CONSISTENT_WITH_PUBLIC_KB"
+    assert sup_dag.nodes["M3"].trust_level == "SELF_VERIFIED"
 
 
 @pytest.mark.unit

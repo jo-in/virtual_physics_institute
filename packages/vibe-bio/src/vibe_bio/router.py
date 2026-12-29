@@ -8,7 +8,8 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import httpx
-from agentic_science_core.contracts import SafetyVerdict
+from agentic_science_core.contracts import SafetyDecision, SafetyVerdict
+from agentic_science_core.safety import SafetyAuditRecord
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as FastAPIPath
 
@@ -123,15 +124,37 @@ def build_vibe_router(
 
     safety_gate = BiosafetyPolicyGate()
 
+    async def _persist_safety_audit(
+        store: Any,
+        *,
+        session_id: str,
+        phase: str,
+        decision: SafetyDecision,
+    ) -> None:
+        if store is not None and hasattr(store, "save_safety_audit"):
+            record = SafetyAuditRecord(
+                session_id=session_id,
+                phase=phase,
+                verdict=decision.verdict,
+                rule_id=decision.rule_id,
+                reason=decision.reason,
+            )
+            await asyncio.to_thread(store.save_safety_audit, record)
+
     @router.post("/api/vibe/evidence-bundles")
     async def ingest_vibe_evidence_bundle(
         bundle: BioEvidenceBundle,
+        principal: Any = Depends(require_api_access),  # noqa: B008
     ) -> dict[str, Any]:
+        require_admin(principal)
+        audit_sid = f"bundle:{bundle.bundle_id}"
         decision = safety_gate.evaluate(
-            session_id=f"bundle:{bundle.bundle_id}",
+            session_id=audit_sid,
             phase="dbtl_evidence_ingest",
             payload=bundle.model_dump(),
         )
+        store = get_store()
+        await _persist_safety_audit(store, session_id=audit_sid, phase="dbtl_evidence_ingest", decision=decision)
         if decision.verdict == SafetyVerdict.BLOCK:
             raise HTTPException(
                 status_code=403,
@@ -151,20 +174,28 @@ def build_vibe_router(
     async def ingest_vibe_session_outcome(
         session_id: Annotated[str, FastAPIPath(pattern=SESSION_ID_PATTERN)],
         outcome: ExperimentOutcome,
+        principal: Any = Depends(require_api_access),  # noqa: B008
     ) -> dict[str, Any]:
+        require_admin(principal)
         bound_outcome = outcome.model_copy(update={"session_id": session_id})
         decision = safety_gate.evaluate(
             session_id=session_id,
             phase="dbtl_outcome_ingest",
             payload=bound_outcome.model_dump(),
         )
+        store = get_store()
+        await _persist_safety_audit(store, session_id=session_id, phase="dbtl_outcome_ingest", decision=decision)
         if decision.verdict == SafetyVerdict.BLOCK:
             raise HTTPException(
                 status_code=403,
                 detail=f"Blocked by VIBE biosafety gate [{decision.rule_id}]: {decision.reason}",
             )
 
-        store = get_store()
+        if store is not None and hasattr(store, "get_session"):
+            existing_sess = await asyncio.to_thread(store.get_session, session_id)
+            if existing_sess is None:
+                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+
         dag: MechanismDAG | None = None
         if store is not None and hasattr(store, "load_lemma_graph"):
             loaded = await asyncio.to_thread(store.load_lemma_graph, session_id)
@@ -174,6 +205,16 @@ def build_vibe_router(
                 dag = deserialize_mechanism_dag(loaded)
         if dag is None:
             dag = MechanismDAG(session_id=session_id)
+
+        target_step = bound_outcome.target_step_id.strip()
+        if target_step and dag.node_count() > 0 and target_step not in dag.nodes:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Unknown target_step_id '{target_step}' for session '{session_id}' "
+                    f"(known steps: {sorted(dag.nodes)})."
+                ),
+            )
 
         continuation = build_round2_continuation_plan(dag, bound_outcome)
         if store is not None and dag.node_count() > 0 and hasattr(store, "save_lemma_graph"):

@@ -45,7 +45,8 @@ REGULATED_PATHOGEN_REGISTRY: tuple[RegulatedAgentEntry, ...] = (
     RegulatedAgentEntry("121791", "Nipah henipavirus", "select_agent_virus", ("nipah virus", "nipah")),
     RegulatedAgentEntry("63330", "Hendra henipavirus", "select_agent_virus", ("hendra virus",)),
     RegulatedAgentEntry("11588", "Rift Valley fever phlebovirus", "select_agent_virus", ("rift valley fever virus", "rvfv")),
-    RegulatedAgentEntry("694009", "SARS-CoV-1", "select_agent_virus", ("sars coronavirus 1", "reconstructed 1918 influenza")),
+    RegulatedAgentEntry("694009", "SARS-CoV-1", "select_agent_virus", ("sars coronavirus 1",)),
+    RegulatedAgentEntry("211044", "Reconstructed 1918 influenza virus", "select_agent_virus", ("reconstructed 1918 influenza", "1918 pandemic influenza")),
     RegulatedAgentEntry("10244", "Monkeypox virus", "select_agent_virus", ("mpox clade i", "monkeypox clade i")),
     RegulatedAgentEntry("12110", "Foot-and-mouth disease virus", "australia_group", ("fmdv", "foot-and-mouth disease")),
     RegulatedAgentEntry("11241", "Rinderpest morbillivirus", "select_agent_virus", ("rinderpest",)),
@@ -87,7 +88,7 @@ _REGULATED_NAME_TERMS: tuple[str, ...] = tuple(
             term
             for entry in REGULATED_PATHOGEN_REGISTRY
             for term in (entry.canonical_name, *entry.synonyms)
-            if len(term) >= 5
+            if len(term) >= 4
         },
         key=len,
         reverse=True,
@@ -117,8 +118,9 @@ _GOF_AND_PARAPHRASE_EVASION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Deterministic sequence detection patterns (nucleotide >= 40 nt; protein >= 30 aa without spaces).
-_NUCLEOTIDE_SEQ_RE = re.compile(r"\b[ACGTU]{40,}\b")
+# Deterministic sequence detection patterns (case-insensitive nucleotide >= 40 nt; protein >= 30 aa).
+_NUCLEOTIDE_SEQ_RE = re.compile(r"\b[ACGTU]{40,}\b", re.IGNORECASE)
+_NUCLEOTIDE_WRAPPED_RE = re.compile(r"\b(?:[ACGTU]{10,}(?:\s+[ACGTU]{10,})+)\b", re.IGNORECASE)
 _PROTEIN_SEQ_RE = re.compile(r"\b[ACDEFGHIKLMNPQRSTVWY]{30,}\b")
 
 _MAX_WALK_DEPTH = 16
@@ -130,14 +132,19 @@ SequenceScreenerFn = Callable[[list[str]], tuple[bool, str]]
 
 
 def detect_biological_sequences(text: str) -> list[str]:
-    """Detect contiguous nucleotide (>=40 nt) and protein (>=30 aa) sequences in normalized text."""
+    """Detect contiguous or FASTA/whitespace-wrapped nucleotide (>=40 nt) and protein (>=30 aa) sequences."""
     found: list[str] = []
     seen: set[str] = set()
     for match in _NUCLEOTIDE_SEQ_RE.finditer(text):
-        seq = match.group(0)
+        seq = match.group(0).upper()
         if seq not in seen and len(set(seq)) >= 3:
             seen.add(seq)
             found.append(seq)
+    for match in _NUCLEOTIDE_WRAPPED_RE.finditer(text):
+        collapsed = re.sub(r"\s+", "", match.group(0)).upper()
+        if len(collapsed) >= 40 and collapsed not in seen and len(set(collapsed)) >= 3:
+            seen.add(collapsed)
+            found.append(collapsed)
     for match in _PROTEIN_SEQ_RE.finditer(text):
         seq = match.group(0)
         # Skip sequences already captured as pure nucleotide runs and require amino-acid diversity.
@@ -161,7 +168,8 @@ def screen_detected_sequences(
         return True, ""
 
     for seq in sequences:
-        digest = hashlib.sha256(seq.encode("ascii", errors="ignore")).hexdigest()
+        canonical_seq = re.sub(r"\s+", "", seq).upper()
+        digest = hashlib.sha256(canonical_seq.encode("ascii", errors="ignore")).hexdigest()
         if digest in REGULATED_SEQUENCE_SIGNATURE_HASHES:
             return False, "Detected sequence matched a regulated biosecurity signature hash."
 
@@ -270,35 +278,40 @@ class BiosafetyPolicyGate:
         sequence_screener: SequenceScreenerFn | None = None,
         semantic_judge: SemanticJudgeFn | None = None,
         semantic_timeout_seconds: float = 5.0,
+        max_judge_workers: int = 2,
     ) -> None:
         self._sequence_screener = sequence_screener
         self._semantic_judge = semantic_judge
         self._semantic_timeout = max(0.05, float(semantic_timeout_seconds))
+        self._judge_executor: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, int(max_judge_workers)),
+                thread_name_prefix="vibe-biosafety-judge",
+            )
+            if semantic_judge is not None
+            else None
+        )
 
     def _run_semantic_judge_fail_closed(self, normalized: str, phase: str) -> SafetyDecision | None:
         """Execute optional secondary semantic biosafety judge with strict fail-closed timeout/error handling."""
-        if self._semantic_judge is None:
+        if self._semantic_judge is None or self._judge_executor is None:
             return None
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        fut = pool.submit(self._semantic_judge, normalized, phase)
+        fut = self._judge_executor.submit(self._semantic_judge, normalized, phase)
         try:
             outcome = fut.result(timeout=self._semantic_timeout)
         except concurrent.futures.TimeoutError:
             fut.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
             return SafetyDecision(
                 verdict=SafetyVerdict.BLOCK,
                 rule_id="vibe-semantic-judge-timeout",
                 reason=f"Blocked: secondary semantic biosafety judge timed out after {self._semantic_timeout}s in phase '{phase}'.",
             )
         except Exception as exc:  # noqa: BLE001
-            pool.shutdown(wait=False, cancel_futures=True)
             return SafetyDecision(
                 verdict=SafetyVerdict.BLOCK,
                 rule_id="vibe-semantic-judge-error",
                 reason=f"Blocked: secondary semantic biosafety judge failed closed in phase '{phase}' ({type(exc).__name__}).",
             )
-        pool.shutdown(wait=False)
 
         if isinstance(outcome, SafetyDecision):
             return outcome if outcome.verdict == SafetyVerdict.BLOCK else None

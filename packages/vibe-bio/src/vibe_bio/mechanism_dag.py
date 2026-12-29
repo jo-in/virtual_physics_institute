@@ -222,6 +222,7 @@ class MechanismDAG(BaseModel):
                 node.verification_status = "VERIFIED"
                 node.evidence_grade = "ESTABLISHED"
                 node.trust_tier = "CONSISTENT_WITH_PUBLIC_KB"
+                node.trust_level = "SELF_VERIFIED"
             else:
                 node.negative_result_notes.append(note_text)
 
