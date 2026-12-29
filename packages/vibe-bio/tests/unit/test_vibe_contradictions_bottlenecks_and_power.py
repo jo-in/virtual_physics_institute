@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import pytest
 from agentic_science_core.schemas import LiteratureReference
+from pydantic import ValidationError
 from vibe_bio.bio_gateway import BioGatewayCache, BioGatewayClient, build_ebna1_offline_fixtures
 from vibe_bio.mechanism_dag import MechanismDAG, deserialize_mechanism_dag
-from vibe_bio.schemas import ExperimentalValidationPlan, MechanismStepNode
+from vibe_bio.plugin import VibeDomainPlugin
+from vibe_bio.schemas import CanonicalBioEntity, ExperimentalValidationPlan, MechanismStepNode
 from vibe_bio.verifiers import (
     detect_literature_contradictions,
     extract_claim_context,
@@ -264,3 +266,126 @@ async def test_validation_plan_enforces_step_binding_numeric_abort_counterscreen
     assert res_ok.status == "VERIFIED", res_ok.stderr
     assert "bound to MechanismStepNode 'M2'" in res_ok.stdout
     assert "power check verified in bio_compute" in res_ok.stdout
+
+
+@pytest.mark.unit
+async def test_review_fixes_multi_paper_negations_pdac_bounds_cycles_and_plugin_forwarding() -> None:
+    # 1. 3+ papers: (p1, p2) is context divergence, (p1, p3) is TRUE_CONTRADICTION -> must surface TRUE_CONTRADICTION
+    p1 = LiteratureReference(
+        arxiv_id="PMID:30000001",
+        title="EBNA1 activates MYC in human Burkitt Latency I",
+        authors=["A"],
+        published="2023",
+        primary_category="bio:MED",
+        summary="EBNA1 promotes survival in human Burkitt Latency I.",
+        url="https://pubmed.ncbi.nlm.nih.gov/30000001/",
+    )
+    p2 = LiteratureReference(
+        arxiv_id="PMID:30000002",
+        title="EBNA1 failed to activate MYC in mouse Hodgkin Latency II",
+        authors=["B"],
+        published="2024",
+        primary_category="bio:MED",
+        summary="EBNA1 did not enhance viability in murine Hodgkin Latency II.",
+        url="https://pubmed.ncbi.nlm.nih.gov/30000002/",
+    )
+    p3 = LiteratureReference(
+        arxiv_id="PMID:30000003",
+        title="EBNA1 did not drive MYC in human Burkitt Latency I",
+        authors=["C"],
+        published="2024",
+        primary_category="bio:MED",
+        summary="EBNA1 failed to increase survival in human Burkitt Latency I.",
+        url="https://pubmed.ncbi.nlm.nih.gov/30000003/",
+    )
+    assert extract_claim_context(p2.title + " " + p2.summary).direction == "negative"
+    assert extract_claim_context(p3.title + " " + p3.summary).direction == "negative"
+    rep_3 = detect_literature_contradictions([p1, p2, p3])
+    ebna_f = next(f for f in rep_3.findings if f.shared_entity == "EBNA1")
+    assert ebna_f.classification == "TRUE_CONTRADICTION"
+    assert ebna_f.paper_b == "PMID:30000003"
+
+    # 2. PDAC vs NSCLC separation, multi-context overlap, and tightened single-cell RNA-seq regex
+    pdac_ctx = extract_claim_context("KRAS drives MIA PaCa-2 PDAC single-cell imaging viability.")
+    nsclc_ctx = extract_claim_context("KRAS drives H358 NSCLC viability.")
+    assert pdac_ctx.cell_line_or_model == "pdac"
+    assert nsclc_ctx.cell_line_or_model == "nsclc"
+    assert pdac_ctx.assay_type != "single_cell_rnaseq"
+
+    multi_org = LiteratureReference(
+        arxiv_id="PMID:30000004",
+        title="KRAS promotes growth in human and mouse models",
+        authors=["D"],
+        published="2024",
+        primary_category="bio:MED",
+        summary="KRAS increases viability across human and mouse lines.",
+        url="https://pubmed.ncbi.nlm.nih.gov/30000004/",
+    )
+    mouse_only = LiteratureReference(
+        arxiv_id="PMID:30000005",
+        title="KRAS failed to promote growth in mouse models",
+        authors=["E"],
+        published="2024",
+        primary_category="bio:MED",
+        summary="KRAS did not increase viability in mice.",
+        url="https://pubmed.ncbi.nlm.nih.gov/30000005/",
+    )
+    rep_overlap = detect_literature_contradictions([multi_org, mouse_only])
+    kras_f = next(f for f in rep_overlap.findings if f.shared_entity == "KRAS")
+    assert kras_f.classification == "TRUE_CONTRADICTION"
+
+    # 3. Tightened numeric abort threshold rejects "EBNA-1" and "Day 3"
+    gw = _offline_gateway()
+    for bogus_abort in ("Halt if EBNA-1 fails", "Stop on Day 3"):
+        res_bogus = await verify_rigor_and_safety(
+            session_id="s-bogus",
+            phase="phase2_verify",
+            citations=["PMID:30190596"],
+            validation_plan=_base_plan(abort_threshold=bogus_abort),
+            payload={"problem": "EBNA1"},
+            gateway=gw,
+        )
+        assert res_bogus.status == "FAILED"
+        assert "numeric go/no-go bound" in res_bogus.stderr
+
+    # 4. Pydantic bounds on planned_sample_size and target_effect_size
+    with pytest.raises(ValidationError):
+        _base_plan(planned_sample_size=0)
+    with pytest.raises(ValidationError):
+        _base_plan(target_effect_size=0.0)
+
+    # 5. Cyclic DAG raises ValueError in propagate_evidence_grades, duplicate depends_on deduplicated
+    cyc = MechanismDAG(
+        session_id="s-cyc",
+        nodes={
+            "A": MechanismStepNode(step_id="A", title="A", statement="A", depends_on=["B"]),
+            "B": MechanismStepNode(step_id="B", title="B", statement="B", depends_on=["A"]),
+        },
+    )
+    with pytest.raises(ValueError, match="cycle"):
+        cyc.propagate_evidence_grades()
+
+    dup_dag = MechanismDAG(
+        session_id="s-dup",
+        nodes={
+            "M1": MechanismStepNode(step_id="M1", title="M1", statement="M1"),
+            "M2": MechanismStepNode(step_id="M2", title="M2", statement="M2", depends_on=["M1", "M1"]),
+        },
+    )
+    assert len(dup_dag.analyze_bottlenecks().edges) == 1
+
+    # 6. VibeDomainPlugin.verify_proposal forwards mechanism_dag, enforce_quantitative_completeness, and papers
+    plugin = VibeDomainPlugin()
+    art = await plugin.verify_proposal(
+        "baseline_ratio = 50.0\nRESULT_METRIC = baseline_ratio\nassert RESULT_METRIC > 1.0\n",
+        entities=[CanonicalBioEntity(entity_type="gene", symbol_or_name="MYC", registry="HGNC", accession="HGNC:7553")],
+        citations=["PMID:30190596"],
+        validation_plan=_base_plan(),
+        mechanism_dag=dup_dag,
+        enforce_quantitative_completeness=True,
+        papers=[p1, p3],
+        run_sensitivity_sweep=False,
+    )
+    assert art.status == "FAILED"
+    assert "target_step_id" in art.stderr
+    assert "power_analysis_code" in art.stderr

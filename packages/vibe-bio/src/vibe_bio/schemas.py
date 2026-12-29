@@ -180,8 +180,8 @@ class ExperimentalValidationPlan(BaseModel):
     target_step_id: str = ""
     replicates_and_power: str = ""
     power_analysis_code: str = ""
-    planned_sample_size: int | None = None
-    target_effect_size: float | None = None
+    planned_sample_size: int | None = Field(default=None, ge=1)
+    target_effect_size: float | None = Field(default=None, gt=0.0)
     estimated_cost_time_note: str = ""
 
 

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vibe_bio.mechanism_dag import MechanismDAG
 
 from agentic_science_sandbox.env import get_env
 from agentic_science_sandbox.models import (
@@ -137,7 +140,7 @@ async def run_bio_verification_suite_async(
     validation_plan: ExperimentalValidationPlan | None = None,
     require_validation_plan: bool = True,
     papers: Sequence[Any] = (),
-    mechanism_dag: Any = None,
+    mechanism_dag: MechanismDAG | None = None,
     enforce_quantitative_completeness: bool = False,
     run_sensitivity_sweep: bool = True,
     payload: Mapping[str, Any] | None = None,

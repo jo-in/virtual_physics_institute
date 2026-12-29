@@ -191,6 +191,8 @@ class MechanismDAG(BaseModel):
 
     def propagate_evidence_grades(self) -> tuple[dict[str, EvidenceGrade], dict[str, BioTrustTier]]:
         """Propagate weakest-link `EvidenceGrade` and `BioTrustTier` topologically down DAG edges."""
+        if self.has_cycle():
+            raise ValueError("MechanismDAG contains a cycle; cannot propagate evidence grades.")
         prop_grades: dict[str, EvidenceGrade] = {}
         prop_tiers: dict[str, BioTrustTier] = {}
         for sid in self.topological_order():
@@ -221,7 +223,7 @@ class MechanismDAG(BaseModel):
         for target_id in self.topological_order():
             target = self.nodes[target_id]
             reach = self._downstream_reach(target_id)
-            for dep_id in target.depends_on:
+            for dep_id in dict.fromkeys(target.depends_on):
                 if dep_id not in self.nodes:
                     continue
                 src = self.nodes[dep_id]

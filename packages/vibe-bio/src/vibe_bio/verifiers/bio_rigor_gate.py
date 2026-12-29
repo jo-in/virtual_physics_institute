@@ -28,8 +28,9 @@ _POSITIVE_POLARITY_RE = re.compile(
 )
 _NEGATIVE_POLARITY_RE = re.compile(
     r"\b(inhibits?|suppresses?|decreases?|dispensable\s+for|independent\s+of|resistant\s+to|"
-    r"fails?\s+to(?:\s+(?:activate|promote|increase|induce|upregulate|enhance|drive|affect|inhibit))?|"
-    r"no\s+effect\s+on|downregulates?|does\s+not\s+(?:require|activate|induce|affect|promote|increase)|"
+    r"fail(?:s|ed)?\s+to(?:\s+(?:activate|promote|increase|induce|upregulate|enhance|drive|affect|inhibit))?|"
+    r"no\s+effect\s+on|downregulates?|"
+    r"(?:does|do|did)\s+not\s+(?:require|activate|induce|affect|promote|increase|enhance|upregulate|drive)|"
     r"not\s+(?:required|essential|sensitive|sufficient))\b",
     re.IGNORECASE,
 )
@@ -42,7 +43,15 @@ _BIO_ENTITY_TOKEN_RE = re.compile(r"\b(?:[A-Z][A-Z0-9]{2,9}|UniProt:[A-Z0-9]+|HG
 _STOP_ENTITY_TOKENS: frozenset[str] = frozenset(
     {"DNA", "RNA", "PCR", "THE", "AND", "FOR", "WITH", "FROM", "THAT", "THIS", "INTO", "OVER", "PMID", "DOI"}
 )
-_NUMERIC_THRESHOLD_RE = re.compile(r"(?:^|[^A-Za-z])\d+(?:\.\d+)?(?:\s*(?:%|x|fold|nM|uM|mM|M|SD|SEM|p\s*[<>=]))?", re.IGNORECASE)
+# Require either a comparator or a quantitative unit alongside the numeric bound so strings like
+# "Halt if EBNA-1 fails" or "Stop on Day 3" are rejected.
+_NUMERIC_THRESHOLD_RE = re.compile(
+    r"(?:(?:<=|>=|<|>|=|\bbelow\b|\babove\b|\bless\s+than\b|\bgreater\s+than\b|\bat\s+least\b|\bat\s+most\b)"
+    r"\s*\d+(?:\.\d+)?)"
+    r"|(?:(?:^|[^A-Za-z-])\d+(?:\.\d+)?\s*(?:%|x\b|fold\b|nM\b|uM\b|mM\b|SD\b|SEM\b))"
+    r"|(?:\bp\s*(?:<=?|>=?|=)\s*0?\.\d+)",
+    re.IGNORECASE,
+)
 
 # Context extraction patterns to separate true mechanistic contradictions from context-dependent divergence.
 _ORGANISM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -55,7 +64,8 @@ _ORGANISM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _CELL_MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("burkitt_lymphoma", re.compile(r"\b(burkitt(?:\s+lymphoma)?|akata|mutu|raji)\b", re.IGNORECASE)),
     ("hodgkin_lymphoma", re.compile(r"\b(hodgkin(?:\s+lymphoma)?|reed[- ]sternberg|l428|kmh2)\b", re.IGNORECASE)),
-    ("nsclc", re.compile(r"\b(nsclc|lung\s+adenocarcinoma|h358|a549|mia\s*paca)\b", re.IGNORECASE)),
+    ("nsclc", re.compile(r"\b(nsclc|lung\s+adenocarcinoma|h358|a549)\b", re.IGNORECASE)),
+    ("pdac", re.compile(r"\b(pdac|pancreatic(?:\s+ductal\s+adenocarcinoma)?|mia\s*paca(?:-?2)?)\b", re.IGNORECASE)),
     ("xenograft", re.compile(r"\b(xenograft|pdx|in\s+vivo\s+tumor)\b", re.IGNORECASE)),
     ("organoid", re.compile(r"\b(organoid|3d\s+spheroid)\b", re.IGNORECASE)),
 )
@@ -68,8 +78,8 @@ _STATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gtp_bound", re.compile(r"\bgtp[- ]bound\b", re.IGNORECASE)),
 )
 _ASSAY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("single_cell_rnaseq", re.compile(r"\b(single[- ]cell\s+rna[- ]?seq|scrna[- ]?seq|single[- ]cell)\b", re.IGNORECASE)),
-    ("bulk_rnaseq", re.compile(r"\b(bulk\s+rna[- ]?seq|bulk\s+transcriptom)\b", re.IGNORECASE)),
+    ("single_cell_rnaseq", re.compile(r"\b(single[- ]cell\s+(?:rna[- ]?seq|transcriptom\w*)|scrna[- ]?seq)\b", re.IGNORECASE)),
+    ("bulk_rnaseq", re.compile(r"\b(bulk\s+rna[- ]?seq|bulk\s+transcriptom\w*)\b", re.IGNORECASE)),
     ("crispr_screen", re.compile(r"\b(crispr|cas9|knockout\s+screen)\b", re.IGNORECASE)),
     ("viability", re.compile(r"\b(viability|ic50|proliferation|cell\s+death|survival)\b", re.IGNORECASE)),
     ("chip_seq", re.compile(r"\b(chip[- ]?seq|cut&run|chromatin\s+immunoprecipitation)\b", re.IGNORECASE)),
@@ -81,9 +91,13 @@ class ClaimContext(BaseModel):
     """Structured biological context extracted from a literature claim."""
 
     organism: str = ""
+    organisms: list[str] = Field(default_factory=list)
     cell_line_or_model: str = ""
+    cell_lines_or_models: list[str] = Field(default_factory=list)
     latency_or_state: str = ""
+    latencies_or_states: list[str] = Field(default_factory=list)
     assay_type: str = ""
+    assay_types: list[str] = Field(default_factory=list)
     direction: Literal["positive", "negative", "mixed", "neutral"] = "neutral"
 
 
@@ -111,18 +125,15 @@ class ContradictionReport(BaseModel):
     explicit_conflict_notes: list[str] = Field(default_factory=list)
 
 
-def _first_match(text: str, patterns: tuple[tuple[str, re.Pattern[str]], ...]) -> str:
-    for label, rx in patterns:
-        if rx.search(text) is not None:
-            return label
-    return ""
+def _all_matches(text: str, patterns: tuple[tuple[str, re.Pattern[str]], ...]) -> list[str]:
+    return [label for label, rx in patterns if rx.search(text) is not None]
 
 
 def extract_claim_context(text: str) -> ClaimContext:
     """Extract organism, cell/model system, biological state, assay type, and polarity direction."""
     has_neg = _NEGATIVE_POLARITY_RE.search(text) is not None
     # Strip negated spans before checking positive polarity so phrases like "fails to activate"
-    # or "does not require" are classified as negative rather than mixed.
+    # or "did not require" are classified as negative rather than mixed.
     residual_text = _NEGATIVE_POLARITY_RE.sub(" ", text) if has_neg else text
     has_pos = _POSITIVE_POLARITY_RE.search(residual_text) is not None
     direction: Literal["positive", "negative", "mixed", "neutral"]
@@ -135,23 +146,43 @@ def extract_claim_context(text: str) -> ClaimContext:
     else:
         direction = "neutral"
 
+    orgs = _all_matches(text, _ORGANISM_PATTERNS)
+    models = _all_matches(text, _CELL_MODEL_PATTERNS)
+    states = _all_matches(text, _STATE_PATTERNS)
+    assays = _all_matches(text, _ASSAY_PATTERNS)
     return ClaimContext(
-        organism=_first_match(text, _ORGANISM_PATTERNS),
-        cell_line_or_model=_first_match(text, _CELL_MODEL_PATTERNS),
-        latency_or_state=_first_match(text, _STATE_PATTERNS),
-        assay_type=_first_match(text, _ASSAY_PATTERNS),
+        organism=orgs[0] if orgs else "",
+        organisms=orgs,
+        cell_line_or_model=models[0] if models else "",
+        cell_lines_or_models=models,
+        latency_or_state=states[0] if states else "",
+        latencies_or_states=states,
+        assay_type=assays[0] if assays else "",
+        assay_types=assays,
         direction=direction,
     )
 
 
 def _compare_claim_contexts(ctx_a: ClaimContext, ctx_b: ClaimContext) -> list[str]:
-    """Return list of biological context dimensions that are explicitly specified in both claims and differ."""
+    """Return context dimensions where both claims specify non-empty, disjoint label sets."""
     divergent: list[str] = []
-    for dim in ("organism", "cell_line_or_model", "latency_or_state", "assay_type"):
-        va = str(getattr(ctx_a, dim, "") or "").strip()
-        vb = str(getattr(ctx_b, dim, "") or "").strip()
-        if va and vb and va != vb:
-            divergent.append(f"{dim} ({va} vs {vb})")
+    dim_fields = (
+        ("organism", "organisms"),
+        ("cell_line_or_model", "cell_lines_or_models"),
+        ("latency_or_state", "latencies_or_states"),
+        ("assay_type", "assay_types"),
+    )
+    for dim, plural in dim_fields:
+        vals_a = set(getattr(ctx_a, plural, None) or ())
+        single_a = getattr(ctx_a, dim, None)
+        if not vals_a and isinstance(single_a, str) and single_a:
+            vals_a.add(single_a)
+        vals_b = set(getattr(ctx_b, plural, None) or ())
+        single_b = getattr(ctx_b, dim, None)
+        if not vals_b and isinstance(single_b, str) and single_b:
+            vals_b.add(single_b)
+        if vals_a and vals_b and vals_a.isdisjoint(vals_b):
+            divergent.append(f"{dim} ({'/'.join(sorted(vals_a))} vs {'/'.join(sorted(vals_b))})")
     return divergent
 
 
@@ -206,39 +237,59 @@ def detect_literature_contradictions(papers: Sequence[Any]) -> ContradictionRepo
     true_count = 0
     ctx_count = 0
     for ent in sorted(set(entity_pos) & set(entity_neg)):
-        pa, ctx_a = entity_pos[ent][0]
-        pb, ctx_b = entity_neg[ent][0]
-        if pa == pb:
-            continue
-        divergent = _compare_claim_contexts(ctx_a, ctx_b)
-        if divergent:
-            classification: Literal["TRUE_CONTRADICTION", "CONTEXT_DEPENDENT_DIVERGENCE"] = (
-                "CONTEXT_DEPENDENT_DIVERGENCE"
-            )
-            ctx_count += 1
-            summary = (
-                f"CONTESTED_IN_LITERATURE ({ent}, CONTEXT_DEPENDENT_DIVERGENCE): '{pa}' and '{pb}' "
-                f"report opposing effects across differing contexts [{', '.join(divergent)}]."
-            )
-        else:
-            classification = "TRUE_CONTRADICTION"
+        # Evaluate all distinct (pos, neg) paper pairs for this entity and prioritize any
+        # TRUE_CONTRADICTION over CONTEXT_DEPENDENT_DIVERGENCE so 3+ paper sets never hide conflicts.
+        best_true: tuple[str, ClaimContext, str, ClaimContext] | None = None
+        best_div: tuple[str, ClaimContext, str, ClaimContext, list[str]] | None = None
+        for pa, ctx_a in entity_pos[ent]:
+            for pb, ctx_b in entity_neg[ent]:
+                if pa == pb:
+                    continue
+                divergent = _compare_claim_contexts(ctx_a, ctx_b)
+                if not divergent:
+                    best_true = (pa, ctx_a, pb, ctx_b)
+                    break
+                if best_div is None:
+                    best_div = (pa, ctx_a, pb, ctx_b, divergent)
+            if best_true is not None:
+                break
+
+        if best_true is not None:
+            pa, ctx_a, pb, ctx_b = best_true
             true_count += 1
-            summary = (
-                f"CONTESTED_IN_LITERATURE ({ent}, TRUE_CONTRADICTION): '{pa}' reports positive/required "
-                f"effect whereas '{pb}' reports inhibitory/independent/resistant effect in compatible context."
+            findings.append(
+                ContradictionFinding(
+                    shared_entity=ent,
+                    paper_a=pa,
+                    paper_b=pb,
+                    classification="TRUE_CONTRADICTION",
+                    context_a=ctx_a,
+                    context_b=ctx_b,
+                    divergent_dimensions=[],
+                    summary=(
+                        f"CONTESTED_IN_LITERATURE ({ent}, TRUE_CONTRADICTION): '{pa}' reports positive/required "
+                        f"effect whereas '{pb}' reports inhibitory/independent/resistant effect in compatible context."
+                    ),
+                )
             )
-        findings.append(
-            ContradictionFinding(
-                shared_entity=ent,
-                paper_a=pa,
-                paper_b=pb,
-                classification=classification,
-                context_a=ctx_a,
-                context_b=ctx_b,
-                divergent_dimensions=divergent,
-                summary=summary,
+        elif best_div is not None:
+            pa, ctx_a, pb, ctx_b, divergent = best_div
+            ctx_count += 1
+            findings.append(
+                ContradictionFinding(
+                    shared_entity=ent,
+                    paper_a=pa,
+                    paper_b=pb,
+                    classification="CONTEXT_DEPENDENT_DIVERGENCE",
+                    context_a=ctx_a,
+                    context_b=ctx_b,
+                    divergent_dimensions=divergent,
+                    summary=(
+                        f"CONTESTED_IN_LITERATURE ({ent}, CONTEXT_DEPENDENT_DIVERGENCE): '{pa}' and '{pb}' "
+                        f"report opposing effects across differing contexts [{', '.join(divergent)}]."
+                    ),
+                )
             )
-        )
 
     contested = bool(findings or conflict_notes)
     return ContradictionReport(
