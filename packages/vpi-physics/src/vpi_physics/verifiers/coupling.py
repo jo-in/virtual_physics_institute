@@ -256,6 +256,155 @@ _LATEX_NON_SYMBOL_CMDS = frozenset(
 )
 
 
+_DERIVATION_PRIMITIVES = frozenset(
+    {
+        "Matrix",
+        "zeros",
+        "eye",
+        "diag",
+        "SparseMatrix",
+        "Function",
+        "diff",
+        "integrate",
+        "limit",
+        "series",
+        "solve",
+        "nsolve",
+        "dsolve",
+        "Sum",
+        "Product",
+        "Derivative",
+        "Integral",
+        "Poly",
+        "canon_bp",
+        "TensorHead",
+        "tensor_indices",
+        "quad",
+        "dblquad",
+        "solve_ivp",
+        "solve_bvp",
+        "brentq",
+        "root_scalar",
+        "fsolve",
+        "minimize",
+        "eigh",
+        "eigvalsh",
+        "eig",
+        "svd",
+        "findroot",
+        "nint",
+        "nsum",
+        "hermite",
+        "laguerre",
+        "legendre",
+        "assoc_laguerre",
+        "factorial",
+        "binomial",
+        "linspace",
+        "arange",
+        "array",
+        "matmul",
+        "dot",
+        "kron",
+        "collect",
+        "apart",
+        "trigsimp",
+        "cancel",
+        "ratsimp",
+        "factor",
+        "together",
+        "nsimplify",
+        "combsimp",
+        "gammasimp",
+        "powsimp",
+    }
+)
+
+_LITERAL_CONSTRUCTOR_NAMES = frozenset({"Rational", "Integer", "Float", "S", "sqrt", "cbrt", "Pow", "pi", "E", "I"})
+
+
+def _is_pure_literal_expr(node: ast.AST) -> bool:
+    """Return True if an AST expression is built solely from numeric literals and Rational/sqrt/arithmetic."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (int, float, complex))
+    if isinstance(node, ast.UnaryOp):
+        return _is_pure_literal_expr(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_pure_literal_expr(node.left) and _is_pure_literal_expr(node.right)
+    if isinstance(node, ast.Name):
+        return node.id in _LITERAL_CONSTRUCTOR_NAMES
+    if isinstance(node, ast.Attribute):
+        return node.attr in _LITERAL_CONSTRUCTOR_NAMES
+    if isinstance(node, ast.Call):
+        fn_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if fn_name not in _LITERAL_CONSTRUCTOR_NAMES:
+            return False
+        return all(_is_pure_literal_expr(arg) for arg in node.args) and all(
+            _is_pure_literal_expr(kw.value) for kw in node.keywords
+        )
+    return False
+
+
+def detect_hardcoded_intermediates(sympy_code: str) -> tuple[bool, int]:
+    """Detect scripts that hardcode >= 4 numeric/rational intermediates with no derivation primitives.
+
+    Returns ``(is_hardcoded_only, literal_assignment_count)``.
+    """
+    if not sympy_code or not sympy_code.strip():
+        return False, 0
+    try:
+        tree = ast.parse(sympy_code, mode="exec")
+    except SyntaxError:
+        return False, 0
+
+    uses_derivation = False
+    literal_assignments = 0
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if fn_name in _DERIVATION_PRIMITIVES:
+                uses_derivation = True
+        elif isinstance(node, ast.Attribute) and node.attr in _DERIVATION_PRIMITIVES:
+            uses_derivation = True
+        elif isinstance(node, ast.Name) and node.id in _DERIVATION_PRIMITIVES:
+            uses_derivation = True
+        elif isinstance(node, ast.Assign):
+            if len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name):
+                    if not target.id.startswith("_") and _is_pure_literal_expr(node.value):
+                        literal_assignments += 1
+                elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                    node.value, (ast.Tuple, ast.List)
+                ):
+                    for t_elt, v_elt in zip(target.elts, node.value.elts, strict=False):
+                        if (
+                            isinstance(t_elt, ast.Name)
+                            and not t_elt.id.startswith("_")
+                            and _is_pure_literal_expr(v_elt)
+                        ):
+                            literal_assignments += 1
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and not node.target.id.startswith("_")
+                and node.value is not None
+                and _is_pure_literal_expr(node.value)
+            ):
+                literal_assignments += 1
+
+    return (not uses_derivation and literal_assignments >= 4), literal_assignments
+
+
 class VerificationStrength(BaseModel):
     """Static quality & formula-coupling assessment of a verification script."""
 
@@ -385,6 +534,14 @@ def analyze_verification_strength(
         warnings.append(
             "SymPy verification script shares no symbolic variables with core_ansatz_latex "
             "(possible uncoupled check)."
+        )
+
+    hardcoded_only, literal_assign_count = detect_hardcoded_intermediates(sympy_code)
+    if hardcoded_only:
+        warnings.append(
+            f"Verification script assigns {literal_assign_count} hardcoded numeric/rational intermediates "
+            "without calling any symbolic derivation, operator/matrix, calculus, or numerical-solver "
+            "primitives (possible hardcoded-intermediate check)."
         )
 
     return VerificationStrength(

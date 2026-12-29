@@ -60,6 +60,7 @@ from .mcts_runner import checkpoint_fallback_template
 from .prompts import (
     NO_FORMAT_INSTRUCTION,
     build_critique_prompt,
+    build_manuscript_lint_rewrite_prompt,
     build_phase1_proposal_prompt,
     build_phase2_audit_prompt,
     build_rebuttal_prompt,
@@ -67,6 +68,13 @@ from .prompts import (
     build_rubric_ballot_prompt,
 )
 from .report_fallback import build_custom_paper_fallback, build_custom_ste100_fallback
+from .report_lint import (
+    ReportLintIssue,
+    has_blocking_lint_issues,
+    lint_report_markdown,
+    sanitize_caveat_text,
+    sanitize_markdown_hygiene,
+)
 
 if TYPE_CHECKING:
     from .session import DeliberationSession
@@ -754,7 +762,16 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                 "proposal_id": p.proposal_id,
                 "title": p.title[:120],
                 "core_ansatz_latex": p.core_ansatz_latex[:400],
-                "sympy_code": p.verification.code[:1200],
+                "steps": [
+                    {
+                        "step": s.step_number,
+                        "statement": s.statement[:180],
+                        "latex": s.latex[:240],
+                    }
+                    for s in p.steps[:10]
+                ],
+                "sympy_code": p.verification.code[:1600],
+                "stdout": p.verification.stdout[:800],
                 "status": p.verification.status,
                 "trust_level": p.verification.trust_level,
                 "verification_warnings": list(p.verification.verification_warnings),
@@ -2143,13 +2160,23 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             agent_id=paper_theorist_id,
             agent_Role_prompt=(
                 f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title} "
-                "authoring a rigorous theoretical physics paper."
+                "authoring a rigorous, publication-ready theoretical physics paper. "
+                "Never include inline self-corrections, backtracking (e.g. 'Wait, ...'), or unresolved working. "
+                "Every stated intermediate expression, coefficient, and matrix element must be internally "
+                "consistent and match the verified script and its stdout."
             ),
             phase=session.phase.value,
             generation=session.generation,
             purpose="Phase-5 Part II Full Technical Physics Paper",
             user_prompt=(
-                f"Blackboard: {compressed}\nWinning Proposal: {winner.model_dump_json()}\n"
+                f"Blackboard: {compressed}\n"
+                f"Winning Proposal: {winner.model_dump_json()}\n"
+                f"Verified Script Stdout:\n{final_verif.stdout[:1200]}\n"
+                "Ensure every intermediate expression and final coefficient matches the verified script. "
+                "Do not leave any scratchwork, backtracking, or self-corrections in the paper. "
+                "Do NOT re-type or duplicate the SymPy verification script inside Part II — reference "
+                "the Verification Appendix instead, which embeds the exact executed script verbatim. "
+                "Include a References section if you cite prior literature by author and year.\n"
                 "Return JSON: {title, technical_paper_markdown}"
             ),
             fallback_payload={
@@ -2187,89 +2214,340 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "theorist had no remaining budget."
         )
 
+    # Deterministic hygiene cleanup (literal \uXXXX escapes, consecutive duplicate words) before linting.
+    if is_custom_live:
+        ste100_md = sanitize_markdown_hygiene(ste100_md)
+        tech_paper_md = sanitize_markdown_hygiene(tech_paper_md)
+
+    # Deterministic pre-publication lint gate for Part I & Part II (catches inline self-corrections & bare LaTeX).
+    ste_lint_issues: list[ReportLintIssue] = lint_report_markdown(ste100_md)
+    if is_custom_live and has_blocking_lint_issues(ste_lint_issues):
+        session._emit(
+            "manuscript_lint_flagged",
+            {
+                "part": "part1",
+                "issue_count": len(ste_lint_issues),
+                "issues": [
+                    {"code": i.code, "message": i.message, "excerpt": i.excerpt}
+                    for i in ste_lint_issues[:6]
+                ],
+            },
+        )
+        caveat_parts.append(
+            "Pre-publication lint gate flagged unresolved working or inline self-corrections in Part I."
+        )
+
+    paper_lint_issues: list[ReportLintIssue] = lint_report_markdown(tech_paper_md)
+    if is_custom_live and has_blocking_lint_issues(paper_lint_issues):
+        issue_lines = [f"[{i.code}] {i.message} Excerpt: {i.excerpt}" for i in paper_lint_issues[:6]]
+        session._emit(
+            "manuscript_lint_flagged",
+            {
+                "part": "part2",
+                "issue_count": len(paper_lint_issues),
+                "issues": [
+                    {"code": i.code, "message": i.message, "excerpt": i.excerpt}
+                    for i in paper_lint_issues[:6]
+                ],
+            },
+        )
+        if paper_theorist_id is not None and session.budget.can_spend(
+            paper_theorist_id, allow_reserve=True
+        ):
+            paper_theorist = session.agents[paper_theorist_id]
+            session._move_agent(
+                paper_theorist_id,
+                ZoneId.CHALKBOARD,
+                "Cleaning manuscript after lint gate flagged unresolved working",
+                "Removing inline self-corrections and aligning all intermediate steps with the verified script.",
+            )
+            rewrite_call = await session.llm.call_agent_json_ex(
+                agent_id=paper_theorist_id,
+                agent_Role_prompt=(
+                    f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title}. "
+                    "Edit the manuscript into a clean, publication-ready paper with zero self-corrections "
+                    "or unresolved working."
+                ),
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose="Phase-5 Part II Lint Rewrite",
+                user_prompt=build_manuscript_lint_rewrite_prompt(
+                    report_title,
+                    tech_paper_md,
+                    issue_lines,
+                    final_code,
+                    final_verif.stdout,
+                ),
+                fallback_payload={
+                    "title": report_title,
+                    "technical_paper_markdown": tech_paper_md,
+                },
+                allow_reserve=True,
+                json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
+                schema_name="vpi_technical_paper",
+                block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
+            )
+            if rewrite_call.fallback_reason is not None:
+                session._check_live_llm_breaker("Phase 5 Part II lint rewrite")
+            else:
+                rewritten_md = rewrite_call.data.get("technical_paper_markdown")
+                rewritten_title = rewrite_call.data.get("title")
+                if isinstance(rewritten_md, str) and rewritten_md.strip():
+                    tech_paper_md = sanitize_markdown_hygiene(rewritten_md)
+                if isinstance(rewritten_title, str) and rewritten_title.strip():
+                    report_title = rewritten_title.strip()
+                paper_lint_issues = lint_report_markdown(tech_paper_md)
+        if has_blocking_lint_issues(paper_lint_issues):
+            caveat_parts.append(
+                "Pre-publication lint gate flagged unresolved working or inline self-corrections "
+                "in Part II that were not fully eliminated."
+            )
+
     signoff_referee_id = session.role_agent("referee")
     if signoff_referee_id is not None and session.budget.can_spend(
         signoff_referee_id, allow_reserve=True
     ):
         signoff_referee = session.agents[signoff_referee_id]
-        session._move_agent(
-            signoff_referee_id,
-            ZoneId.CHALKBOARD,
-            "Signing off validity boundaries on final manuscript",
-            "Reviewing manuscript validity boundaries, caveats, and verification status.",
-        )
-        manuscript_digest = {
-            "title": report_title,
-            "winning_proposal_id": winner.proposal_id,
-            "final_verification_status": final_verif.status,
-            "ste100_excerpt": ste100_md[:600],
-            "technical_paper_excerpt": tech_paper_md[:800],
-            "unresolved_critiques": [
-                {
-                    "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
-                    "severity": c.severity,
-                    "objection": c.objection[:180],
-                }
-                for c in session.critiques
-                if not c.resolved
-            ][-6:],
-        }
-        signoff_fallback: dict[str, Any] = {
-            "approved": final_verif.status == "VERIFIED",
-            "caveats": [],
-        }
         signoff_live = session.llm.is_live_for_agent(signoff_referee_id)
-        signoff_call = await session.llm.call_agent_json_ex(
-            agent_id=signoff_referee_id,
-            agent_Role_prompt=(
-                f"You are {signoff_referee.profile.name}, {signoff_referee.profile.role_title}."
-            ),
-            phase=session.phase.value,
-            generation=session.generation,
-            purpose="Phase-5 Final Referee Sign-off",
-            user_prompt=(
-                f"Manuscript Digest: {json.dumps(manuscript_digest)}\n"
-                "Confirm validity boundaries and list any explicit caveats required for this manuscript. "
-                "Return JSON: {approved (bool), caveats (list[str])}."
-            ),
-            fallback_payload=signoff_fallback,
-            allow_reserve=True,
-            json_schema=REFEREE_SIGNOFF_JSON_SCHEMA,
-            schema_name="vpi_referee_signoff",
-        )
-        if signoff_live and signoff_call.fallback_reason is not None:
-            signoff_referee.status_text = f"Sign-off failed ({signoff_call.fallback_reason})"
-            caveat_parts.append(
-                f"Final referee sign-off did not complete ({signoff_call.fallback_reason})."
+
+        async def _run_referee_signoff_pass(
+            *,
+            purpose_label: str,
+            cur_paper_md: str,
+            cur_paper_lint: list[ReportLintIssue],
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            session._move_agent(
+                signoff_referee_id,
+                ZoneId.CHALKBOARD,
+                "Signing off validity boundaries on final manuscript",
+                "Reviewing manuscript validity boundaries, script-vs-prose consistency, and verification status.",
             )
-            session._check_live_llm_breaker("Phase 5 referee sign-off")
-        else:
-            signoff = coerce_payload(
-                signoff_call.data,
+            manuscript_digest = {
+                "title": report_title,
+                "winning_proposal_id": winner.proposal_id,
+                "final_verification_status": final_verif.status,
+                "ste100_excerpt": ste100_md[:2000],
+                "technical_paper_excerpt": cur_paper_md[:20000],
+                "verified_script_code": final_code[:2000],
+                "verified_script_stdout": final_verif.stdout[:1200],
+                "manuscript_lint_issues": [
+                    f"[part1:{i.code}] {i.excerpt}" for i in ste_lint_issues[:4]
+                ]
+                + [
+                    f"[part2:{i.code}] {i.excerpt}" for i in cur_paper_lint[:6]
+                ],
+                "unresolved_critiques": [
+                    {
+                        "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
+                        "severity": c.severity,
+                        "objection": c.objection[:180],
+                    }
+                    for c in session.critiques
+                    if not c.resolved
+                ][-6:],
+            }
+            signoff_fallback: dict[str, Any] = {
+                "approved": final_verif.status == "VERIFIED" and not has_blocking_lint_issues(cur_paper_lint),
+                "caveats": [],
+                "mismatches": [],
+            }
+            call = await session.llm.call_agent_json_ex(
+                agent_id=signoff_referee_id,
+                agent_Role_prompt=(
+                    f"You are {signoff_referee.profile.name}, {signoff_referee.profile.role_title}."
+                ),
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose=purpose_label,
+                user_prompt=(
+                    f"Manuscript Digest: {json.dumps(manuscript_digest)}\n"
+                    "Confirm validity boundaries and perform a final consistency audit: "
+                    "(1) compare every intermediate expression, matrix element, and coefficient stated "
+                    "in technical_paper_excerpt against verified_script_code and verified_script_stdout, "
+                    "listing EVERY disagreeing matrix element, coefficient, or equation in `mismatches` "
+                    "(return [] if all match); "
+                    "(2) set `approved=false` if `mismatches` is non-empty or if the manuscript contains "
+                    "inline self-corrections or unresolved working; "
+                    "(3) put physical validity-boundary notes in `caveats` in plain UTF-8 text (no raw "
+                    "\\uXXXX escapes), kept separate from `mismatches`. "
+                    "Return JSON: {approved (bool), caveats (list[str]), mismatches (list[str])}."
+                ),
+                fallback_payload=signoff_fallback,
+                allow_reserve=True,
+                json_schema=REFEREE_SIGNOFF_JSON_SCHEMA,
+                schema_name="vpi_referee_signoff",
+            )
+            if signoff_live and call.fallback_reason is not None:
+                return None, call.fallback_reason
+            coerced = coerce_payload(
+                call.data,
                 SignoffPayload,
                 signoff_fallback,
                 context="phase5:referee_signoff",
             )
-            ref_caveats = [str(c).strip() for c in signoff["caveats"] if str(c).strip()]
+            return coerced, None
+
+        signoff, signoff_err = await _run_referee_signoff_pass(
+            purpose_label="Phase-5 Final Referee Sign-off",
+            cur_paper_md=tech_paper_md,
+            cur_paper_lint=paper_lint_issues,
+        )
+        if signoff is None:
+            signoff_referee.status_text = f"Sign-off failed ({signoff_err})"
+            caveat_parts.append(
+                f"Final referee sign-off did not complete ({signoff_err})."
+            )
+            session._check_live_llm_breaker("Phase 5 referee sign-off")
+        else:
+            ref_mismatches = [
+                cleaned
+                for m in signoff.get("mismatches", [])
+                if (cleaned := sanitize_caveat_text(str(m)))
+            ]
+            # If the Referee found Part II vs executed-script mismatches, send back ONCE for correction.
+            if is_custom_live and ref_mismatches:
+                session._emit(
+                    "manuscript_referee_mismatches_flagged",
+                    {"mismatches": ref_mismatches, "attempt": 1},
+                )
+                correction_ran = False
+                recheck_ran = False
+                if paper_theorist_id is not None and session.budget.can_spend(
+                    paper_theorist_id, allow_reserve=True
+                ):
+                    paper_theorist = session.agents[paper_theorist_id]
+                    session._move_agent(
+                        paper_theorist_id,
+                        ZoneId.CHALKBOARD,
+                        "Correcting Part II equations flagged by Referee against executed script",
+                        "Revising intermediate matrix elements and coefficients to match the verified script.",
+                    )
+                    fix_call = await session.llm.call_agent_json_ex(
+                        agent_id=paper_theorist_id,
+                        agent_Role_prompt=(
+                            f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title}. "
+                            "Fix every discrepancy flagged by the Referee so every stated matrix element, "
+                            "intermediate expression, and coefficient matches the executed script."
+                        ),
+                        phase=session.phase.value,
+                        generation=session.generation,
+                        purpose="Phase-5 Part II Referee Mismatch Correction",
+                        user_prompt=build_manuscript_lint_rewrite_prompt(
+                            report_title,
+                            tech_paper_md,
+                            [f"[referee_mismatch] {m}" for m in ref_mismatches],
+                            final_code,
+                            final_verif.stdout,
+                        ),
+                        fallback_payload={
+                            "title": report_title,
+                            "technical_paper_markdown": tech_paper_md,
+                        },
+                        allow_reserve=True,
+                        json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
+                        schema_name="vpi_technical_paper",
+                        block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
+                    )
+                    if fix_call.fallback_reason is not None:
+                        session._check_live_llm_breaker("Phase 5 Part II mismatch correction")
+                    else:
+                        correction_ran = True
+                        fixed_md = fix_call.data.get("technical_paper_markdown")
+                        fixed_title = fix_call.data.get("title")
+                        if isinstance(fixed_md, str) and fixed_md.strip():
+                            tech_paper_md = sanitize_markdown_hygiene(fixed_md)
+                        if isinstance(fixed_title, str) and fixed_title.strip():
+                            report_title = fixed_title.strip()
+                        paper_lint_issues = lint_report_markdown(tech_paper_md)
+                        if has_blocking_lint_issues(paper_lint_issues):
+                            session._emit(
+                                "manuscript_lint_flagged",
+                                {
+                                    "part": "part2",
+                                    "issue_count": len(paper_lint_issues),
+                                    "issues": [
+                                        {"code": i.code, "message": i.message, "excerpt": i.excerpt}
+                                        for i in paper_lint_issues[:6]
+                                    ],
+                                },
+                            )
+                            post_fix_lint_note = (
+                                "Pre-publication lint gate flagged unresolved working or bare LaTeX "
+                                "in Part II after Referee mismatch correction."
+                            )
+                            if post_fix_lint_note not in caveat_parts:
+                                caveat_parts.append(post_fix_lint_note)
+                        if session.budget.can_spend(signoff_referee_id, allow_reserve=True):
+                            recheck, recheck_err = await _run_referee_signoff_pass(
+                                purpose_label="Phase-5 Final Referee Re-check",
+                                cur_paper_md=tech_paper_md,
+                                cur_paper_lint=paper_lint_issues,
+                            )
+                            if recheck is not None:
+                                recheck_ran = True
+                                signoff = recheck
+                                ref_mismatches = [
+                                    cleaned
+                                    for m in signoff.get("mismatches", [])
+                                    if (cleaned := sanitize_caveat_text(str(m)))
+                                ]
+                            elif recheck_err:
+                                caveat_parts.append(
+                                    f"Referee re-check after mismatch correction did not complete ({recheck_err})."
+                                )
+                                session._check_live_llm_breaker("Phase 5 referee re-check")
+
+                # If mismatches still remain after the single correction cycle, fail the verification.
+                if ref_mismatches:
+                    final_verif.status = "FAILED"
+                    final_verif.trust_level = "UNVERIFIED"
+                    mismatch_summary = "; ".join(ref_mismatches[:4])
+                    if correction_ran and recheck_ran:
+                        phase_detail = "after correction pass"
+                    elif correction_ran:
+                        phase_detail = "after correction pass (referee re-check could not complete)"
+                    else:
+                        phase_detail = "(correction pass could not run due to budget or LLM failure)"
+                    fail_note = (
+                        f"Manuscript rejected by Referee {phase_detail} due to remaining "
+                        f"script-vs-derivation mismatches: {mismatch_summary}"
+                    )
+                    final_verif.stderr = (
+                        f"{final_verif.stderr}\n{fail_note}".strip()
+                        if final_verif.stderr
+                        else fail_note
+                    )
+                    if fail_note not in caveat_parts:
+                        caveat_parts.append(fail_note)
+
+            ref_caveats = [
+                cleaned
+                for c in signoff["caveats"]
+                if (cleaned := sanitize_caveat_text(str(c)))
+            ]
             if ref_caveats:
                 for cav in ref_caveats:
                     if cav not in caveat_parts:
                         caveat_parts.append(cav)
                 bullets = "\n".join(f"- {cav}" for cav in ref_caveats)
                 tech_paper_md = f"{tech_paper_md.rstrip()}\n\n### Referee Sign-Off Caveats\n{bullets}\n"
-                status_word = "approved" if signoff["approved"] else "conditional"
+                status_word = "approved" if (signoff["approved"] and not ref_mismatches) else "rejected"
                 signoff_referee.last_speech = (
                     f"Referee sign-off ({status_word}): {'; '.join(ref_caveats)[:220]}"
                 )
             else:
                 signoff_referee.last_speech = (
                     "Verified validity boundaries, limiting cases, and STE-100 clarity."
-                    if signoff["approved"]
-                    else "Referee sign-off completed with reservations."
+                    if (signoff["approved"] and not ref_mismatches)
+                    else "Referee sign-off rejected manuscript due to unresolved mismatches."
                 )
             session._emit(
                 "manuscript_signed_off",
-                {"approved": bool(signoff["approved"]), "caveats": ref_caveats},
+                {
+                    "approved": bool(signoff["approved"]) and not bool(ref_mismatches),
+                    "caveats": ref_caveats,
+                    "mismatches": ref_mismatches,
+                },
             )
 
     if session.live_llm_failures:
