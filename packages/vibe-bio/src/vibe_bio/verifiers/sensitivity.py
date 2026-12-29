@@ -1,4 +1,9 @@
-"""Pillar 1 Parameter-Sensitivity Sweep Analyzer (`FRAGILE_TO_UNKNOWNS` / `UNCERTAINTY_QUANTIFIED`)."""
+"""Pillar 1 Parameter-Sensitivity Sweep Analyzer (`FRAGILE_TO_UNKNOWNS` / `UNCERTAINTY_QUANTIFIED`).
+
+Supports 1D local sweeps, log-space order-of-magnitude sweeps (0.1x–10x), coupled/correlated
+biological parameter pair perturbations (e.g., joint `k_on`/`k_off`, `Km`/`Vmax`), and
+deterministic Latin Hypercube Sampling (LHS) multi-parameter perturbations.
+"""
 
 from __future__ import annotations
 
@@ -7,8 +12,10 @@ import asyncio
 import json
 import math
 import secrets
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
+import numpy as np
 from agentic_science_sandbox.models import ProverCheckResult
 from agentic_science_sandbox.sandbox import get_verification_semaphore
 from pydantic import BaseModel, Field
@@ -18,6 +25,18 @@ from vibe_bio.schemas import BioTrustTier
 
 _SKIP_PARAM_NAMES: frozenset[str] = frozenset(
     {"RESULT_METRIC", "RESULT_EXPR", "pi", "e", "inf", "nan"}
+)
+
+# Canonical coupled kinetic / pharmacological parameter pairs whose anti-correlated draws
+# frequently expose ratio/threshold fragility missed by 1D sweeps.
+_CORRELATED_PAIR_PATTERNS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("kon", "k_on", "ka", "k_a"), ("koff", "k_off", "kd", "k_d")),
+    (("km", "k_m"), ("vmax", "v_max")),
+    (("kcat", "k_cat"), ("km", "k_m")),
+    (("ic50", "ic_50"), ("ec50", "ec_50")),
+    (("kprod", "k_prod", "ksyn", "k_syn"), ("kdeg", "k_deg")),
+    (("kin", "k_in"), ("kout", "k_out")),
+    (("dose", "cmax", "c_max"), ("kd", "k_d", "cl", "clearance")),
 )
 
 
@@ -31,6 +50,20 @@ class ParameterPerturbationResult(BaseModel):
     perturbed_metric: float | None = None
     assertion_failed: bool = False
     sign_or_threshold_flipped: bool = False
+    sweep_kind: Literal["local_1d", "log_order_of_magnitude"] = "local_1d"
+    detail: str = ""
+
+
+class JointPerturbationResult(BaseModel):
+    """Outcome of simultaneously perturbing multiple parameters (correlated pair or LHS draw)."""
+
+    sample_index: int
+    strategy: Literal["correlated_pair", "lhs_joint"]
+    multipliers: dict[str, float]
+    perturbed_values: dict[str, float]
+    perturbed_metric: float | None = None
+    assertion_failed: bool = False
+    sign_or_threshold_flipped: bool = False
     detail: str = ""
 
 
@@ -40,9 +73,13 @@ class SensitivityReport(BaseModel):
     baseline_metric: float | None = None
     parameters_swept: list[str] = Field(default_factory=list)
     fragile_parameters: list[str] = Field(default_factory=list)
+    log_space_fragile_parameters: list[str] = Field(default_factory=list)
+    correlated_pairs_swept: list[tuple[str, str]] = Field(default_factory=list)
+    interaction_fragile: bool = False
     fragile_to_unknowns: bool = False
     trust_tier: BioTrustTier = "MODEL_CONSERVATION_CHECKED"
     perturbations: list[ParameterPerturbationResult] = Field(default_factory=list)
+    joint_perturbations: list[JointPerturbationResult] = Field(default_factory=list)
     summary: str = ""
 
 
@@ -81,16 +118,92 @@ def extract_scalar_parameters(code: str, *, max_params: int = 6) -> list[tuple[s
     return found
 
 
-def _rewrite_parameter_value(code: str, param_name: str, new_value: float) -> str:
-    """Return `code` with the first top-level assignment to `param_name` replaced by `new_value`."""
+def _rewrite_parameters(code: str, updates: Mapping[str, float]) -> str:
+    """Return `code` with first top-level assignments in `updates` replaced by new float values."""
     tree = ast.parse(code, mode="exec")
+    remaining = dict(updates)
     for stmt in tree.body:
+        if not remaining:
+            break
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            if stmt.targets[0].id == param_name:
-                stmt.value = ast.Constant(value=float(new_value))
-                break
+            name = stmt.targets[0].id
+            if name in remaining:
+                stmt.value = ast.Constant(value=float(remaining.pop(name)))
     ast.fix_missing_locations(tree)
     return ast.unparse(tree)
+
+
+def _rewrite_parameter_value(code: str, param_name: str, new_value: float) -> str:
+    """Return `code` with the first top-level assignment to `param_name` replaced by `new_value`."""
+    return _rewrite_parameters(code, {param_name: new_value})
+
+
+def _matches_alias(name_lower: str, aliases: tuple[str, ...]) -> str | None:
+    """Return suffix if `name_lower` equals an alias or starts with `<alias>_`, else None."""
+    for alias in aliases:
+        if name_lower == alias:
+            return ""
+        if name_lower.startswith(alias + "_"):
+            return name_lower[len(alias) + 1 :]
+    return None
+
+
+def detect_correlated_parameter_pairs(param_names: Sequence[str]) -> list[tuple[str, str]]:
+    """Identify coupled biological parameter pairs (e.g., `k_on`/`k_off`, `Km`/`Vmax`) among `param_names`."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    lower_map = [(p, p.lower()) for p in param_names]
+
+    for left_aliases, right_aliases in _CORRELATED_PAIR_PATTERNS:
+        left_matches: list[tuple[str, str]] = []
+        right_matches: list[tuple[str, str]] = []
+        for orig, low in lower_map:
+            suf_l = _matches_alias(low, left_aliases)
+            if suf_l is not None:
+                left_matches.append((orig, suf_l))
+            suf_r = _matches_alias(low, right_aliases)
+            if suf_r is not None:
+                right_matches.append((orig, suf_r))
+        for p_left, suf_l in left_matches:
+            for p_right, suf_r in right_matches:
+                if p_left == p_right:
+                    continue
+                if suf_l != suf_r and suf_l != "" and suf_r != "":
+                    continue
+                key = (p_left, p_right) if p_left < p_right else (p_right, p_left)
+                if key not in seen:
+                    seen.add(key)
+                    pairs.append((p_left, p_right))
+    return pairs
+
+
+def generate_lhs_multipliers(
+    param_names: Sequence[str],
+    *,
+    n_samples: int = 4,
+    log10_span: float = 1.0,
+    seed: int = 42,
+) -> list[dict[str, float]]:
+    """Generate deterministic log-space Latin Hypercube Sampling (LHS) multiplier draws in `10^[-span, +span]`."""
+    if not param_names or n_samples <= 0 or log10_span <= 0.0:
+        return []
+    rng = np.random.default_rng(seed)
+    n_dims = len(param_names)
+    # Stratified draws in [0, 1) per dimension, then independently permuted per column.
+    base = np.arange(n_samples, dtype=float)
+    unit_samples = np.empty((n_samples, n_dims), dtype=float)
+    for col in range(n_dims):
+        jitter = rng.random(n_samples)
+        strata = (base + jitter) / float(n_samples)
+        rng.shuffle(strata)
+        unit_samples[:, col] = strata
+
+    exponents = (2.0 * unit_samples - 1.0) * float(log10_span)
+    mult_matrix = np.power(10.0, exponents)
+    return [
+        {name: round(float(mult_matrix[row, col]), 6) for col, name in enumerate(param_names)}
+        for row in range(n_samples)
+    ]
 
 
 async def _eval_metric_with_asserts(
@@ -142,10 +255,15 @@ async def analyze_parameter_sensitivity_async(
     code: str,
     *,
     multipliers: tuple[float, ...] = (0.2, 5.0),
+    log_space_multipliers: tuple[float, ...] = (0.1, 10.0),
+    lhs_samples: int = 4,
+    lhs_log10_span: float = 1.0,
+    include_correlated_pairs: bool = True,
     max_params: int = 4,
     timeout_seconds: float = 10.0,
+    seed: int = 42,
 ) -> SensitivityReport:
-    """Perturb top-level numeric parameters over plausible ranges and flag `FRAGILE_TO_UNKNOWNS`."""
+    """Perturb top-level numeric parameters via 1D, log-space, correlated-pair, and LHS sweeps."""
     if not code or not code.strip() or "RESULT_METRIC" not in code:
         return SensitivityReport(
             trust_tier="MODEL_CONSERVATION_CHECKED",
@@ -166,52 +284,132 @@ async def analyze_parameter_sensitivity_async(
             summary=f"Baseline script failed before sensitivity sweep: {base_err}",
         )
 
-    perturbations: list[ParameterPerturbationResult] = []
-    fragile_set: list[str] = []
+    param_map = dict(params)
+    param_names = [p for p, _ in params]
 
+    # Build deduplicated 1D sweep specs (local multipliers + log-space order-of-magnitude multipliers).
+    one_d_specs: list[tuple[str, float, float, Literal["local_1d", "log_order_of_magnitude"]]] = []
     for pname, orig_val in params:
+        seen_mults: list[float] = []
         for mult in multipliers:
-            new_val = orig_val * mult
-            rewritten = _rewrite_parameter_value(code, pname, new_val)
-            ok, pert_metric, detail = await _eval_metric_with_asserts(
-                rewritten, timeout_seconds=timeout_seconds
-            )
-            assert_failed = not ok
-            flipped = (
-                _is_qualitative_flip(base_metric, pert_metric)
-                if (ok and pert_metric is not None)
-                else False
-            )
-            if (assert_failed or flipped) and pname not in fragile_set:
-                fragile_set.append(pname)
-            perturbations.append(
-                ParameterPerturbationResult(
-                    parameter=pname,
-                    baseline_value=orig_val,
-                    multiplier=mult,
-                    perturbed_value=new_val,
-                    perturbed_metric=pert_metric,
-                    assertion_failed=assert_failed,
-                    sign_or_threshold_flipped=flipped,
-                    detail=detail or (f"RESULT_METRIC={pert_metric:.4g}" if pert_metric is not None else ""),
-                )
-            )
+            if mult > 0.0 and not any(math.isclose(mult, m, rel_tol=1e-9) for m in seen_mults):
+                seen_mults.append(mult)
+                one_d_specs.append((pname, orig_val, mult, "local_1d"))
+        for mult in log_space_multipliers:
+            if mult > 0.0 and not any(math.isclose(mult, m, rel_tol=1e-9) for m in seen_mults):
+                seen_mults.append(mult)
+                one_d_specs.append((pname, orig_val, mult, "log_order_of_magnitude"))
 
-    is_fragile = bool(fragile_set)
+    # Build multi-parameter joint specs: correlated pairs + log-space LHS draws.
+    correlated_pairs = detect_correlated_parameter_pairs(param_names) if include_correlated_pairs else []
+    joint_specs: list[tuple[int, Literal["correlated_pair", "lhs_joint"], dict[str, float]]] = []
+    sample_idx = 0
+    for p_left, p_right in correlated_pairs:
+        # Anti-correlated adversarial draws (one down, one up) expose ratio/Kd/Km-Vmax fragility.
+        for m_left, m_right in ((0.25, 4.0), (4.0, 0.25)):
+            joint_specs.append((sample_idx, "correlated_pair", {p_left: m_left, p_right: m_right}))
+            sample_idx += 1
+
+    if len(param_names) >= 2 and lhs_samples > 0:
+        for draw in generate_lhs_multipliers(
+            param_names, n_samples=lhs_samples, log10_span=lhs_log10_span, seed=seed
+        ):
+            joint_specs.append((sample_idx, "lhs_joint", draw))
+            sample_idx += 1
+
+    async def _run_1d(
+        spec: tuple[str, float, float, Literal["local_1d", "log_order_of_magnitude"]],
+    ) -> ParameterPerturbationResult:
+        pname, orig_val, mult, kind = spec
+        new_val = orig_val * mult
+        rewritten = _rewrite_parameter_value(code, pname, new_val)
+        ok, pert_metric, detail = await _eval_metric_with_asserts(rewritten, timeout_seconds=timeout_seconds)
+        assert_failed = not ok
+        flipped = _is_qualitative_flip(base_metric, pert_metric) if (ok and pert_metric is not None) else False
+        return ParameterPerturbationResult(
+            parameter=pname,
+            baseline_value=orig_val,
+            multiplier=mult,
+            perturbed_value=new_val,
+            perturbed_metric=pert_metric,
+            assertion_failed=assert_failed,
+            sign_or_threshold_flipped=flipped,
+            sweep_kind=kind,
+            detail=detail or (f"RESULT_METRIC={pert_metric:.4g}" if pert_metric is not None else ""),
+        )
+
+    async def _run_joint(
+        spec: tuple[int, Literal["correlated_pair", "lhs_joint"], dict[str, float]],
+    ) -> JointPerturbationResult:
+        idx, strategy, mult_dict = spec
+        pert_vals = {k: param_map[k] * v for k, v in mult_dict.items()}
+        rewritten = _rewrite_parameters(code, pert_vals)
+        ok, pert_metric, detail = await _eval_metric_with_asserts(rewritten, timeout_seconds=timeout_seconds)
+        assert_failed = not ok
+        flipped = _is_qualitative_flip(base_metric, pert_metric) if (ok and pert_metric is not None) else False
+        return JointPerturbationResult(
+            sample_index=idx,
+            strategy=strategy,
+            multipliers=mult_dict,
+            perturbed_values=pert_vals,
+            perturbed_metric=pert_metric,
+            assertion_failed=assert_failed,
+            sign_or_threshold_flipped=flipped,
+            detail=detail or (f"RESULT_METRIC={pert_metric:.4g}" if pert_metric is not None else ""),
+        )
+
+    perturbations = list(await asyncio.gather(*(_run_1d(s) for s in one_d_specs)))
+    joint_perturbations = list(await asyncio.gather(*(_run_joint(s) for s in joint_specs)))
+
+    fragile_set: list[str] = []
+    log_fragile_set: list[str] = []
+    for p_res in perturbations:
+        if p_res.assertion_failed or p_res.sign_or_threshold_flipped:
+            if p_res.parameter not in fragile_set:
+                fragile_set.append(p_res.parameter)
+            if p_res.sweep_kind == "log_order_of_magnitude" and p_res.parameter not in log_fragile_set:
+                log_fragile_set.append(p_res.parameter)
+
+    interaction_fragile = False
+    for j_res in joint_perturbations:
+        if j_res.assertion_failed or j_res.sign_or_threshold_flipped:
+            interaction_fragile = True
+            for pname in j_res.multipliers:
+                if pname not in fragile_set:
+                    fragile_set.append(pname)
+
+    is_fragile = bool(fragile_set) or interaction_fragile
     tier: BioTrustTier = "FRAGILE_TO_UNKNOWNS" if is_fragile else "UNCERTAINTY_QUANTIFIED"
-    summary = (
-        f"FRAGILE_TO_UNKNOWNS: conclusion flips or assertions fail when perturbing {', '.join(fragile_set)} "
-        f"across multipliers {list(multipliers)} — prioritize measuring these constants first."
-        if is_fragile
-        else f"UNCERTAINTY_QUANTIFIED: conclusion held across {len(params)} parameter(s) x {len(multipliers)} perturbation(s)."
-    )
+
+    if is_fragile:
+        reasons: list[str] = []
+        if fragile_set:
+            reasons.append(f"parameters [{', '.join(fragile_set)}]")
+        if interaction_fragile:
+            reasons.append("joint LHS/correlated-pair parameter interactions")
+        if log_fragile_set:
+            reasons.append(f"log-space order-of-magnitude bounds on [{', '.join(log_fragile_set)}]")
+        summary = (
+            f"FRAGILE_TO_UNKNOWNS: conclusion flips or assertions fail under {'; '.join(reasons)} "
+            f"— prioritize measuring these constants first."
+        )
+    else:
+        summary = (
+            f"UNCERTAINTY_QUANTIFIED: conclusion held across {len(params)} parameter(s) "
+            f"({len(perturbations)} 1D/log-space + {len(joint_perturbations)} joint LHS/correlated draws)."
+        )
+
     return SensitivityReport(
         baseline_metric=base_metric,
-        parameters_swept=[p for p, _ in params],
+        parameters_swept=param_names,
         fragile_parameters=fragile_set,
+        log_space_fragile_parameters=log_fragile_set,
+        correlated_pairs_swept=correlated_pairs,
+        interaction_fragile=interaction_fragile,
         fragile_to_unknowns=is_fragile,
         trust_tier=tier,
         perturbations=perturbations,
+        joint_perturbations=joint_perturbations,
         summary=summary,
     )
 

@@ -535,6 +535,7 @@ class VibeDomainPlugin:
             citations=citations,
             validation_plan=validation_plan,
             require_validation_plan=require_plan,
+            run_sensitivity_sweep=bool(kwargs.get("run_sensitivity_sweep", True)),
             payload=effective_payload,
             session_id=str(kwargs.get("session_id", "vibe-session")),
             phase=str(kwargs.get("phase", "phase2_verify")),

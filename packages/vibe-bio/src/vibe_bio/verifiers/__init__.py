@@ -13,10 +13,13 @@ from .bio_rigor_gate import (
     verify_rigor_and_safety,
 )
 from .sensitivity import (
+    JointPerturbationResult,
     ParameterPerturbationResult,
     SensitivityReport,
     analyze_parameter_sensitivity_async,
+    detect_correlated_parameter_pairs,
     extract_scalar_parameters,
+    generate_lhs_multipliers,
     sensitivity_report_to_check,
 )
 from .suite import run_bio_verification_suite_async
@@ -24,12 +27,15 @@ from .suite import run_bio_verification_suite_async
 __all__ = [
     "ContradictionFinding",
     "ContradictionReport",
+    "JointPerturbationResult",
     "ParameterPerturbationResult",
     "SensitivityReport",
     "analyze_parameter_sensitivity_async",
+    "detect_correlated_parameter_pairs",
     "detect_literature_contradictions",
     "extract_canonical_entities_from_text",
     "extract_scalar_parameters",
+    "generate_lhs_multipliers",
     "parse_point_mutation",
     "run_bio_verification_suite_async",
     "sensitivity_report_to_check",

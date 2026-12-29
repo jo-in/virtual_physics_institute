@@ -45,7 +45,7 @@ async def run_bio_verification_suite_async(
     validation_plan: ExperimentalValidationPlan | None = None,
     require_validation_plan: bool = True,
     papers: Sequence[Any] = (),
-    run_sensitivity_sweep: bool = False,
+    run_sensitivity_sweep: bool = True,
     payload: Mapping[str, Any] | None = None,
     session_id: str = "vibe-session",
     phase: str = "phase2_verify",

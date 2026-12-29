@@ -13,10 +13,43 @@ from agentic_science_sandbox.sandbox import (
     validate_verification_ast,
 )
 
+from .sandbox_helpers import (
+    DimensionalConsistencyResult,
+    MoleculeAssaySanityResult,
+    MutationIndexCheck,
+    OrfMutationSanityResult,
+    PrimerSanityResult,
+    StoichiometricFeasibilityResult,
+    ThermodynamicFeasibilityResult,
+    check_dimensional_consistency,
+    check_fba_stoichiometric_feasibility,
+    check_molecule_assay_sanity,
+    check_orf_and_mutation_indexing,
+    check_primer_sanity,
+    check_thermodynamic_feasibility,
+)
 from .sandbox_profile import VIBE_DEFAULT_TIMEOUT_SECONDS, build_vibe_sandbox_profile
 
 if TYPE_CHECKING:
     from agentic_science_sandbox.registry import SandboxVerifierRegistry
+
+__all__ = [
+    "DimensionalConsistencyResult",
+    "MoleculeAssaySanityResult",
+    "MutationIndexCheck",
+    "OrfMutationSanityResult",
+    "PrimerSanityResult",
+    "StoichiometricFeasibilityResult",
+    "ThermodynamicFeasibilityResult",
+    "check_dimensional_consistency",
+    "check_fba_stoichiometric_feasibility",
+    "check_molecule_assay_sanity",
+    "check_orf_and_mutation_indexing",
+    "check_primer_sanity",
+    "check_thermodynamic_feasibility",
+    "register_vibe_verifiers",
+    "run_bio_compute",
+]
 
 _BIO_OPTIONAL_PACKAGES: tuple[str, ...] = ("numpy", "scipy", "sympy", "mpmath", "Bio", "rdkit")
 
