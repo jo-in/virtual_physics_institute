@@ -14,7 +14,7 @@ from vibe_bio.schemas import CanonicalBioEntity
 _POINT_MUTATION_RE = re.compile(r"^(?:[A-Za-z0-9_]+:)?([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY*])$")
 _SMILES_ALLOWED_RE = re.compile(r"^[A-Za-z0-9@+\-\[\]\(\)\\/=#$%.:*~]+$")
 _ENTITY_ACCESSION_RE = re.compile(
-    r"\b(UniProt|HGNC|NCBI_Tax|PDB|ChEMBL):([A-Za-z0-9][A-Za-z0-9_.\-]{1,20})\b",
+    r"\b(UniProt|HGNC|NCBI_Tax|PDB|AlphaFold|AFDB|ChEMBL):([A-Za-z0-9][A-Za-z0-9_.\-]{1,35})\b",
     re.IGNORECASE,
 )
 _REGISTRY_CANON: dict[str, tuple[str, str]] = {
@@ -22,6 +22,8 @@ _REGISTRY_CANON: dict[str, tuple[str, str]] = {
     "hgnc": ("HGNC", "gene"),
     "ncbi_tax": ("NCBI_Tax", "virus_strain"),
     "pdb": ("PDB", "protein"),
+    "alphafold": ("AlphaFold", "protein"),
+    "afdb": ("AlphaFold", "protein"),
     "chembl": ("ChEMBL", "compound"),
 }
 
@@ -184,20 +186,29 @@ async def verify_entities_against_kb(
                 )
                 continue
 
-        if entity.mutations and entity.registry.lower() == "uniprot":
+        if entity.mutations and entity.registry.lower() in {"uniprot", "alphafold"}:
             sequence = str(record.get("sequence", ""))
+            raw_start = record.get("sequence_start")
+            seq_start = (
+                raw_start
+                if isinstance(raw_start, int) and not isinstance(raw_start, bool) and raw_start >= 1
+                else 1
+            )
+            seq_end = seq_start + len(sequence) - 1
             for mut in entity.mutations:
                 parsed = parse_point_mutation(mut)
                 if parsed is None:
                     errors.append(f"Malformed mutation '{mut}' on {entity.registry}:{entity.accession}.")
                     continue
                 ref_aa, pos, _alt_aa = parsed
-                if pos < 1 or pos > len(sequence):
+                idx = pos - seq_start
+                if idx < 0 or idx >= len(sequence):
                     errors.append(
-                        f"Mutation {mut} out of range for {entity.registry}:{entity.accession} (seq_len={len(sequence)})."
+                        f"Mutation {mut} out of range for {entity.registry}:{entity.accession} "
+                        f"(span={seq_start}..{seq_end}, seq_len={len(sequence)})."
                     )
                     continue
-                actual_aa = sequence[pos - 1]
+                actual_aa = sequence[idx]
                 if actual_aa != ref_aa:
                     errors.append(
                         f"Residue mismatch for {entity.registry}:{entity.accession} mutation {mut}: "
@@ -207,6 +218,33 @@ async def verify_entities_against_kb(
                 verified_notes.append(f"{entity.registry}:{entity.accession}:{mut} ref residue confirmed ({actual_aa}).")
         else:
             verified_notes.append(f"{entity.registry}:{entity.accession} resolved ({entity.symbol_or_name}).")
+
+        if entity.registry.lower() == "alphafold":
+            raw_plddt = record.get("global_plddt")
+            raw_vlow = record.get("fraction_plddt_very_low")
+            global_plddt = float(raw_plddt) if isinstance(raw_plddt, (int, float)) else 0.0
+            frac_vlow = float(raw_vlow) if isinstance(raw_vlow, (int, float)) else 0.0
+            if global_plddt > 0.0:
+                verified_notes.append(
+                    f"AlphaFold:{record.get('accession', entity.accession)} global pLDDT={global_plddt:.1f} "
+                    f"(very_low_frac={frac_vlow:.2f})."
+                )
+            if record.get("is_isoform_fallback"):
+                warnings.append(
+                    f"AlphaFold:{entity.accession} resolved via isoform fallback "
+                    f"({record.get('uniprot_accession', 'unknown')}); canonical full-length model unavailable."
+                )
+            if record.get("is_fragment"):
+                warnings.append(
+                    f"AlphaFold:{entity.accession} exceeds 2700 aa and is fragmented in AFDB; "
+                    "verify residue coordinates against the matching fragment."
+                )
+            if frac_vlow >= 0.5 or (0.0 < global_plddt < 50.0):
+                warnings.append(
+                    f"AlphaFold:{record.get('accession', entity.accession)} has low structural confidence "
+                    f"(global pLDDT={global_plddt:.1f}, fraction_very_low={frac_vlow:.2f}); "
+                    "likely highly intrinsically disordered — restrict structural claims to ordered domains."
+                )
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     status = "FAILED" if errors else ("WARNING" if warnings else "VERIFIED")
