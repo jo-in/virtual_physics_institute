@@ -23,7 +23,7 @@ vibe = "vibe_bio.sandbox_plugin:register_vibe_verifiers"
 vibe-server = "vibe_bio.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vibe_bio"]
+packages = ["src/vibe_bio", "src/vibe_sandbox_helpers"]
 artifacts = [
     "src/vibe_bio/static/**",
 ]
