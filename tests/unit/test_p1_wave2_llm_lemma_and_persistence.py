@@ -224,7 +224,7 @@ def test_p1_29_migration_016_and_db_invariants(tmp_path: Path) -> None:
             branch_label="P1",
             proposal_id="P1",
             author_id="theorist",
-            author_name="Noether",
+            author_name="Theory Chair",
             depth=1,
             visits=2,
             total_value=1.5,

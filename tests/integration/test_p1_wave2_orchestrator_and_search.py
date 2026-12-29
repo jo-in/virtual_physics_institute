@@ -87,7 +87,7 @@ def _make_prop(
     title: str,
     *,
     author_id: str = "theorist",
-    author_name: str = "Noether",
+    author_name: str = "Theory Chair",
     generation: int = 1,
     average_score: float = 0.0,
     methodology_track: str = "",
@@ -174,7 +174,7 @@ async def test_p1_28_incomplete_lemma_dag_stays_failed_and_repair_prunes_after_s
         branch_label="P-DAG-1",
         proposal=dag_prop,
         author_id="theorist",
-        author_name="Noether",
+        author_name="Theory Chair",
         blackboard_snapshot=session._blackboard_dict(),
     )
 
@@ -372,7 +372,7 @@ async def test_p1_30_phase5_preserves_weak_trust_respects_phase4_winner_and_rest
             branch_label="P1",
             proposal=p1,
             author_id="theorist",
-            author_name="Noether",
+            author_name="Theory Chair",
             blackboard_snapshot=session._blackboard_dict(),
         )
         n1.intrinsic_value = 0.99
@@ -573,7 +573,7 @@ async def test_p1_33_mcts_beam_halving_warning_coupling_no_bleed_and_max_gen_1(
         branch_label="P1",
         proposal=p1,
         author_id="theorist",
-        author_name="Noether",
+        author_name="Theory Chair",
         blackboard_snapshot=session._blackboard_dict(),
     )
 
@@ -583,7 +583,7 @@ async def test_p1_33_mcts_beam_halving_warning_coupling_no_bleed_and_max_gen_1(
     built = session._build_proposal_from_data(
         proposal_id="P-LIVE-CHECK",
         author_id="theorist",
-        author_name="Noether",
+        author_name="Theory Chair",
         is_scholar=False,
         data={"title": "Child", "core_ansatz_latex": r"E = mc^2"},
         tpl={**tpl, "sympy_code": "assert 1 == 1", "_from_parent_snapshot": True},

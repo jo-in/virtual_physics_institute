@@ -134,7 +134,7 @@ def test_prompts_enforce_first_principles_scripts_and_20k_rewrite_budget() -> No
         proposal_id="P1",
         generation=1,
         author_id="a1",
-        author_name="Noether",
+        author_name="Theory Chair",
         title="Quartic-sextic oscillator",
         core_ansatz_latex="E_0 = 1/2",
         steps=[DerivationStep(step_number=1, statement="Compute x^4", latex=r"\langle 2|x^4|0\rangle")],
