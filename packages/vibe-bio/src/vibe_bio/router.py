@@ -8,18 +8,23 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import httpx
+from agentic_science_core.contracts import SafetyVerdict
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as FastAPIPath
 
 from .bio_gateway import BioGatewayCache, BioGatewayClient, BioGatewayError, build_ebna1_offline_fixtures
 from .literature import extract_bio_reference_source
+from .mechanism_dag import MechanismDAG, build_round2_continuation_plan, deserialize_mechanism_dag
+from .safety import BiosafetyPolicyGate
 from .sandbox_plugin import _probe_bio_compute
 from .scenarios import get_preset_scenarios
+from .schemas import BioEvidenceBundle, ExperimentOutcome
 from .verifiers.suite import _default_gateway_allow_network
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
 AFDB_ACCESSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,35}$"
 
 
@@ -115,5 +120,69 @@ def build_vibe_router(
             raise HTTPException(status_code=422, detail="Reference lacks extractable title or abstract text.")
         await asyncio.to_thread(store.save_reference_extraction, extraction)
         return {"ok": True, "extraction": extraction.model_dump()}
+
+    safety_gate = BiosafetyPolicyGate()
+
+    @router.post("/api/vibe/evidence-bundles")
+    async def ingest_vibe_evidence_bundle(
+        bundle: BioEvidenceBundle,
+    ) -> dict[str, Any]:
+        decision = safety_gate.evaluate(
+            session_id=f"bundle:{bundle.bundle_id}",
+            phase="dbtl_evidence_ingest",
+            payload=bundle.model_dump(),
+        )
+        if decision.verdict == SafetyVerdict.BLOCK:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Blocked by VIBE biosafety gate [{decision.rule_id}]: {decision.reason}",
+            )
+        return {
+            "ok": True,
+            "bundle_id": bundle.bundle_id,
+            "source_tool": bundle.source_tool,
+            "readout_count": len(bundle.readouts),
+            "table_count": len(bundle.tables),
+            "dataset_hash_count": len(bundle.dataset_hashes),
+            "bundle": bundle.model_dump(),
+        }
+
+    @router.post("/api/vibe/sessions/{session_id}/outcomes")
+    async def ingest_vibe_session_outcome(
+        session_id: Annotated[str, FastAPIPath(pattern=SESSION_ID_PATTERN)],
+        outcome: ExperimentOutcome,
+    ) -> dict[str, Any]:
+        bound_outcome = outcome.model_copy(update={"session_id": session_id})
+        decision = safety_gate.evaluate(
+            session_id=session_id,
+            phase="dbtl_outcome_ingest",
+            payload=bound_outcome.model_dump(),
+        )
+        if decision.verdict == SafetyVerdict.BLOCK:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Blocked by VIBE biosafety gate [{decision.rule_id}]: {decision.reason}",
+            )
+
+        store = get_store()
+        dag: MechanismDAG | None = None
+        if store is not None and hasattr(store, "load_lemma_graph"):
+            loaded = await asyncio.to_thread(store.load_lemma_graph, session_id)
+            if isinstance(loaded, MechanismDAG):
+                dag = loaded
+            elif isinstance(loaded, dict):
+                dag = deserialize_mechanism_dag(loaded)
+        if dag is None:
+            dag = MechanismDAG(session_id=session_id)
+
+        continuation = build_round2_continuation_plan(dag, bound_outcome)
+        if store is not None and dag.node_count() > 0 and hasattr(store, "save_lemma_graph"):
+            await asyncio.to_thread(store.save_lemma_graph, dag)
+
+        return {
+            "ok": True,
+            "continuation": continuation.model_dump(),
+            "mechanism_dag": dag.to_dict(),
+        }
 
     return router

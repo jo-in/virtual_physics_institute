@@ -98,6 +98,7 @@ class MechanismStepNode(BaseModel):
     supporting_citations: list[str] = Field(default_factory=list)
     quantitative_code: str = ""
     verification_status: str = "PENDING"
+    negative_result_notes: list[str] = Field(default_factory=list)
     trust_tier: BioTrustTier = "UNVERIFIED"
     trust_level: str = "UNVERIFIED"
     # Optional fields for core DAG orchestrator compatibility
@@ -194,3 +195,85 @@ class BioDecisionCard(BaseModel):
     top_failure_modes: list[str] = Field(default_factory=list)
     next_decisive_experiment: ExperimentalValidationPlan | None = None
     fragile_parameters: list[str] = Field(default_factory=list)
+
+
+_SHA256_HEX_RE = r"^[a-fA-F0-9]{64}$"
+
+
+class EvidenceTableSummary(BaseModel):
+    """Compact summary of a wet-lab or computational (e.g. Biomni) tabular artifact."""
+
+    name: str = Field(min_length=1, max_length=128)
+    row_count: int = Field(ge=0, le=10_000_000)
+    columns: list[str] = Field(default_factory=list, max_length=128)
+    summary_stats: dict[str, float] = Field(default_factory=dict)
+    dataset_sha256: str = Field(default="", pattern=r"^(?:|[a-fA-F0-9]{64})$")
+
+
+class QuantitativeReadoutItem(BaseModel):
+    """Single quantitative experimental or computational readout metric."""
+
+    metric_name: str = Field(min_length=1, max_length=128)
+    value: float
+    unit: str = Field(default="", max_length=64)
+    p_value: float | None = Field(default=None, ge=0.0, le=1.0)
+    effect_size: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    sample_size: int | None = Field(default=None, ge=1)
+
+
+class BioEvidenceBundle(BaseModel):
+    """Typed ingestion contract for wet-lab readouts and external computational artifacts (e.g., Biomni)."""
+
+    bundle_id: str = Field(min_length=1, max_length=128)
+    source_tool: str = Field(default="wet_lab", min_length=1, max_length=64)
+    tool_version: str = Field(default="", max_length=64)
+    dataset_hashes: dict[str, str] = Field(default_factory=dict)
+    readouts: list[QuantitativeReadoutItem] = Field(default_factory=list, max_length=256)
+    tables: list[EvidenceTableSummary] = Field(default_factory=list, max_length=64)
+    notes: str = Field(default="", max_length=16_000)
+    provenance_uri: str = Field(default="", max_length=512)
+
+    @model_validator(mode="after")
+    def _validate_dataset_hashes(self) -> BioEvidenceBundle:
+        import re
+
+        if len(self.dataset_hashes) > 64:
+            raise ValueError("dataset_hashes may contain at most 64 entries.")
+        for key, digest in self.dataset_hashes.items():
+            if not re.fullmatch(_SHA256_HEX_RE, digest.strip()):
+                raise ValueError(f"dataset_hashes[{key!r}] must be a 64-character SHA-256 hex digest.")
+        return self
+
+
+class ExperimentOutcome(BaseModel):
+    """Structured DBTL Test-phase outcome fed back into VIBE for Learn -> Redesign continuation."""
+
+    outcome_id: str = Field(min_length=1, max_length=128)
+    session_id: str = Field(default="", max_length=128)
+    target_step_id: str = Field(default="", max_length=64)
+    verdict: Literal["SUPPORTED", "FALSIFIED", "INCONCLUSIVE", "ABORTED"]
+    observed_metric: float | None = None
+    p_value: float | None = Field(default=None, ge=0.0, le=1.0)
+    effect_size: float | None = None
+    abort_triggered: bool = False
+    confounder_notes: str = Field(default="", max_length=4_000)
+    updated_physiological_bounds: dict[str, str] = Field(default_factory=dict)
+    evidence_bundle: BioEvidenceBundle | None = None
+    summary: str = Field(default="", max_length=8_000)
+
+
+class Round2ContinuationPlan(BaseModel):
+    """Result of applying a DBTL ExperimentOutcome to a prior MechanismDAG & BioConstraintSpec."""
+
+    prior_session_id: str
+    outcome_id: str
+    verdict: Literal["SUPPORTED", "FALSIFIED", "INCONCLUSIVE", "ABORTED"]
+    falsified_step_ids: list[str] = Field(default_factory=list)
+    invalidated_downstream_step_ids: list[str] = Field(default_factory=list)
+    surviving_step_ids: list[str] = Field(default_factory=list)
+    updated_physiological_bounds: dict[str, str] = Field(default_factory=dict)
+    negative_result_memory: list[str] = Field(default_factory=list)
+    bottleneck_edge_summary: str = ""
+    redesign_prompt: str = ""
