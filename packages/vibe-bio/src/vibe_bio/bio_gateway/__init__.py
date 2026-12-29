@@ -5,7 +5,10 @@ from .client import (
     ALLOWED_BIO_GATEWAY_HOSTS,
     BioGatewayClient,
     BioGatewayError,
+    KBProvenance,
+    assess_alphafold_residue_confidence,
     normalize_alphafold_uniprot_id,
+    record_kb_provenance,
 )
 from .fixtures import build_ebna1_offline_fixtures
 
@@ -14,6 +17,9 @@ __all__ = [
     "BioGatewayCache",
     "BioGatewayClient",
     "BioGatewayError",
+    "KBProvenance",
+    "assess_alphafold_residue_confidence",
     "build_ebna1_offline_fixtures",
     "normalize_alphafold_uniprot_id",
+    "record_kb_provenance",
 ]

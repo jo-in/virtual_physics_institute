@@ -5,6 +5,8 @@ from .bio_kb_verifier import (
     parse_point_mutation,
     validate_smiles_with_rdkit,
     verify_entities_against_kb,
+    verify_expression_context_against_kb,
+    verify_pathway_edges_against_kb,
 )
 from .bio_rigor_gate import (
     ContradictionFinding,
@@ -41,5 +43,7 @@ __all__ = [
     "sensitivity_report_to_check",
     "validate_smiles_with_rdkit",
     "verify_entities_against_kb",
+    "verify_expression_context_against_kb",
+    "verify_pathway_edges_against_kb",
     "verify_rigor_and_safety",
 ]

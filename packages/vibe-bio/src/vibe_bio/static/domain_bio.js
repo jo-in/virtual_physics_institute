@@ -8,8 +8,19 @@ export const FAVICON_URL = "/static/domain/favicon.svg";
 
 export const PROVER_LABELS = {
   bio_compute: "Bio Compute & Sensitivity",
+  bio_sensitivity: "Multi-Parameter Sensitivity Sweep",
+  bio_offline_sanity: "Offline Bio & Assay Sanity",
   bio_kb: "KB & Residue Grounder",
+  bio_expression: "GTEx / HPA Expression Context",
+  bio_pathway_edges: "STRING / Reactome Pathway Edges",
   bio_rigor: "Citation, Confounder & Safety Gate",
+};
+
+export const KB_PROVENANCE_LABELS = {
+  LIVE_KB: "Live KB",
+  CACHED_KB: "Cached KB",
+  OFFLINE_FIXTURE: "Offline Fixture",
+  UNRESOLVED: "Unresolved KB",
 };
 
 export const ZONE_ICONS = {
@@ -43,12 +54,33 @@ export function safeHttpUrl(rawUrl) {
   return "";
 }
 
+export function extractKbProvenanceFromCheck(check) {
+  const stdout = String(check?.stdout ?? "");
+  const stdoutMatch = stdout.match(/\[KB_PROVENANCE=([^\]]+)\]/);
+  if (stdoutMatch) return stdoutMatch[1].trim();
+  const code = String(check?.code ?? "");
+  const codeMatch = code.match(/(?:^|;)provenance=([^;\s]+)/);
+  if (codeMatch) return codeMatch[1].trim();
+  return "";
+}
+
+export function renderKbProvenanceBadge(provenance) {
+  const raw = String(provenance ?? "").trim();
+  if (!raw) return "";
+  const key = raw.toUpperCase();
+  const label = KB_PROVENANCE_LABELS[key] ?? raw;
+  const safeKey = escapeHtml(key);
+  const safeLabel = escapeHtml(label);
+  return `<span class="vibe-kb-provenance-badge" data-kb-provenance="${safeKey}">${safeLabel}</span>`;
+}
+
 export function renderEntityBadge(entity) {
   const registry = escapeHtml(entity?.registry ?? "");
   const accession = escapeHtml(entity?.accession ?? "");
   const label = escapeHtml(entity?.symbol_or_name ?? accession);
   const status = escapeHtml(entity?.status ?? "DECLARED");
-  return `<span class="vibe-entity-badge" data-registry="${registry}" data-accession="${accession}" data-status="${status}">${label} (${registry}:${accession})</span>`;
+  const provBadge = entity?.kb_provenance ? ` ${renderKbProvenanceBadge(entity.kb_provenance)}` : "";
+  return `<span class="vibe-entity-badge" data-registry="${registry}" data-accession="${accession}" data-status="${status}">${label} (${registry}:${accession})${provBadge}</span>`;
 }
 
 export function renderMechanismDagSvg(dag) {
@@ -136,7 +168,10 @@ export function initDomainModule(manifest) {
     brandIcon: BRAND_ICON,
     faviconUrl: FAVICON_URL,
     proverLabels: PROVER_LABELS,
+    kbProvenanceLabels: KB_PROVENANCE_LABELS,
     zoneIcons: ZONE_ICONS,
+    extractKbProvenanceFromCheck,
+    renderKbProvenanceBadge,
     renderEntityBadge,
     renderMechanismDagSvg,
     safeHttpUrl,
