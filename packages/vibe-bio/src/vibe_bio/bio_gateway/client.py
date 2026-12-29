@@ -34,6 +34,44 @@ MAX_RESPONSE_BYTES: int = 2_000_000
 DEFAULT_TIMEOUT_SECONDS: float = 15.0
 _AFDB_ENTRY_ID_RE = re.compile(r"^AF-([A-Za-z0-9]+(?:-\d+)?)-F(\d+)(?:-model_v\d+)?$", re.IGNORECASE)
 
+# Curated UBERON tissue & CL cell-type aliases used to filter GTEx tissueSiteDetailId and HPA tissue/cell keys.
+_ONTOLOGY_CONTEXT_ALIASES: dict[str, tuple[str, ...]] = {
+    "UBERON:0000029": ("lymph_node", "lymph node", "ebv-transformed_lymphocytes", "cells_ebv-transformed_lymphocytes", "spleen"),
+    "CL:0000236": ("b-cell", "b_cell", "b cell", "memory b-cell", "naive b-cell", "ebv-transformed_lymphocytes", "cells_ebv-transformed_lymphocytes"),
+    "UBERON:0002048": ("lung",),
+    "UBERON:0002107": ("liver",),
+    "UBERON:0000955": ("brain",),
+    "UBERON:0001264": ("pancreas",),
+    "UBERON:0000178": ("whole_blood", "whole blood", "blood"),
+    "UBERON:0000948": ("heart",),
+    "UBERON:0002113": ("kidney",),
+    "UBERON:0001155": ("colon",),
+    "UBERON:0000310": ("breast",),
+}
+
+
+def _filter_expression_by_context(
+    tissues: Mapping[str, float],
+    *,
+    tissue_uberon_id: str,
+    cell_type_cl_id: str,
+) -> tuple[dict[str, float], bool]:
+    """Filter tissue/cell expression map to entries matching requested UBERON/CL context."""
+    requested = [x for x in (tissue_uberon_id.strip().upper(), cell_type_cl_id.strip().upper()) if x]
+    if not requested:
+        return dict(tissues), True
+    aliases: list[str] = []
+    for ont_id in requested:
+        aliases.extend(_ONTOLOGY_CONTEXT_ALIASES.get(ont_id, ()))
+    if not aliases:
+        return {}, False
+    matched = {
+        k: v
+        for k, v in tissues.items()
+        if any(alias in k.lower() for alias in aliases)
+    }
+    return matched, bool(matched)
+
 
 def record_kb_provenance(record: Mapping[str, Any] | None) -> KBProvenance:
     """Return canonical KB provenance tag (`LIVE_KB`, `CACHED_KB`, or `OFFLINE_FIXTURE`) for a gateway record."""
@@ -480,7 +518,10 @@ class BioGatewayClient:
         if not self._allow_network:
             return None
         url = f"https://reactome.org/ContentService/data/query/{quote(pid, safe='')}"
-        raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+        try:
+            raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+        except (BioGatewayError, httpx.HTTPError, ValueError):
+            return None
         if not raw or not (raw.get("stId") or raw.get("displayName")):
             return None
         species_list = raw.get("species") or []
@@ -522,7 +563,10 @@ class BioGatewayClient:
             "https://string-db.org/api/json/network"
             f"?identifiers={identifiers}&species={int(species_taxid)}&caller_identity=vibe_bio"
         )
-        raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+        try:
+            raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+        except (BioGatewayError, httpx.HTTPError, ValueError):
+            return None
         raw_edges = raw.get("data")
         edges: list[Any] = raw_edges if isinstance(raw_edges, list) else []
         for edge in edges:
@@ -530,7 +574,11 @@ class BioGatewayClient:
                 continue
             pa = str(edge.get("preferredName_A", "")).strip().upper()
             pb = str(edge.get("preferredName_B", "")).strip().upper()
-            if {pa, pb} == {a, b} or (pa and pb):
+            sid_a = str(edge.get("stringId_A", "")).strip().upper()
+            sid_b = str(edge.get("stringId_B", "")).strip().upper()
+            matched_pref = {pa, pb} == {a, b}
+            matched_sid = {sid_a, sid_b} == {a, b}
+            if matched_pref or matched_sid:
                 score = _safe_float(edge.get("score"), 0.0)
                 entry = {
                     "protein_a": pa or a,
@@ -541,6 +589,33 @@ class BioGatewayClient:
                     "database_score": round(_safe_float(edge.get("dscore"), 0.0), 4),
                 }
                 return self._cache_and_tag_live("string", cache_key, entry)
+        return None
+
+    async def _resolve_gtex_gencode_id(self, gene: str) -> str | None:
+        """Resolve a HGNC gene symbol to a versioned GTEx GENCODE ID (cached)."""
+        if gene.startswith("ENSG"):
+            return gene
+        local = self._lookup_local("gtex_gene", gene)
+        if local is not None and local.get("gencode_id"):
+            return str(local["gencode_id"])
+        url = (
+            "https://gtexportal.org/api/v2/reference/gene"
+            f"?geneId={quote(gene, safe='')}&gencodeVersion=v26&genomeBuild=GRCh38%2Fhg38"
+        )
+        try:
+            raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+        except (BioGatewayError, httpx.HTTPError, ValueError):
+            return None
+        raw_rows = raw.get("data")
+        rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            gid = str(row.get("gencodeId", "")).strip()
+            sym = str(row.get("geneSymbol", "")).strip().upper()
+            if gid and (sym == gene or len(rows) == 1):
+                self._cache_and_tag_live("gtex_gene", gene, {"gene": gene, "gencode_id": gid})
+                return gid
         return None
 
     async def get_tissue_expression(
@@ -570,63 +645,96 @@ class BioGatewayClient:
             return None
 
         if source in ("auto", "gtex"):
-            url = (
-                "https://gtexportal.org/api/v2/expression/medianGeneExpression"
-                f"?gencodeId={quote(gene, safe='')}&datasetId=gtex_v8"
-            )
-            try:
-                raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
-                raw_gtex = raw.get("data")
-                rows: list[Any] = raw_gtex if isinstance(raw_gtex, list) else []
-                if rows:
-                    tissues: dict[str, float] = {}
-                    for row in rows:
-                        if isinstance(row, dict):
-                            tname = str(row.get("tissueSiteDetailId", "")).strip()
-                            if tname:
-                                tissues[tname] = round(_safe_float(row.get("median"), 0.0), 3)
-                    max_tpm = max(tissues.values(), default=0.0)
-                    entry = {
-                        "gene": gene,
-                        "source": "GTEx",
-                        "tissue_uberon_id": tissue_norm,
-                        "cell_type_cl_id": cell_norm,
-                        "expressed": max_tpm >= 1.0,
-                        "median_tpm": max_tpm,
-                        "tissues": tissues,
-                    }
-                    return self._cache_and_tag_live("expression", context_key, entry)
-            except (BioGatewayError, httpx.HTTPError, ValueError):
-                if source == "gtex":
-                    return None
+            gencode_id = await self._resolve_gtex_gencode_id(gene)
+            if gencode_id:
+                url = (
+                    "https://gtexportal.org/api/v2/expression/medianGeneExpression"
+                    f"?gencodeId={quote(gencode_id, safe='')}&datasetId=gtex_v8"
+                )
+                try:
+                    raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+                    raw_gtex = raw.get("data")
+                    rows: list[Any] = raw_gtex if isinstance(raw_gtex, list) else []
+                    if rows:
+                        all_tissues: dict[str, float] = {}
+                        for row in rows:
+                            if isinstance(row, dict):
+                                tname = str(row.get("tissueSiteDetailId", "")).strip()
+                                if tname:
+                                    all_tissues[tname] = round(_safe_float(row.get("median"), 0.0), 3)
+                        matched_tissues, ctx_matched = _filter_expression_by_context(
+                            all_tissues,
+                            tissue_uberon_id=tissue_norm,
+                            cell_type_cl_id=cell_norm,
+                        )
+                        if ctx_matched:
+                            max_tpm = max(matched_tissues.values(), default=0.0)
+                            entry: dict[str, Any] = {
+                                "gene": gene,
+                                "gencode_id": gencode_id,
+                                "source": "GTEx",
+                                "tissue_uberon_id": tissue_norm,
+                                "cell_type_cl_id": cell_norm,
+                                "context_matched": True,
+                                "expressed": max_tpm >= 1.0,
+                                "median_tpm": max_tpm,
+                                "tissues": matched_tissues,
+                            }
+                            return self._cache_and_tag_live("expression", context_key, entry)
+                        if source == "gtex":
+                            entry = {
+                                "gene": gene,
+                                "gencode_id": gencode_id,
+                                "source": "GTEx",
+                                "tissue_uberon_id": tissue_norm,
+                                "cell_type_cl_id": cell_norm,
+                                "context_matched": False,
+                                "expressed": None,
+                                "median_tpm": None,
+                                "tissues": {},
+                            }
+                            return self._cache_and_tag_live("expression", context_key, entry)
+                except (BioGatewayError, httpx.HTTPError, ValueError):
+                    if source == "gtex":
+                        return None
+            elif source == "gtex":
+                return None
 
         if source in ("auto", "hpa"):
             url = (
                 "https://www.proteinatlas.org/api/search_download.php"
                 f"?search={quote(gene, safe='')}&format=json&columns=g,eg,rnatsm,rnablm&compress=no"
             )
-            raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+            try:
+                raw = await self._fetch_json_bounded(url, headers={"Accept": "application/json"})
+            except (BioGatewayError, httpx.HTTPError, ValueError):
+                return None
             raw_hpa = raw.get("data")
             hpa_rows: list[Any] = raw_hpa if isinstance(raw_hpa, list) else []
             for row in hpa_rows:
                 if isinstance(row, dict) and str(row.get("Gene", "")).strip().upper() == gene:
                     rna_tsm = row.get("RNA tissue specific nTPM") or {}
                     rna_blm = row.get("RNA blood cell specific nTPM") or {}
-                    vals = [
-                        _safe_float(v, 0.0)
-                        for d in (rna_tsm, rna_blm)
-                        if isinstance(d, Mapping)
-                        for v in d.values()
-                    ]
-                    max_ntpm = max(vals, default=0.0)
+                    combined_map: dict[str, float] = {}
+                    for d in (rna_tsm, rna_blm):
+                        if isinstance(d, Mapping):
+                            for k, v in d.items():
+                                combined_map[str(k)] = round(_safe_float(v, 0.0), 3)
+                    matched_hpa, ctx_matched = _filter_expression_by_context(
+                        combined_map,
+                        tissue_uberon_id=tissue_norm,
+                        cell_type_cl_id=cell_norm,
+                    )
+                    max_ntpm = max(matched_hpa.values(), default=0.0) if ctx_matched else None
                     entry = {
                         "gene": gene,
                         "source": "HPA",
                         "tissue_uberon_id": tissue_norm,
                         "cell_type_cl_id": cell_norm,
-                        "expressed": max_ntpm >= 1.0,
+                        "context_matched": ctx_matched,
+                        "expressed": (max_ntpm >= 1.0) if max_ntpm is not None else None,
                         "median_tpm": max_ntpm,
-                        "tissues": dict(rna_tsm) if isinstance(rna_tsm, Mapping) else {},
+                        "tissues": matched_hpa,
                     }
                     return self._cache_and_tag_live("expression", context_key, entry)
         return None

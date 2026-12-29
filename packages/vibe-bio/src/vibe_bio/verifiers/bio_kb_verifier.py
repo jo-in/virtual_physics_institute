@@ -216,17 +216,31 @@ async def verify_entities_against_kb(
                 )
                 if af_record is not None:
                     af_prov = record_kb_provenance(af_record)
+                    if entity.registry.lower() != "alphafold":
+                        provenance_tags.append(af_prov)
                     conf = assess_alphafold_residue_confidence(af_record, pos)
                     plddt_val = conf["plddt"]
                     band = conf["confidence_band"]
                     plddt_str = f"{plddt_val:.1f}" if isinstance(plddt_val, (int, float)) else "n/a"
-                    verified_notes.append(
-                        f"[{af_prov}] AlphaFold:{af_record.get('accession', entity.accession)} "
-                        f"pos {pos} ({mut}) pLDDT={plddt_str} ({band})."
-                    )
+                    af_acc = af_record.get("accession", entity.accession)
+                    if conf["source"] == "global_fallback":
+                        verified_notes.append(
+                            f"[{af_prov}] AlphaFold:{af_acc} pos {pos} ({mut}) "
+                            f"global_pLDDT={plddt_str} (residue-level unavailable; {band})."
+                        )
+                        if claims_structured_pocket:
+                            warnings.append(
+                                f"AlphaFold:{af_acc} residue {mut} (pos {pos}) only has protein-wide "
+                                f"global_pLDDT={plddt_str} (residue-level pLDDT unavailable) — "
+                                "verify local pocket order before treating as a rigid binding site."
+                            )
+                    else:
+                        verified_notes.append(
+                            f"[{af_prov}] AlphaFold:{af_acc} pos {pos} ({mut}) pLDDT={plddt_str} ({band})."
+                        )
                     if conf["is_disordered"] and (entity.registry.lower() == "alphafold" or claims_structured_pocket):
                         warnings.append(
-                            f"AlphaFold:{af_record.get('accession', entity.accession)} residue {mut} (pos {pos}) "
+                            f"AlphaFold:{af_acc} residue {mut} (pos {pos}) "
                             f"lies in a low-confidence/disordered region (pLDDT={plddt_str}, {band}) — "
                             "do not treat as a rigid structured pocket without experimental structural validation."
                         )
@@ -313,6 +327,12 @@ async def verify_expression_context_against_kb(
             continue
         prov = record_kb_provenance(rec)
         prov_tags.append(prov)
+        if rec.get("context_matched") is False:
+            warnings.append(
+                f"Expression context {ctx_label} could not be mapped in {rec.get('source', 'KB')} for {gene}; "
+                "refusing to infer expression from unrelated tissues."
+            )
+            continue
         tpm = float(rec.get("median_tpm", 0.0) or 0.0)
         expressed = bool(rec.get("expressed", tpm >= min_tpm)) and tpm >= min_tpm
         if expressed:

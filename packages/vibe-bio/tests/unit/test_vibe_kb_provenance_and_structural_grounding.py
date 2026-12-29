@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from vibe_bio.bio_gateway import (
     BioGatewayCache,
@@ -225,8 +226,19 @@ async def test_reactome_string_gtex_hpa_allowlist_offline_fixtures_and_live_pars
                     }
                 ]
             }
-        if "gtexportal.org" in url:
-            return {"data": [{"tissueSiteDetailId": "Lung", "median": 22.5}]}
+        if "gtexportal.org/api/v2/reference/gene" in url:
+            if "geneId=INS" in url:
+                return {"data": [{"geneSymbol": "INS", "gencodeId": "ENSG00000254647.6"}]}
+            return {"data": [{"geneSymbol": "BRAF", "gencodeId": "ENSG00000157764.13"}]}
+        if "gtexportal.org/api/v2/expression/medianGeneExpression" in url:
+            if "ENSG00000254647.6" in url:
+                return {"data": [{"tissueSiteDetailId": "Pancreas", "median": 50000.0}]}
+            return {
+                "data": [
+                    {"tissueSiteDetailId": "Lung", "median": 22.5},
+                    {"tissueSiteDetailId": "Pancreas", "median": 5.0},
+                ]
+            }
         return {}
 
     monkeypatch.setattr(live_gw, "_fetch_json_bounded", _fake_live)
@@ -237,9 +249,32 @@ async def test_reactome_string_gtex_hpa_allowlist_offline_fixtures_and_live_pars
 
     s_live = await live_gw.get_string_interaction("BRAF", "MAP2K1")
     assert s_live is not None and s_live["kb_provenance"] == "LIVE_KB" and s_live["combined_score"] == pytest.approx(0.991)
+    # Unrelated edge returned by STRING must NOT match a different pair
+    assert await live_gw.get_string_interaction("TP53", "MYC") is None
 
     g_live = await live_gw.get_tissue_expression("BRAF", tissue_uberon_id="UBERON:0002048", source="gtex")
     assert g_live is not None and g_live["kb_provenance"] == "LIVE_KB" and g_live["expressed"] is True
+    assert g_live["gencode_id"] == "ENSG00000157764.13"
+    assert g_live["tissues"] == {"Lung": 22.5}
+
+    # Pancreas-only INS queried in Lymph Node / B cells must NOT falsely report expressed=True
+    ins_bcell = await live_gw.get_tissue_expression(
+        "INS",
+        tissue_uberon_id="UBERON:0000029",
+        cell_type_cl_id="CL:0000236",
+        source="gtex",
+    )
+    assert ins_bcell is not None
+    assert ins_bcell["context_matched"] is False
+    assert ins_bcell["expressed"] is None
+    ins_chk = await verify_expression_context_against_kb(
+        ["INS"],
+        live_gw,
+        tissue_uberon_id="UBERON:0000029",
+        cell_type_cl_id="CL:0000236",
+    )
+    assert ins_chk.status == "WARNING"
+    assert "could not be mapped" in ins_chk.stderr
 
     # 4. Suite wiring for expression_context and pathway_edges
     artifact = await run_bio_verification_suite_async(
@@ -260,6 +295,63 @@ async def test_reactome_string_gtex_hpa_allowlist_offline_fixtures_and_live_pars
     provers = {c.prover: c.status for c in artifact.checks}
     assert provers.get("bio_expression") == "VERIFIED"
     assert provers.get("bio_pathway_edges") == "VERIFIED"
+
+
+@pytest.mark.unit
+async def test_alphafold_global_fallback_honest_labeling_provenance_mix_and_http_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Live UniProt + offline AlphaFold (without residue_plddt) -> MIXED provenance & honest global_fallback label
+    gw = BioGatewayClient(
+        cache=BioGatewayCache(":memory:"),
+        offline_fixtures={
+            ("alphafold", "P99901"): {
+                "accession": "AF-P99901-F1",
+                "uniprot_accession": "P99901",
+                "sequence": "MAGGVGKS",
+                "global_plddt": 85.0,
+                "fraction_plddt_very_low": 0.1,
+                "is_fixture": True,
+            }
+        },
+        allow_network=True,
+    )
+
+    async def _fake_uniprot(url: str, *, headers: dict[str, str] | None = None) -> dict[str, object]:
+        del headers
+        if "rest.uniprot.org" in url:
+            return {
+                "primaryAccession": "P99901",
+                "uniProtkbId": "TEST_HUMAN",
+                "organism": {"taxonId": 9606, "scientificName": "Homo sapiens"},
+                "sequence": {"value": "MAGGVGKS"},
+            }
+        raise httpx.ConnectError("upstream down")
+
+    monkeypatch.setattr(gw, "_fetch_json_bounded", _fake_uniprot)
+    chk = await verify_entities_against_kb(
+        [
+            CanonicalBioEntity(
+                entity_type="protein",
+                symbol_or_name="TEST",
+                registry="UniProt",
+                accession="P99901",
+                mutations=["G3C"],
+                notes="Structured binding pocket",
+            )
+        ],
+        gw,
+        expected_taxid=9606,
+    )
+    assert chk.status == "WARNING"
+    assert "[KB_PROVENANCE=MIXED(LIVE_KB+OFFLINE_FIXTURE)]" in chk.stdout
+    assert "global_pLDDT=85.0 (residue-level unavailable" in chk.stdout
+    assert "residue-level pLDDT unavailable" in chk.stderr
+
+    # 2. HTTP errors in Reactome, STRING, and HPA return None cleanly without crashing
+    assert await gw.get_reactome_pathway("R-HSA-9999999") is None
+    assert await gw.get_string_interaction("FOO", "BAR") is None
+    assert await gw.get_tissue_expression("FOO", source="hpa") is None
 
 
 @pytest.mark.unit
