@@ -60,6 +60,7 @@ from .mcts_runner import checkpoint_fallback_template
 from .prompts import (
     NO_FORMAT_INSTRUCTION,
     build_critique_prompt,
+    build_manuscript_lint_rewrite_prompt,
     build_phase1_proposal_prompt,
     build_phase2_audit_prompt,
     build_rebuttal_prompt,
@@ -67,6 +68,12 @@ from .prompts import (
     build_rubric_ballot_prompt,
 )
 from .report_fallback import build_custom_paper_fallback, build_custom_ste100_fallback
+from .report_lint import (
+    ReportLintIssue,
+    has_blocking_lint_issues,
+    lint_report_markdown,
+    sanitize_caveat_text,
+)
 
 if TYPE_CHECKING:
     from .session import DeliberationSession
@@ -754,7 +761,16 @@ async def run_phase2_formalize_and_verify(session: DeliberationSession) -> None:
                 "proposal_id": p.proposal_id,
                 "title": p.title[:120],
                 "core_ansatz_latex": p.core_ansatz_latex[:400],
-                "sympy_code": p.verification.code[:1200],
+                "steps": [
+                    {
+                        "step": s.step_number,
+                        "statement": s.statement[:180],
+                        "latex": s.latex[:240],
+                    }
+                    for s in p.steps[:10]
+                ],
+                "sympy_code": p.verification.code[:1600],
+                "stdout": p.verification.stdout[:800],
                 "status": p.verification.status,
                 "trust_level": p.verification.trust_level,
                 "verification_warnings": list(p.verification.verification_warnings),
@@ -2143,13 +2159,20 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             agent_id=paper_theorist_id,
             agent_Role_prompt=(
                 f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title} "
-                "authoring a rigorous theoretical physics paper."
+                "authoring a rigorous, publication-ready theoretical physics paper. "
+                "Never include inline self-corrections, backtracking (e.g. 'Wait, ...'), or unresolved working. "
+                "Every stated intermediate expression, coefficient, and matrix element must be internally "
+                "consistent and match the verified script and its stdout."
             ),
             phase=session.phase.value,
             generation=session.generation,
             purpose="Phase-5 Part II Full Technical Physics Paper",
             user_prompt=(
-                f"Blackboard: {compressed}\nWinning Proposal: {winner.model_dump_json()}\n"
+                f"Blackboard: {compressed}\n"
+                f"Winning Proposal: {winner.model_dump_json()}\n"
+                f"Verified Script Stdout:\n{final_verif.stdout[:1200]}\n"
+                "Ensure every intermediate expression and final coefficient matches the verified script. "
+                "Do not leave any scratchwork, backtracking, or self-corrections in the paper.\n"
                 "Return JSON: {title, technical_paper_markdown}"
             ),
             fallback_payload={
@@ -2187,6 +2210,71 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "theorist had no remaining budget."
         )
 
+    # Deterministic pre-publication lint gate for Part II (catches inline self-corrections & hygiene issues).
+    paper_lint_issues: list[ReportLintIssue] = lint_report_markdown(tech_paper_md)
+    if is_custom_live and has_blocking_lint_issues(paper_lint_issues):
+        issue_lines = [f"[{i.code}] {i.message} Excerpt: {i.excerpt}" for i in paper_lint_issues[:6]]
+        session._emit(
+            "manuscript_lint_flagged",
+            {
+                "part": "part2",
+                "issue_count": len(paper_lint_issues),
+                "issues": [
+                    {"code": i.code, "message": i.message, "excerpt": i.excerpt}
+                    for i in paper_lint_issues[:6]
+                ],
+            },
+        )
+        if paper_theorist_id is not None and session.budget.can_spend(
+            paper_theorist_id, allow_reserve=True
+        ):
+            paper_theorist = session.agents[paper_theorist_id]
+            session._move_agent(
+                paper_theorist_id,
+                ZoneId.CHALKBOARD,
+                "Cleaning manuscript after lint gate flagged unresolved working",
+                "Removing inline self-corrections and aligning all intermediate steps with the verified script.",
+            )
+            rewrite_call = await session.llm.call_agent_json_ex(
+                agent_id=paper_theorist_id,
+                agent_Role_prompt=(
+                    f"You are {paper_theorist.profile.name}, {paper_theorist.profile.role_title}. "
+                    "Edit the manuscript into a clean, publication-ready paper with zero self-corrections "
+                    "or unresolved working."
+                ),
+                phase=session.phase.value,
+                generation=session.generation,
+                purpose="Phase-5 Part II Lint Rewrite",
+                user_prompt=build_manuscript_lint_rewrite_prompt(
+                    report_title,
+                    tech_paper_md,
+                    issue_lines,
+                    final_code,
+                    final_verif.stdout,
+                ),
+                fallback_payload={
+                    "title": report_title,
+                    "technical_paper_markdown": tech_paper_md,
+                },
+                allow_reserve=True,
+                json_schema=TECHNICAL_PAPER_JSON_SCHEMA,
+                schema_name="vpi_technical_paper",
+                block_fields=session._block_fields("technical_paper", TECHNICAL_PAPER_BLOCK_FIELDS),
+            )
+            if rewrite_call.fallback_reason is None:
+                rewritten_md = rewrite_call.data.get("technical_paper_markdown")
+                rewritten_title = rewrite_call.data.get("title")
+                if isinstance(rewritten_md, str) and rewritten_md.strip():
+                    tech_paper_md = rewritten_md
+                if isinstance(rewritten_title, str) and rewritten_title.strip():
+                    report_title = rewritten_title.strip()
+                paper_lint_issues = lint_report_markdown(tech_paper_md)
+        if has_blocking_lint_issues(paper_lint_issues):
+            caveat_parts.append(
+                "Pre-publication lint gate flagged unresolved working or inline self-corrections "
+                "in Part II that were not fully eliminated."
+            )
+
     signoff_referee_id = session.role_agent("referee")
     if signoff_referee_id is not None and session.budget.can_spend(
         signoff_referee_id, allow_reserve=True
@@ -2202,8 +2290,13 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             "title": report_title,
             "winning_proposal_id": winner.proposal_id,
             "final_verification_status": final_verif.status,
-            "ste100_excerpt": ste100_md[:600],
-            "technical_paper_excerpt": tech_paper_md[:800],
+            "ste100_excerpt": ste100_md[:1200],
+            "technical_paper_excerpt": tech_paper_md[:12000],
+            "verified_script_code": final_code[:2000],
+            "verified_script_stdout": final_verif.stdout[:1200],
+            "manuscript_lint_issues": [
+                f"{i.code}: {i.excerpt}" for i in paper_lint_issues[:6]
+            ],
             "unresolved_critiques": [
                 {
                     "target": f"{c.target_proposal_id}#Step{c.target_step_number}",
@@ -2215,7 +2308,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             ][-6:],
         }
         signoff_fallback: dict[str, Any] = {
-            "approved": final_verif.status == "VERIFIED",
+            "approved": final_verif.status == "VERIFIED" and not has_blocking_lint_issues(paper_lint_issues),
             "caveats": [],
         }
         signoff_live = session.llm.is_live_for_agent(signoff_referee_id)
@@ -2229,8 +2322,13 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             purpose="Phase-5 Final Referee Sign-off",
             user_prompt=(
                 f"Manuscript Digest: {json.dumps(manuscript_digest)}\n"
-                "Confirm validity boundaries and list any explicit caveats required for this manuscript. "
-                "Return JSON: {approved (bool), caveats (list[str])}."
+                "Confirm validity boundaries and perform a final consistency audit: "
+                "(1) compare every intermediate expression, coefficient, or matrix element stated "
+                "in technical_paper_excerpt against verified_script_code and verified_script_stdout; "
+                "(2) reject (set approved=false and record an explicit caveat) if the manuscript "
+                "contains inline self-corrections, unresolved working, or equations contradicting the "
+                "verified script; (3) list any validity-boundary caveats in plain UTF-8 text (no raw "
+                "\\uXXXX escapes). Return JSON: {approved (bool), caveats (list[str])}."
             ),
             fallback_payload=signoff_fallback,
             allow_reserve=True,
@@ -2250,7 +2348,11 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
                 signoff_fallback,
                 context="phase5:referee_signoff",
             )
-            ref_caveats = [str(c).strip() for c in signoff["caveats"] if str(c).strip()]
+            ref_caveats = [
+                cleaned
+                for c in signoff["caveats"]
+                if (cleaned := sanitize_caveat_text(str(c)))
+            ]
             if ref_caveats:
                 for cav in ref_caveats:
                     if cav not in caveat_parts:

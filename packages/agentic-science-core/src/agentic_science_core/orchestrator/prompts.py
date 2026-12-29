@@ -12,6 +12,16 @@ NO_FORMAT_INSTRUCTION = (
     "use f-strings or explicit string concatenation instead."
 )
 
+FIRST_PRINCIPLES_SCRIPT_INSTRUCTION = (
+    "Compute all intermediate quantities (such as matrix elements, operator products, "
+    "integrals, derivatives, series coefficients, or eigenvalues) from the primitive "
+    "definitions in the problem statement (for example, by constructing ladder operators "
+    "or Fock-space matrices, evaluating explicit integrals, or solving governing equations) "
+    "rather than typing hand-derived intermediate values into the script. "
+    "Print key intermediate values and the final expression to stdout so referees can "
+    "cross-check every stated intermediate quantity in the derivation against the script."
+)
+
 
 def scratchpad_instruction(max_turns: int) -> str:
     """Return optional Compute Lab scratchpad instructions when `max_turns > 0`."""
@@ -57,7 +67,8 @@ def build_phase1_proposal_prompt(
         "title, physical_regime, assumptions (list[str]), core_ansatz_latex, "
         "steps (list[{step_number, statement, latex}]), limiting_cases (list[str]), "
         "falsifiable_prediction, sympy_code, cadabra_code (optional), lean4_code (optional).\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
         f"{domain_block}"
         f"{lit_block}"
         f"{spec_block}"
@@ -83,7 +94,8 @@ def build_repair_patch_prompt(
         f"Error:\n{prop.verification.stderr}\n"
         "Return JSON: {explanation, new_ansatz_latex, patched_sympy_code, "
         "patched_cadabra_code, patched_lean4_code}\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
     )
 
 
@@ -97,23 +109,31 @@ def build_phase2_audit_prompt(
     return (
         f"Verification Digest: {json.dumps(audit_digest)}"
         f"{lit_block}"
-        "Inspect every proposal's core_ansatz_latex, sympy_code, trust_level, verification_warnings, "
-        "and prover outputs for dimensional slips, sign/prefactor errors, broken symmetries, "
-        "tautological assertions, or scripts uncoupled from the claimed ansatz. "
+        "Inspect every proposal's core_ansatz_latex, steps, sympy_code, stdout, trust_level, "
+        "verification_warnings, and prover outputs for dimensional slips, sign/prefactor errors, "
+        "broken symmetries, tautological assertions, or scripts uncoupled from the claimed ansatz. "
+        "Specifically: (1) compare every intermediate expression, coefficient, or matrix element "
+        "stated in the derivation steps against the script code and printed stdout, flagging any "
+        "mismatch; and (2) check whether sympy_code derives intermediate quantities from the "
+        "primitive definitions in the problem statement rather than hardcoding hand-derived "
+        "intermediate values and asserting them against hardcoded expected formulas. "
         "Note that UNAVAILABLE status means the check did not run due to infrastructure outage "
         "and must not produce fatal_flags.\n"
         "Return JSON: {\n"
         "  fatal_flags: list[str],\n"
         "  summary: str,\n"
-        "  suspicious_proposal_ids: list[str] (optional; VERIFIED proposals whose self-check is weak/uncoupled),\n"
+        "  suspicious_proposal_ids: list[str] (optional; VERIFIED proposals whose self-check is weak/uncoupled "
+        "or hardcodes hand-derived intermediate values instead of computing them from primitives),\n"
         "  script_assessments: list[{target_proposal_id, tests_claim (bool), rationale}] "
         "(REQUIRED for every proposal; set tests_claim=false if the script checks an unrelated identity "
-        "such as (a+b)^2 or fails to verify the proposal's core physical claim),\n"
+        "such as (a+b)^2, hardcodes hand-derived intermediate values instead of deriving them from primitives, "
+        "contradicts stated intermediate steps, or fails to verify the proposal's core physical claim),\n"
         "  adversarial_checks: list[{target_proposal_id, rationale, sympy_code}] "
         "(optional; independent SymPy scripts with non-trivial asserts testing a VERIFIED proposal's "
         "claimed formula, limits, or symmetries)\n"
         "}.\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
     )
 
 
@@ -196,7 +216,8 @@ def build_mcts_expansion_prompt(
         "Expand a refined physics derivation resolving open critiques. "
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
@@ -217,7 +238,8 @@ def build_mcts_fork_prompt(
         f"Fork Directive: {directive_note}\n"
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
@@ -248,7 +270,8 @@ def build_beam_expansion_prompt(
         "Refine this derivation, resolve open critiques, and strengthen its symbolic/formal proof. "
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
@@ -279,7 +302,35 @@ def build_halving_refinement_prompt(
         "sign, dimensional, or limiting-case flaws so this branch survives elimination. "
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
-        f"{NO_FORMAT_INSTRUCTION}"
+        f"{NO_FORMAT_INSTRUCTION}\n"
+        f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
+    )
+
+
+def build_manuscript_lint_rewrite_prompt(
+    title: str,
+    draft_markdown: str,
+    lint_issue_lines: list[str],
+    verified_code: str,
+    verified_stdout: str,
+) -> str:
+    """Build user prompt for a single targeted Phase-5 manuscript rewrite after lint rejection."""
+    issues_block = "\n".join(f"- {line}" for line in lint_issue_lines)
+    return (
+        f"Title: {title}\n"
+        "The drafted Part II technical manuscript was rejected by the pre-publication lint gate "
+        "because it contains inline self-corrections, unresolved working, or hygiene defects:\n"
+        f"{issues_block}\n\n"
+        "Rewrite the manuscript cleanly so that:\n"
+        "1. Every algebraic step, intermediate expression, coefficient, and matrix element is "
+        "internally consistent and matches the verified script and its printed stdout below.\n"
+        "2. All inline self-corrections, backtracking (e.g. 'Wait, ...', 'Actually, let us re-compute'), "
+        "unresolved working, literal \\uXXXX escapes, and duplicated words are completely removed.\n"
+        "3. The manuscript reads as a polished, publication-ready paper.\n\n"
+        f"Verified Script:\n```python\n{verified_code[:2500]}\n```\n\n"
+        f"Verified Script Stdout:\n```text\n{verified_stdout[:1200]}\n```\n\n"
+        f"Draft Manuscript to Clean Up:\n{draft_markdown[:12000]}\n\n"
+        "Return JSON: {title, technical_paper_markdown}"
     )
