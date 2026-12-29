@@ -41,6 +41,7 @@ from .mechanism_dag import (
     MechanismDAG,
     build_bio_lemma_plan_prompt,
     build_bio_lemma_prove_prompt,
+    build_round2_continuation_plan,
     deserialize_mechanism_dag,
     parse_bio_lemma_plan_payload,
     verify_bio_lemma_node_async,
@@ -366,6 +367,10 @@ class VibeDomainPlugin:
 
     async def verify_lemma_node_async(self, *args: Any, **kwargs: Any) -> Any:
         return await verify_bio_lemma_node_async(*args, **kwargs)
+
+    def apply_dbtl_outcome(self, dag: MechanismDAG, outcome: Any, spec: Any = None) -> Any:
+        """Apply a DBTL ExperimentOutcome to a MechanismDAG and return a Round2ContinuationPlan."""
+        return build_round2_continuation_plan(dag, outcome, spec=spec)
 
     def assign_methodology_tracks(self, role_map: dict[str, str]) -> dict[str, Any]:
         return dict(assign_bio_methodology_tracks(role_map))

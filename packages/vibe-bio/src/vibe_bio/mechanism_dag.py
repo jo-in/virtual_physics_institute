@@ -19,11 +19,14 @@ from pydantic import BaseModel, Field
 from .sandbox_plugin import run_bio_compute
 from .sandbox_profile import build_vibe_sandbox_profile
 from .schemas import (
+    BioConstraintSpec,
     BioTrustTier,
     EvidenceGrade,
+    ExperimentOutcome,
     MechanismBottleneckReport,
     MechanismEdgeAssessment,
     MechanismStepNode,
+    Round2ContinuationPlan,
 )
 
 MIN_PLAN_STEPS = 2
@@ -171,6 +174,70 @@ class MechanismDAG(BaseModel):
 
     def failing_lemmas(self) -> list[MechanismStepNode]:
         return [node for node in self.nodes.values() if node.verification_status == "FAILED"]
+
+    def falsified_steps(self) -> list[MechanismStepNode]:
+        return [node for node in self.nodes.values() if node.verification_status == "FALSIFIED"]
+
+    def surviving_steps(self) -> list[MechanismStepNode]:
+        """Return steps that are neither FALSIFIED nor dependent on a FALSIFIED upstream step."""
+        falsified_ids = {n.step_id for n in self.falsified_steps()}
+        if not falsified_ids:
+            return list(self.nodes.values())
+        invalidated = set(falsified_ids)
+        changed = True
+        while changed:
+            changed = False
+            for sid, node in self.nodes.items():
+                if sid not in invalidated and any(dep in invalidated for dep in node.depends_on):
+                    invalidated.add(sid)
+                    changed = True
+        return [node for sid, node in self.nodes.items() if sid not in invalidated]
+
+    def apply_experiment_outcome(self, outcome: ExperimentOutcome) -> tuple[list[str], list[str]]:
+        """Apply a DBTL `ExperimentOutcome` to the DAG, returning `(falsified_ids, invalidated_downstream_ids)`."""
+        target_id = outcome.target_step_id.strip()
+        falsified_ids: list[str] = []
+        invalidated_downstream: list[str] = []
+
+        if target_id and target_id in self.nodes:
+            node = self.nodes[target_id]
+            note_parts = [f"[{outcome.outcome_id}] verdict={outcome.verdict}"]
+            if outcome.observed_metric is not None:
+                note_parts.append(f"observed={outcome.observed_metric:.4g}")
+            if outcome.p_value is not None:
+                note_parts.append(f"p={outcome.p_value:.4g}")
+            if outcome.summary.strip():
+                note_parts.append(outcome.summary.strip())
+            if outcome.confounder_notes.strip():
+                note_parts.append(f"confounder={outcome.confounder_notes.strip()}")
+            note_text = "; ".join(note_parts)
+
+            if outcome.verdict in ("FALSIFIED", "ABORTED"):
+                node.verification_status = "FALSIFIED"
+                node.trust_tier = "UNVERIFIED"
+                node.trust_level = "UNVERIFIED"
+                node.negative_result_notes.append(note_text)
+                falsified_ids.append(target_id)
+            elif outcome.verdict == "SUPPORTED":
+                node.verification_status = "VERIFIED"
+                node.evidence_grade = "ESTABLISHED"
+                node.trust_tier = "CONSISTENT_WITH_PUBLIC_KB"
+                node.trust_level = "SELF_VERIFIED"
+            else:
+                node.negative_result_notes.append(note_text)
+
+        all_falsified = {n.step_id for n in self.falsified_steps()}
+        if all_falsified:
+            invalidated = set(all_falsified)
+            changed = True
+            while changed:
+                changed = False
+                for sid, node in self.nodes.items():
+                    if sid not in invalidated and any(dep in invalidated for dep in node.depends_on):
+                        invalidated.add(sid)
+                        invalidated_downstream.append(sid)
+                        changed = True
+        return sorted(all_falsified), sorted(set(invalidated_downstream))
 
     def _downstream_reach(self, step_id: str) -> int:
         """Count nodes transitively reachable downstream from `step_id` (inclusive)."""
@@ -348,6 +415,79 @@ class MechanismDAG(BaseModel):
                 except SyntaxError:
                     parts.append(f"# --- Verified mechanism step: {sid} ---\n{code}")
         return "\n\n".join(parts)
+
+
+def build_round2_continuation_plan(
+    dag: MechanismDAG,
+    outcome: ExperimentOutcome,
+    spec: BioConstraintSpec | None = None,
+) -> Round2ContinuationPlan:
+    """Apply a DBTL `ExperimentOutcome`, update bounds, prune falsified branches, and prepare Round-2 redesign."""
+    falsified_ids, invalidated_downstream = dag.apply_experiment_outcome(outcome)
+    surviving = dag.surviving_steps()
+    surviving_ids = sorted(n.step_id for n in surviving)
+
+    updated_bounds: dict[str, str] = {}
+    if spec is not None:
+        spec.physiological_bounds.update(outcome.updated_physiological_bounds)
+        updated_bounds = dict(spec.physiological_bounds)
+    else:
+        updated_bounds = dict(outcome.updated_physiological_bounds)
+
+    neg_memory: list[str] = []
+    for node in dag.nodes.values():
+        for note in node.negative_result_notes:
+            neg_memory.append(f"[{node.step_id}] {note}")
+    if outcome.verdict in ("FALSIFIED", "ABORTED") and not neg_memory and outcome.summary.strip():
+        neg_memory.append(f"[{outcome.outcome_id}] {outcome.summary.strip()}")
+
+    bottleneck_summary = ""
+    if surviving and not dag.has_cycle():
+        surviving_dag = MechanismDAG(
+            session_id=dag.session_id,
+            conventions=dag.conventions,
+            nodes={n.step_id: n for n in surviving},
+        )
+        bottleneck_summary = surviving_dag.analyze_bottlenecks().summary
+
+    prompt_lines = [
+        f"DBTL ROUND-2 REDESIGN (prior session: {dag.session_id or outcome.session_id}):",
+        f"- Prior outcome [{outcome.outcome_id}]: verdict={outcome.verdict} on step '{outcome.target_step_id or 'unspecified'}'.",
+    ]
+    if falsified_ids:
+        prompt_lines.append(
+            f"- FALSIFIED steps (DO NOT re-propose): {', '.join(falsified_ids)}."
+        )
+    if invalidated_downstream:
+        prompt_lines.append(
+            f"- Invalidated downstream steps: {', '.join(invalidated_downstream)}."
+        )
+    if surviving_ids:
+        prompt_lines.append(
+            f"- Surviving/alternative steps to prioritize: {', '.join(surviving_ids)}."
+        )
+    if updated_bounds:
+        bounds_str = ", ".join(f"{k}={v}" for k, v in sorted(updated_bounds.items()))
+        prompt_lines.append(f"- Updated physiological bounds: {bounds_str}.")
+    if neg_memory:
+        prompt_lines.append("- Negative-result memory:")
+        for item in neg_memory[:10]:
+            prompt_lines.append(f"  * {item}")
+    if bottleneck_summary:
+        prompt_lines.append(f"- Next surviving bottleneck: {bottleneck_summary}")
+
+    return Round2ContinuationPlan(
+        prior_session_id=dag.session_id or outcome.session_id,
+        outcome_id=outcome.outcome_id,
+        verdict=outcome.verdict,
+        falsified_step_ids=falsified_ids,
+        invalidated_downstream_step_ids=invalidated_downstream,
+        surviving_step_ids=surviving_ids,
+        updated_physiological_bounds=updated_bounds,
+        negative_result_memory=neg_memory,
+        bottleneck_edge_summary=bottleneck_summary,
+        redesign_prompt="\n".join(prompt_lines),
+    )
 
 
 def deserialize_mechanism_dag(raw: dict[str, Any]) -> MechanismDAG:
