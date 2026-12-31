@@ -169,7 +169,7 @@ jobs:
       - name: Build layered vpi-sandbox (sympy target)
         run: docker build -f docker/Dockerfile.vpi-sandbox --target sympy --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vpi-sandbox-sympy:ci .
       - name: Build layered vpi-sandbox (full target)
-        run: docker build -f docker/Dockerfile.vpi-sandbox --target full --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vpi-sandbox-full:ci .
+        run: docker build -f docker/Dockerfile.vpi-sandbox --target full --build-arg BASE_IMAGE=asc-sandbox-base:ci --build-arg INSTALL_LEAN4=0 -t vpi-sandbox-full:ci .
       - name: Build vibe-sandbox
         run: docker build -f docker/Dockerfile.vibe-sandbox --build-arg BASE_IMAGE=asc-sandbox-base:ci -t vibe-sandbox:ci .
       - name: Build vci-sandbox
