@@ -103,6 +103,14 @@ def test_lean4_physlean_soundness_and_calc_proofs() -> None:
     else:
         assert res_ok.status == "VERIFIED"
 
+    # 1b. Physlib (renamed successor of PhysLean) imports are also permitted
+    physlib_lean = r"""
+    import Physlib.ClassicalMechanics.Basic
+    theorem energy_sum_comm (T V : ℝ) : T + V = V + T := by ring
+    """
+    res_physlib = run_lean4_verification(physlib_lean)
+    assert res_physlib.status in {"VERIFIED", "WARNING"}, res_physlib.stderr
+
     # 2. Proof cheating with `sorry` or `axiom` is blocked by Soundness Gate
     res_sorry = run_lean4_verification("theorem bogus (x : ℝ) : x = x + 1 := by sorry")
     assert res_sorry.status == "FAILED"

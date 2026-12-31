@@ -142,6 +142,17 @@ def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> N
     assert '"sympy>=1.12"' not in layered_df
     assert layered_df.count('CMD ["asc-sandbox"]') == 2
     assert 'CMD ["python", "-m", "sandbox_service"]' not in layered_df
+    assert "ARG INSTALL_LEAN4=1" in layered_df
+    assert "ARG ELAN_SHA256_AMD64=" in layered_df
+    assert "ARG ELAN_SHA256_ARM64=" in layered_df
+    assert "ARG PHYSLEAN_REPO=" in layered_df
+    assert "ARG PHYSLEAN_REV=" in layered_df
+    assert "lake exe cache get" in layered_df
+    assert "lake exe get_cache --no-mathlib --no-alpha" in layered_df
+    assert "lake build ${PHYSLEAN_BUILD_TARGETS}" in layered_df
+    assert "/opt/physlean/.lake/build/lib/lean" in layered_df
+    assert "/opt/physlean/.lake/packages/mathlib/.lake/build/lib/lean" in layered_df
+    assert "lake env lean --stdin" in layered_df
 
     base_df = (ROOT / "docker" / "Dockerfile.sandbox-base").read_text(encoding="utf-8")
     assert "uv export --frozen --package agentic-science-sandbox --no-dev --no-emit-workspace" in base_df
@@ -178,6 +189,17 @@ def test_sandbox_dockerfiles_full_stage_case_syntax_and_ci_smoke_coverage() -> N
             script = re.sub(r"\\\r?\n", "\n", match.group(1))
             # nosec B603 - fixed local `sh -n` syntax check with no shell=True
             subprocess.run([sh_bin, "-n"], input=script, text=True, check=True)
+
+            if df_rel == "docker/Dockerfile.vpi-sandbox":
+                smoke_match = re.search(
+                    r'RUN (\[ "\$\{INSTALL_LEAN4\}" != "1" \] \|\| .*?lake env lean --stdin\))',
+                    text,
+                    flags=re.DOTALL,
+                )
+                assert smoke_match is not None, "Missing non-root Lean4 smoke RUN in Dockerfile.vpi-sandbox"
+                smoke_script = re.sub(r"\\\r?\n", "\n", smoke_match.group(1))
+                # nosec B603 - fixed local `sh -n` syntax check with no shell=True
+                subprocess.run([sh_bin, "-n"], input=smoke_script, text=True, check=True)
 
     ci_wf = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     for required_snippet in (

@@ -60,7 +60,7 @@ Out of the box (`uv sync --all-packages` and the default `sympy` target in [`doc
   ```
   - **Lean 4 modes:** If `lean` is on `PATH` or in `~/.elan/bin` without `PHYSLEAN_PROJECT_DIR`, VPI automatically runs bare `lean4-native` and strips `import Mathlib`/`import PhysLean` lines (so proofs using Mathlib/PhysLean tactics or `ℝ` require a Lake workspace). Setting `PHYSLEAN_PROJECT_DIR` upgrades to `lean4-lake-physlean` (`lake env lean`).
   - **Cadabra2:** Once `cadabra2` (or `cadabra2python`) is on `PATH` (via Homebrew on macOS, `apt`/`dnf` on Linux, or [cadabra.science](https://cadabra.science/download.html)), VPI automatically upgrades to `cadabra2-native`.
-- **Docker sandbox (`vpi-sandbox`):** Build the `full` stage of [`docker/Dockerfile.sandbox`](docker/Dockerfile.sandbox) or [`docker/Dockerfile.vpi-sandbox`](docker/Dockerfile.vpi-sandbox) with `--target full --build-arg INSTALL_LEAN4=1 --build-arg ELAN_SHA256=<sha256>` and/or `--build-arg INSTALL_CADABRA2=1`; see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for full flags and isolation notes.
+- **Docker sandbox (`vpi-sandbox`):** The `full` stage of [`docker/Dockerfile.vpi-sandbox`](docker/Dockerfile.vpi-sandbox) defaults to `INSTALL_LEAN4=1` and pre-compiles Mathlib + Physlib (formerly PhysLean) `.olean` caches into read-only `/opt/physlean` (pass `--build-arg INSTALL_LEAN4=0` to skip, or `--build-arg INSTALL_CADABRA2=1` to add Cadabra2). For standalone [`docker/Dockerfile.sandbox`](docker/Dockerfile.sandbox), build with `--target full --build-arg INSTALL_LEAN4=1 --build-arg ELAN_SHA256=<sha256>` and/or `--build-arg INSTALL_CADABRA2=1`; see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for full flags and isolation notes.
 
 ## Security & Runtime Configuration
 

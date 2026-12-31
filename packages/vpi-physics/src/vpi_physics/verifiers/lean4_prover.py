@@ -186,7 +186,7 @@ def _extract_qualified_lean_decls(code: str) -> list[str]:
 
 _LEAN_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
 _LEAN_NO_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+does not depend on any axioms\s*$")
-_LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
+_LEAN_ALLOWED_IMPORT = re.compile(r"^\s*import\s+(?:PhysLean|Physlib|Mathlib)(?:\.[A-Za-z0-9_.']+)?\s*$")
 
 _GREEK_TO_ASCII = {
     "η": "eta",
@@ -299,7 +299,7 @@ def validate_lean4_code(lean_code: str) -> str:
     for line in stripped.splitlines():
         if re.match(r"^\s*import\b", line) and not _LEAN_ALLOWED_IMPORT.match(line):
             raise UnsafeVerificationCodeError(
-                f"Lean import '{line.strip()}' is not allowed (only PhysLean.* / Mathlib.*)."
+                f"Lean import '{line.strip()}' is not allowed (only PhysLean.* / Physlib.* / Mathlib.*)."
             )
 
     if not re.search(r"\b(?:theorem|lemma)\s+[A-Za-z_][A-Za-z0-9_']*", stripped):
@@ -517,7 +517,7 @@ def run_lean4_verification(
             code_to_run = "\n".join(
                 ln
                 for ln in stripped.splitlines()
-                if not ln.strip().startswith(("import PhysLean", "import Mathlib"))
+                if not ln.strip().startswith(("import PhysLean", "import Physlib", "import Mathlib"))
             )
         declared_theorems = _extract_qualified_lean_decls(code_to_run)
         axiom_checks = "\n".join(f"#print axioms {thm}" for thm in declared_theorems)
