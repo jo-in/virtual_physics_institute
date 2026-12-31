@@ -38,9 +38,9 @@ Use the resulting `Multi-Agent Value-Add Verdict` table to decide which phases/f
   --provider anthropic --model claude-sonnet-5-6 \
   --confirm-paid-run --max-usd-total 5.0
 
-# Gemini 2.5 Pro, $5.00 hard total cap
+# Gemini 3.8 Flash, $5.00 hard total cap
 .venv/bin/python benchmarks/ablation_harness.py \
-  --provider gemini --model gemini-2.5-pro \
+  --provider gemini --model gemini-3.8-flash \
   --confirm-paid-run --max-usd-total 5.0
 
 # OpenAI o3-mini, comparing extra VPI ablations
@@ -51,3 +51,54 @@ Use the resulting `Multi-Agent Value-Add Verdict` table to decide which phases/f
 ```
 
 Live runs automatically save `eval_results.json` and `eval_summary.md` under `benchmarks/results/<timestamp>_<provider>/` (gitignored).
+
+### Per-Arm Estimate (Live gemini-3.8-flash)
+| Arm | Typical LLM Calls / Case | Time / Case | 2 Default Tier 2 Cases | 6 Selected Cases | All 15 Cases |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `baseline_single` | 1 | ~5–15 s | ~20 s | ~1–1.5 min | ~2–4 min |
+| `baseline_retry` | 1–3 | ~15–35 s | ~1 min | ~2–3.5 min | ~4–9 min |
+| `baseline_budget_matched` | 5–24 | ~45–90 s | ~2–3 min | ~5–9 min | ~12–22 min |
+| `vpi_standard` | ~20–28 | ~1.5–3 min | ~3–6 min | ~10–18 min | ~25–45 min |
+| `vpi_mcts` | ~30–45 (2 rollouts + REPL) | ~2.5–5 min | ~5–10 min | ~15–30 min | ~40–75 min |
+| Default 5-arm total | — | — | ~12–20 min | ~35–60 min | ~1.5–2.5 hr |
+
+---
+
+## VIBE Bioengineering Ablation Harness (`benchmarks/vibe_ablation_harness.py`)
+
+`benchmarks/vibe_ablation_harness.py` provides the matching paid-model & budget-gated ablation harness for **VIBE** (`vibe-bio`), comparing single-model bioengineering baselines (`baseline_single`, `baseline_retry`, `baseline_budget_matched`) against multi-agent VIBE arms (`vibe_standard`, `vibe_mcts`, `vibe_mcts_no_repl`, `vibe_phase0_compute_heavy`, `vibe_phase_b_full`, `vibe_mechanism_dag`, `vibe_phase_c_full`, etc.) using VIBE's 3-pillar verifier and independent numerical/SymPy oracles.
+
+- **Default Tier 3 bioengineering cases:** `kras_g12c_3state_ode` and `ecoli_hill_feedback_pep_ode`.
+- **Additional suites:** `--suite foundational|hard|calibration|all` (or `--list-cases` / `--list-arms`).
+- **Spend-safety gates:** Defaults to `--provider benchmark`; live runs fail closed unless `--confirm-paid-run` (or `VIBE_ALLOW_PAID_BENCHMARK=1` / `ASC_ALLOW_PAID_BENCHMARK=1` / `VPI_ALLOW_PAID_BENCHMARK=1`) is set and `--max-usd-total` (default `$5.00`) caps cumulative sweep spend.
+
+### VIBE Commands
+
+```bash
+# Zero-dollar dry-run (verifies wiring & oracle grading with $0 spend)
+.venv/bin/python benchmarks/vibe_ablation_harness.py --provider benchmark
+
+# Live paid ablation on Anthropic (Claude Sonnet 5.6), $5.00 hard total cap
+.venv/bin/python benchmarks/vibe_ablation_harness.py \
+  --provider anthropic --model claude-sonnet-5-6 \
+  --confirm-paid-run --max-usd-total 5.0
+
+# Live paid ablation across all hard cases + Phase B/C arms on Gemini 3.8 Flash
+.venv/bin/python benchmarks/vibe_ablation_harness.py \
+  --provider gemini --model gemini-3.8-flash \
+  --suite hard \
+  --arms baseline_single,baseline_budget_matched,vibe_standard,vibe_mcts,vibe_phase_b_full \
+  --confirm-paid-run --max-usd-total 5.0
+```
+
+Live VIBE runs automatically save `eval_results.json` and `eval_summary.md` under `benchmarks/results/vibe_<timestamp>_<provider>/` (gitignored).
+
+### Per-Arm Estimate (Live gemini-3.8-flash)
+| Arm | Typical LLM Calls / Case | Time / Case | 2 Default Cases | 6 Hard Cases (`--suite hard`) |
+| --- | :---: | :---: | :---: | :---: |
+| `baseline_single` | 1 | ~5–15 s | ~20 s | ~1–1.5 min |
+| `baseline_budget_matched` | 5–24 | ~45–90 s | ~2–3 min | ~5–9 min |
+| `vibe_standard` | ~20–28 | ~1.5–3 min | ~3–6 min | ~10–18 min |
+| `vibe_mcts` | ~30–45 (2 rollouts + REPL) | ~2.5–5 min | ~5–10 min | ~15–30 min |
+| `vibe_phase_b_full` | ~35–55 (Phase 0 + Triangulation + MCTS) | ~3–6 min | ~6–12 min | ~18–35 min |
+| Total (5 arms) | — | — | ~15–30 min | ~45–90 min |

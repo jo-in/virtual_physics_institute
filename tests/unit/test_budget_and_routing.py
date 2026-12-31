@@ -107,7 +107,7 @@ async def test_heterogeneous_multimodel_decorrelation_and_routing(
     # 3. Per-agent LLMConfig overrides + <think> stripping + BudgetGuard hard cap + API key redaction
     secret_key = "sk-SUPER-SECRET-NEVER-LEAK-12345"
     overrides = {
-        "theorist": LLMConfig(provider="gemini", model="gemini-2.5-pro", api_key=secret_key),
+        "theorist": LLMConfig(provider="gemini", model="gemini-3.8-flash", api_key=secret_key),
         "referee": LLMConfig(
             provider="anthropic", model="claude-sonnet-5-6", api_key=secret_key
         ),
@@ -151,8 +151,8 @@ async def test_heterogeneous_multimodel_decorrelation_and_routing(
         user_prompt="{}",
         fallback_payload={"routed_to": "fallback"},
     )
-    assert out_theorist["routed_to"] == "gemini:gemini-2.5-pro"
-    assert (rec_t.provider, rec_t.model) == ("gemini", "gemini-2.5-pro")
+    assert out_theorist["routed_to"] == "gemini:gemini-3.8-flash"
+    assert (rec_t.provider, rec_t.model) == ("gemini", "gemini-3.8-flash")
 
     out_ref, rec_r = await client.call_agent_json(
         agent_id="referee",
@@ -191,7 +191,7 @@ async def test_heterogeneous_multimodel_decorrelation_and_routing(
     assert (rec_o.provider, rec_o.model) == ("openai", "o3-mini")
 
     assert dispatched == [
-        ("gemini", "gemini-2.5-pro"),
+        ("gemini", "gemini-3.8-flash"),
         ("anthropic", "claude-sonnet-5-6"),
         ("deepseek", "deepseek-reasoner"),
         ("openai", "o3-mini"),

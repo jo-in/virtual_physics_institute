@@ -64,7 +64,7 @@ async def test_shared_http_client_reused_across_calls_and_closed_on_shutdown(
 
         openai_client = _make_client("openai")
         gemini_client = BudgetedLLMClient(
-            config=LLMConfig(provider="gemini", model="gemini-2.5-pro", api_key="gem-key"),
+            config=LLMConfig(provider="gemini", model="gemini-3.8-flash", api_key="gem-key"),
             budget_guard=openai_client.budget,
             agent_ids=AGENT_IDS,
         )

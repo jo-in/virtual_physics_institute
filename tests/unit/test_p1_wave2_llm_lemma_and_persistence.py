@@ -57,7 +57,7 @@ def test_p1_31_max_output_tokens_ceiling_per_provider_model() -> None:
     assert _max_output_tokens_ceiling("deepseek", "deepseek-reasoner") == 32768
     assert _max_output_tokens_ceiling("anthropic", "claude-3-5-sonnet-20241022") == 8192
     assert _max_output_tokens_ceiling("anthropic", "claude-sonnet-5-6") == 32768
-    assert _max_output_tokens_ceiling("gemini", "gemini-2.5-pro") == 32768
+    assert _max_output_tokens_ceiling("gemini", "gemini-3.8-flash") == 32768
     assert _max_output_tokens_ceiling("gemini", "gemini-2.0-flash") == 8192
 
 

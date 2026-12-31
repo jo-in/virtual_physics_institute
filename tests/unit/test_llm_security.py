@@ -208,7 +208,7 @@ async def test_gemini_key_sent_in_header_not_url(monkeypatch: pytest.MonkeyPatch
     "bad_model",
     [
         "../secret",
-        "gemini-2.5-pro/../../v1",
+        "gemini-3.8-flash/../../v1",
         "gemini?key=abc",
         "bad model name",
         "a" * 129,
@@ -222,7 +222,7 @@ def test_model_name_rejects_path_traversal_and_invalid_chars(bad_model: str) -> 
 
 @pytest.mark.unit
 def test_model_name_accepts_valid_identifiers() -> None:
-    for ok_model in ("", "gemini-2.5-pro", "llama3.3:70b", "accounts/org/models/deepseek-r1"):
+    for ok_model in ("", "gemini-3.8-flash", "llama3.3:70b", "accounts/org/models/deepseek-r1"):
         cfg = LLMConfig(provider="openai", model=ok_model)
         assert cfg.model == ok_model
 
@@ -253,7 +253,7 @@ async def test_gemini_honors_custom_base_url_and_checks_dns(
     client = BudgetedLLMClient(
         config=LLMConfig(
             provider="gemini",
-            model="gemini-2.5-pro",
+            model="gemini-3.8-flash",
             api_key=SECRET,
             base_url="https://gemini-gw.example.com/",
         ),
@@ -263,7 +263,7 @@ async def test_gemini_honors_custom_base_url_and_checks_dns(
     )
     out = await client._call_gemini(client.config_for_agent("theorist"), "sys", "user")
     assert out == '{"ok": true}'
-    assert captured["url"] == "https://gemini-gw.example.com/v1beta/models/gemini-2.5-pro:generateContent"
+    assert captured["url"] == "https://gemini-gw.example.com/v1beta/models/gemini-3.8-flash:generateContent"
     assert captured["headers"].get("x-goog-api-key") == SECRET
 
 

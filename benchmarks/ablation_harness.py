@@ -39,6 +39,7 @@ import asyncio
 import math
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -245,6 +246,7 @@ async def run_budgeted_ablation(
     max_usd_total: float,
     max_usd_per_run: float | None = None,
     timeout_seconds: float = 15.0,
+    progress: bool = True,
 ) -> tuple[EvalReport, bool]:
     """Execute (arm, case) pairs with a hard cumulative USD cap across the entire sweep."""
     if not _is_finite_positive(max_usd_total):
@@ -283,6 +285,12 @@ async def run_budgeted_ablation(
                     error=f"Aborted: cumulative sweep USD ceiling (${max_usd_total:.2f}) reached.",
                     symbolic_oracle_status="SKIPPED",
                 )
+                if progress:
+                    print(
+                        f"[{pair_idx}/{total_pairs}] ABORTED {arm.name} x {case.case_id} "
+                        f"| cumulative=${cumulative_usd:.4f} >= cap=${max_usd_total:.2f}",
+                        flush=True,
+                    )
             else:
                 if is_live:
                     dynamic_share = remaining_total / pairs_remaining
@@ -293,6 +301,13 @@ async def run_budgeted_ablation(
                     )
                 else:
                     run_cap = None
+                if progress:
+                    cap_str = f" | run_cap=${run_cap:.4f}" if run_cap is not None else ""
+                    print(
+                        f"[{pair_idx}/{total_pairs}] START   {arm.name} x {case.case_id}{cap_str}",
+                        flush=True,
+                    )
+                t0 = time.perf_counter()
                 if arm.mode == "baseline":
                     result = await run_single_model_baseline(
                         case=case,
@@ -315,7 +330,17 @@ async def run_budgeted_ablation(
                         domain_plugin=physics_plugin,
                         grader=grade_submission_async,
                     )
+                elapsed = time.perf_counter() - t0
                 cumulative_usd += result.estimated_cost_usd
+                if progress:
+                    verdict = "PASS" if result.ground_truth_passed else "FAIL"
+                    print(
+                        f"[{pair_idx}/{total_pairs}] DONE    {arm.name} x {case.case_id} "
+                        f"| {result.status} | {verdict} | oracle={result.symbolic_oracle_status} "
+                        f"| calls={result.total_calls} | cost=${result.estimated_cost_usd:.4f} "
+                        f"(cum=${cumulative_usd:.4f}/${max_usd_total:.2f}) | {elapsed:.1f}s",
+                        flush=True,
+                    )
             runs.append(result)
             runs_by_arm[arm.name].append(result)
 

@@ -406,7 +406,7 @@ def test_p0_10_and_p0_11_deployment_and_k8s_hardening() -> None:
 @pytest.mark.parametrize(
     ("provider", "model", "base_url", "forbidden_key"),
     [
-        ("gemini", "gemini-2.5-pro", "", "responseMimeType"),
+        ("gemini", "gemini-3.8-flash", "", "responseMimeType"),
         ("openai", "gpt-4o", "", "response_format"),
         ("deepseek", "deepseek-chat", "", "response_format"),
         ("ollama", "llama3.1", "http://127.0.0.1:11434", "format"),
