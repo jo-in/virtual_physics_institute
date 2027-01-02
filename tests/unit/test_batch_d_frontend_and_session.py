@@ -78,18 +78,23 @@ def test_issue41_frontend_presets_recovery_and_sse_sync() -> None:
     main_js = (STATIC_JS / "main.js").read_text(encoding="utf-8")
     sse_js = (STATIC_JS / "sse.js").read_text(encoding="utf-8")
 
-    # 1. loadPresets guards !resp.ok and researcher CRUD calls refreshRosterOnly()
+    # 1. loadPresets guards !resp.ok, researcher CRUD calls refreshRosterOnly(), and
+    # saveModelMatrixToStorage is imported from ./chalkboard.js
+    chalkboard_import = re.search(r'import\s*\{[\s\S]*?\}\s*from\s*"\./chalkboard\.js";', main_js)
+    assert chalkboard_import is not None
+    assert "saveModelMatrixToStorage" in chalkboard_import.group(0)
     load_presets_match = re.search(r"async function loadPresets\(\)\s*\{[\s\S]*?\n\}", main_js)
     assert load_presets_match is not None
     assert "if (!resp.ok) return;" in load_presets_match.group(0)
     assert "async function refreshRosterOnly()" in main_js
     assert main_js.count("await refreshRosterOnly();") >= 3
 
-    # 2. stepNextPhase re-fetches snapshot & enables recovery controls on failure
+    # 2. stepNextPhase re-fetches snapshot, preserves running state on 409, and enables recovery on failure
     step_match = re.search(r"async function stepNextPhase\(\)\s*\{[\s\S]*?\n\}", main_js)
     assert step_match is not None
     step_body = step_match.group(0)
     assert "fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}`)" in step_body
+    assert "if (!snap.is_running && !snap.failure_reason && !snap.safety_blocked)" in step_body
     assert "updateRecoveryControls(false);" in step_body
     assert "failedPhase: state.phase" in step_body
 
@@ -106,8 +111,11 @@ def test_issue41_frontend_presets_recovery_and_sse_sync() -> None:
     assert latest_match is not None
     assert "hydrateUIFromSnapshot(snap, Boolean(snap.is_running));" in latest_match.group(0)
 
-    # 5. sse.js checks EventSource.CLOSED and applies convergence_status on constraint_spec_approved
+    # 5. sse.js closes on safetyBlocked, checks EventSource.CLOSED, uses specCheckCount for
+    # frozen_checks fallback, and applies convergence_status on constraint_spec_approved
+    assert "state.phase === \"completed\" || state.failureReason || state.safetyBlocked" in sse_js
     assert "es.readyState === EventSource.CLOSED" in sse_js
+    assert "state.constraintSpec?.checks?.length || state.constraintSpec?.frozen_checks?.length || 0" in sse_js
     spec_approved_match = re.search(r'case "constraint_spec_approved":[\s\S]*?break;', sse_js)
     assert spec_approved_match is not None
     assert "p.convergence_status" in spec_approved_match.group(0)
@@ -170,8 +178,10 @@ def test_issue75_chalkboard_domain_hooks_for_vibe_and_csp_safety() -> None:
     assert "getLabPreviewProverEntries(" in chalkboard_js
     assert '[["sympy", "SymPy"]' not in chalkboard_js.replace("\n", "").replace(" ", "")
 
-    # Phase 0 spec & DAG headings use domainManifest / domainModule hooks
+    # Phase 0 spec & DAG headings use domainManifest / domainModule hooks and format BioFrozenCheck objects
     assert "state.domainManifest?.report_section_headers?.spec" in chalkboard_js
+    assert "fc.check_id" in chalkboard_js
+    assert "fc.code_or_rule" in chalkboard_js
     assert "state.domainModule?.renderMechanismDagSvg" in chalkboard_js
     assert "state.domainModule?.renderEntityBadge" in chalkboard_js
     assert "p.domain_payload?.canonical_entities" in chalkboard_js

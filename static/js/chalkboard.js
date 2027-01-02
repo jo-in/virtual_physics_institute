@@ -884,9 +884,25 @@ export function renderConstraintSpecPanel() {
             </tbody>
           </table>`
         : frozenChecks.length
-          ? `<ul style="margin:4px 0 0 18px;">${frozenChecks
-              .map((fc) => `<li>${escapeHtml(fc)}</li>`)
-              .join("")}</ul>`
+          ? `<table class="insight-table">
+              <thead><tr><th>Category</th><th>Check</th><th>Severity</th><th>Rule / Description</th></tr></thead>
+              <tbody>
+                ${frozenChecks
+                  .map((fc) => {
+                    if (fc && typeof fc === "object") {
+                      const desc = fc.description || fc.code_or_rule || "";
+                      return `<tr>
+                        <td><span class="badge">${escapeHtml(fc.category || "check")}</span></td>
+                        <td><strong>${escapeHtml(fc.check_id || fc.name || "frozen_check")}</strong></td>
+                        <td>${escapeHtml(fc.severity || "required")}</td>
+                        <td>${escapeHtml(desc)}</td>
+                      </tr>`;
+                    }
+                    return `<tr><td colspan="4">${escapeHtml(fc)}</td></tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>`
           : ""
     }
   `;

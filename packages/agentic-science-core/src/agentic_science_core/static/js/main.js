@@ -28,6 +28,7 @@ import {
   renderTeamPreview,
   renderTriangulationPanel,
   restoreModelMatrixFromStorage,
+  saveModelMatrixToStorage,
   updateDecorrelationMetricBadge,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
@@ -1085,20 +1086,24 @@ async function stepNextPhase() {
       setLaunchError(`Phase advance failed: ${detail}`);
       updateLiveTicker(`Phase advance failed: ${detail}`);
       let rehydrated = false;
+      let rehydratedRunning = false;
       try {
         const snapResp = await fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}`);
         if (state.sessionId !== targetSessionId) return;
         if (snapResp.ok) {
           const snap = await snapResp.json();
           if (state.sessionId !== targetSessionId) return;
-          hydrateUIFromSnapshot(snap, Boolean(snap.is_running));
+          rehydratedRunning = Boolean(snap.is_running);
+          hydrateUIFromSnapshot(snap, rehydratedRunning);
           rehydrated = true;
-          if (!snap.failure_reason && !snap.safety_blocked) {
+          if (!snap.is_running && !snap.failure_reason && !snap.safety_blocked) {
             state.failureReason = detail;
             updatePhaseStepper(state.phase, { running: false, failedPhase: state.phase });
             updateRecoveryControls(false);
           }
-          setLaunchError(`Phase advance failed: ${snap.failure_reason || detail}`);
+          if (!rehydratedRunning) {
+            setLaunchError(`Phase advance failed: ${snap.failure_reason || detail}`);
+          }
         }
       } catch (_) {}
       if (!rehydrated) {
@@ -1107,7 +1112,7 @@ async function stepNextPhase() {
         updateRecoveryControls(false);
       }
       markTileUnread("seminar");
-      if (btn && resp.status !== 409 && !state.safetyBlocked && state.phase !== "completed") {
+      if (btn && resp.status !== 409 && !rehydratedRunning && !state.safetyBlocked && state.phase !== "completed") {
         btn.disabled = false;
       }
       return;
