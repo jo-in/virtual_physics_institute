@@ -943,7 +943,7 @@ class DeliberationSession:
                     elif self.phase == PhaseId.ADVERSARIAL_DEBATE:
                         await self._run_phase4_referee_gate_and_vote()
                     elif self.phase == PhaseId.REFEREE_GATE_VOTE:
-                        if self.search_mode == "mcts" and self._can_run_more_mcts_rollouts():
+                        if self.search_mode == "mcts" and self._needs_mcts_search_batch():
                             await self._run_automated_mcts_search_batch()
                         elif self.search_mode == "beam_search" and self._can_run_beam_search():
                             await run_beam_search_batch(self)
@@ -1021,6 +1021,11 @@ class DeliberationSession:
         if self.converged or self.mcts_rollouts_completed >= self.mcts_rollouts:
             return False
         return any(self.budget.can_spend(aid, allow_reserve=False) for aid in self.expander_ids())
+
+    def _needs_mcts_search_batch(self) -> bool:
+        if self.converged or self._search_batch_completed:
+            return False
+        return self._can_run_more_mcts_rollouts() or self.mcts_rollouts_completed > 0
 
     def _can_run_beam_search(self) -> bool:
         return not self.converged and not self._search_batch_completed
@@ -1109,7 +1114,12 @@ class DeliberationSession:
         await run_phase4_referee_gate_and_vote(self)
 
     def _should_continue_to_next_generation(self) -> bool:
-        if self.converged or self._search_batch_completed or self.generation >= self.max_generations:
+        if (
+            self.search_mode != "standard"
+            or self.converged
+            or self._search_batch_completed
+            or self.generation >= self.max_generations
+        ):
             return False
         theorist_id = self.role_agent("formal_theorist")
         if theorist_id is None:

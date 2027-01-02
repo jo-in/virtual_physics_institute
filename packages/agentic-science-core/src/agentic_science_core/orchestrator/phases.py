@@ -2130,7 +2130,7 @@ async def run_phase5_synthesize_and_publish(session: DeliberationSession) -> Non
             )
         elif isinstance(raw_ste, str) and raw_ste.strip():
             ste100_md = raw_ste
-    elif is_custom_live:
+    elif is_custom_live and not session.skip_ste100:
         caveat_parts.append(
             "Part I (ASD-STE100) was assembled from session state because no drafter had remaining budget."
         )

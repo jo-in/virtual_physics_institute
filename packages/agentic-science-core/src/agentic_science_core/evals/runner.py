@@ -162,12 +162,14 @@ def extract_vpi_submission(
     sympy_code = winner.verification.code
     internal_verified = winner.verification.status == "VERIFIED"
     trust_level = winner.verification.trust_level
-    if session.report is not None:
-        if session.report.final_verification.code and not session.report.final_verification_caveat:
+    if session.report is not None and session.report.final_verification_subject in (
+        winner.proposal_id,
+        f"proposal:{winner.proposal_id}",
+    ):
+        if session.report.final_verification.code:
             sympy_code = session.report.final_verification.code
-        if not session.report.final_verification_caveat:
-            internal_verified = session.report.final_verification.status == "VERIFIED"
-            trust_level = session.report.final_verification.trust_level
+        internal_verified = session.report.final_verification.status == "VERIFIED"
+        trust_level = session.report.final_verification.trust_level
 
     steps_text = "\n".join(f"{s.statement} {s.latex}" for s in winner.steps)
     submission = EvalSubmission(

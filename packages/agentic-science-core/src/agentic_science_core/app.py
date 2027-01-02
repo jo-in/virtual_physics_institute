@@ -1609,7 +1609,6 @@ async def create_session(
                 DeliberationJob.create(session.session_id, owner_id=principal.user_id)
             )
         else:
-            _check_run_capacity(principal.user_id)
             run_owner = f"run-{uuid.uuid4().hex}"
             acquired = await SESSION_LOCK.acquire(session.session_id, run_owner, ttl_seconds=120.0)
             if not acquired:
@@ -1618,6 +1617,7 @@ async def create_session(
                     detail="Session is locked by another operation or worker; retry shortly.",
                 )
             try:
+                _check_run_capacity(principal.user_id)
                 _start_run_task(session.session_id, session, lock_owner=run_owner, lock_ttl=120.0)
             except Exception:
                 try:
@@ -2262,6 +2262,7 @@ async def stream_session_events(
                         if rec and (
                             rec["phase"] == PhaseId.COMPLETED.value
                             or rec["state"].get("failure_reason") is not None
+                            or rec["state"].get("safety_blocked") is True
                         ):
                             final_missed = await asyncio.to_thread(
                                 STORE.load_events, session_id, after_seq=sent_seq
@@ -2298,7 +2299,11 @@ async def stream_session_events(
                 sent_seq = past.seq
                 yield _format_sse(past)
 
-            if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+            if (
+                session.phase == PhaseId.COMPLETED
+                or session.failure_reason is not None
+                or getattr(session, "safety_blocked", False)
+            ):
                 for tail in list(session.events):
                     if tail.seq <= sent_seq:
                         continue
@@ -2326,7 +2331,11 @@ async def stream_session_events(
                     if await request.is_disconnected():
                         break
                     yield ": keep-alive\n\n"
-                    if session.phase == PhaseId.COMPLETED or session.failure_reason is not None:
+                    if (
+                        session.phase == PhaseId.COMPLETED
+                        or session.failure_reason is not None
+                        or getattr(session, "safety_blocked", False)
+                    ):
                         for tail in list(session.events):
                             if tail.seq <= sent_seq:
                                 continue

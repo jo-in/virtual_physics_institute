@@ -1622,8 +1622,8 @@ class PersistenceStore:
                         """
                         INSERT INTO vpi_projects (
                             project_id, title, core_question, boundary_conditions, symmetries,
-                            known_constraints, search_mode, is_default, created_at, updated_at
-                        ) VALUES (?, ?, ?, '', '', '', 'mcts', 0, ?, ?)
+                            known_constraints, search_mode, is_default, created_at, updated_at, domain_id
+                        ) VALUES (?, ?, ?, '', '', '', 'mcts', 0, ?, ?, ?)
                         ON CONFLICT (project_id) DO NOTHING
                         """
                     ),
@@ -1633,6 +1633,7 @@ class PersistenceStore:
                         "Sessions and references preserved from deleted or pre-project runs.",
                         now,
                         now,
+                        self._domain_id,
                     ),
                 )
             if session_ids:
