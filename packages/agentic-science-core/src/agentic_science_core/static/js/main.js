@@ -28,6 +28,7 @@ import {
   renderTeamPreview,
   renderTriangulationPanel,
   restoreModelMatrixFromStorage,
+  saveModelMatrixToStorage,
   updateDecorrelationMetricBadge,
 } from "./chalkboard.js";
 import { renderMapPreview, renderSpatialAvatars } from "./map.js";
@@ -548,7 +549,7 @@ function bindControls() {
         if (specInput) specInput.value = "";
         const initInput = document.getElementById("new-agent-initials");
         if (initInput) initInput.value = "";
-        await loadPresets();
+        await refreshRosterOnly();
       } catch (err) {
         window.alert(`Error saving researcher: ${err.message}`);
       }
@@ -566,7 +567,7 @@ function bindControls() {
           window.alert(`Failed to restore default team: ${err.detail || resp.statusText}`);
           return;
         }
-        await loadPresets();
+        await refreshRosterOnly();
       } catch (err) {
         window.alert(`Error restoring defaults: ${err.message}`);
       }
@@ -612,7 +613,7 @@ function bindControls() {
           window.alert(`Failed to deactivate researcher: ${err.detail || resp.statusText}`);
           return;
         }
-        await loadPresets();
+        await refreshRosterOnly();
       } catch (err) {
         window.alert(`Error deactivating researcher: ${err.message}`);
       }
@@ -632,9 +633,122 @@ function updateBudgetHeaderPreview() {
   }
 }
 
+async function refreshRosterOnly() {
+  let resp;
+  try {
+    resp = await fetch("/api/presets");
+  } catch (_) {
+    return;
+  }
+  if (!resp.ok) return;
+  let data;
+  try {
+    data = await resp.json();
+  } catch (_) {
+    return;
+  }
+  state.decorrelationPresets = data.decorrelation_presets || state.decorrelationPresets;
+  const newRoster = data.roster || [];
+
+  // Snapshot active decorrelation preset and per-agent overrides before rebuilding the matrix.
+  const sel = document.getElementById("decorrelation-select");
+  const activePreset = sel?.value || "uniform";
+  const savedOverrides = {};
+  state.rosterList.forEach((prof) => {
+    const aid = prof.agent_id;
+    const pEl = document.getElementById(`ovr-prov-${aid}`);
+    const mEl = document.getElementById(`ovr-model-${aid}`);
+    const bEl = document.getElementById(`ovr-base-${aid}`);
+    const kEl = document.getElementById(`ovr-key-${aid}`);
+    if (pEl || mEl || bEl || kEl) {
+      savedOverrides[aid] = {
+        provider: pEl?.value || "",
+        model: mEl?.value || "",
+        base_url: bEl?.value || "",
+        api_key: kEl?.value || "",
+      };
+    }
+  });
+
+  state.rosterList = newRoster;
+
+  // Preserve active/completed call counts and zone positions for surviving agents.
+  const prevAgents = state.agents || {};
+  const nextAgents = {};
+  newRoster.forEach((prof) => {
+    const existing = prevAgents[prof.agent_id];
+    if (existing) {
+      nextAgents[prof.agent_id] = { ...existing, profile: prof };
+    } else {
+      nextAgents[prof.agent_id] = {
+        profile: prof,
+        current_zone: prof.home_zone,
+        status_text: "Standing by",
+        calls_used: 0,
+        max_calls: state.budgetPerAgent || 25,
+        assigned_provider: "benchmark",
+        assigned_model: "benchmark-sim",
+        model_family: "benchmark-sim",
+      };
+    }
+  });
+  state.agents = nextAgents;
+
+  buildAgentOverrideMatrix();
+  if (sel) sel.value = activePreset;
+  if (activePreset === "custom_per_agent") {
+    const defaultProv = document.getElementById("provider-select")?.value || "benchmark";
+    const defaultModel = document.getElementById("model-input")?.value.trim() || "";
+    const families = new Set();
+    state.rosterList.forEach((prof) => {
+      const aid = prof.agent_id;
+      const ovr = savedOverrides[aid];
+      const pEl = document.getElementById(`ovr-prov-${aid}`);
+      const mEl = document.getElementById(`ovr-model-${aid}`);
+      const bEl = document.getElementById(`ovr-base-${aid}`);
+      const kEl = document.getElementById(`ovr-key-${aid}`);
+      const prov = ovr?.provider || defaultProv;
+      const mod = ovr ? ovr.model : defaultModel || (prov === "benchmark" ? "benchmark-sim" : "");
+      if (pEl && Array.from(pEl.options).some((opt) => opt.value === prov)) pEl.value = prov;
+      if (mEl) mEl.value = mod;
+      if (bEl) {
+        bEl.value = ovr?.base_url || "";
+        bEl.classList.toggle("hidden", (pEl?.value || prov) !== "openai_compatible" && (pEl?.value || prov) !== "ollama");
+      }
+      if (kEl && ovr?.api_key) kEl.value = ovr.api_key;
+      if (state.agents[aid]) {
+        state.agents[aid].assigned_provider = pEl?.value || prov;
+        state.agents[aid].assigned_model = mEl?.value.trim() || pEl?.value || prov;
+      }
+      families.add(pEl?.value || prov);
+    });
+    const decEl = document.getElementById("metric-decorrelation");
+    if (decEl) decEl.textContent = `${families.size} families (custom per agent)`;
+    saveModelMatrixToStorage();
+  } else {
+    applyDecorrelationPresetToMatrix(activePreset, { persist: true });
+  }
+
+  renderSpatialAvatars();
+  renderAgentRoster();
+  renderTeamPreview();
+  updateBudgetHeaderPreview();
+}
+
 async function loadPresets() {
-  const resp = await fetch("/api/presets");
-  const data = await resp.json();
+  let resp;
+  try {
+    resp = await fetch("/api/presets");
+  } catch (_) {
+    return;
+  }
+  if (!resp.ok) return;
+  let data;
+  try {
+    data = await resp.json();
+  } catch (_) {
+    return;
+  }
   state.provers = data.provers || {};
   state.decorrelationPresets = data.decorrelation_presets || {};
   state.rosterList = data.roster || [];
@@ -763,6 +877,7 @@ async function startNewSession() {
   const decorrelationPreset = document.getElementById("decorrelation-select").value;
   const agentOverrides = collectAgentOverridesFromMatrix(decorrelationPreset);
 
+  const seq = switchSeq;
   const startBtn = document.getElementById("start-btn");
   if (startBtn) startBtn.disabled = true;
   try {
@@ -790,6 +905,7 @@ async function startNewSession() {
         agent_llm_overrides: agentOverrides,
       }),
     });
+    if (seq !== switchSeq) return;
 
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
@@ -798,6 +914,7 @@ async function startNewSession() {
         if (typeof err.detail === "string") detail = err.detail;
         else if (Array.isArray(err.detail)) detail = err.detail.map((d) => d.msg).join("; ");
       } catch (_) {}
+      if (seq !== switchSeq) return;
       appendFeedItem("Session launch failed", detail, false);
       setLaunchError(`Session launch failed: ${detail}`);
       window.alert(`Session launch failed: ${detail}`);
@@ -805,6 +922,7 @@ async function startNewSession() {
     }
 
     const snap = await resp.json();
+    if (seq !== switchSeq) return;
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
@@ -813,6 +931,7 @@ async function startNewSession() {
     state.enablePhase0Spec = enablePhase0Spec;
     hydrateUIFromSnapshot(snap, autoRun);
     await refreshSavedSessionsList();
+    if (seq !== switchSeq) return;
     if (snap.phase !== "completed" && !snap.failure_reason) {
       connectSSE(state.sessionId, snap.last_event_seq || 0);
     }
@@ -821,6 +940,7 @@ async function startNewSession() {
       closeModal();
     }
   } catch (err) {
+    if (seq !== switchSeq) return;
     const detail = err?.message || "Network error while launching session.";
     appendFeedItem("Session launch failed", detail, false);
     setLaunchError(`Session launch failed: ${detail}`);
@@ -851,6 +971,7 @@ function resetSessionUI(budgetPerAgent) {
   state.simulatedNotice = "";
   state.totalCallsUsed = 0;
   state.totalCapacity = budgetPerAgent * agentCount;
+  state.lastSpeech = { speaker: "Institute Ready", text: "Launch a session to watch researchers move across rooms in real time." };
   updatePhaseStepper("idle", { running: false, failedPhase: null });
 
   renderSimulatedBanner();
@@ -858,6 +979,23 @@ function resetSessionUI(budgetPerAgent) {
   renderTriangulationPanel();
   renderLemmaGraphPanel();
   renderScratchpadConsole();
+  renderMctsTree();
+
+  ["speech-banner", "mcts-tree-container", "fork-parent-select", "mcts-status-note", "compressed-preview"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (id in emptyStates) {
+      el.innerHTML = emptyStates[id];
+    } else if (id === "mcts-status-note") {
+      el.textContent = "";
+    } else if (id === "compressed-preview") {
+      el.textContent = "No active session.";
+    } else if (id === "speech-banner") {
+      el.innerHTML =
+        '<span class="speech-speaker">Institute Ready:</span> ' +
+        '<span class="speech-text">Launch a session to watch researchers move across rooms in real time.</span>';
+    }
+  });
 
   document.getElementById("event-feed").innerHTML = "";
   document.getElementById("event-counter").textContent = "0 events";
@@ -947,9 +1085,36 @@ async function stepNextPhase() {
       appendFeedItem("Cannot advance phase manually", detail, false);
       setLaunchError(`Phase advance failed: ${detail}`);
       updateLiveTicker(`Phase advance failed: ${detail}`);
-      updatePhaseStepper(state.phase, { running: false });
+      let rehydrated = false;
+      let rehydratedRunning = false;
+      try {
+        const snapResp = await fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}`);
+        if (state.sessionId !== targetSessionId) return;
+        if (snapResp.ok) {
+          const snap = await snapResp.json();
+          if (state.sessionId !== targetSessionId) return;
+          rehydratedRunning = Boolean(snap.is_running);
+          hydrateUIFromSnapshot(snap, rehydratedRunning);
+          rehydrated = true;
+          if (!snap.is_running && !snap.failure_reason && !snap.safety_blocked) {
+            state.failureReason = detail;
+            updatePhaseStepper(state.phase, { running: false, failedPhase: state.phase });
+            updateRecoveryControls(false);
+          }
+          if (!rehydratedRunning) {
+            setLaunchError(`Phase advance failed: ${snap.failure_reason || detail}`);
+          }
+        }
+      } catch (_) {}
+      if (!rehydrated) {
+        state.failureReason = detail;
+        updatePhaseStepper(state.phase, { running: false, failedPhase: state.phase });
+        updateRecoveryControls(false);
+      }
       markTileUnread("seminar");
-      if (btn && resp.status !== 409) btn.disabled = false;
+      if (btn && resp.status !== 409 && !rehydratedRunning && !state.safetyBlocked && state.phase !== "completed") {
+        btn.disabled = false;
+      }
       return;
     }
     const snap = await resp.json();
@@ -1189,30 +1354,53 @@ function hydrateUIFromSnapshot(snap, autoRun = false) {
   updateAllTilePreviews();
 }
 
+let resumingActiveSession = false;
+
 async function resumeActiveSession() {
-  if (!state.sessionId || state.phase === "completed") return;
+  if (!state.sessionId || state.phase === "completed" || resumingActiveSession) return;
+  const seq = switchSeq;
+  const targetSessionId = state.sessionId;
+  const resumeBtn = document.getElementById("resume-btn");
+  const tickerResumeBtn = document.getElementById("ticker-resume-btn");
+  resumingActiveSession = true;
+  if (resumeBtn) resumeBtn.disabled = true;
+  if (tickerResumeBtn) tickerResumeBtn.disabled = true;
+  let resumed = false;
   try {
     setLaunchError(null);
-    const resp = await fetch(`/api/sessions/${state.sessionId}/resume?auto_run=true`, {
+    const resp = await fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}/resume?auto_run=true`, {
       method: "POST",
     });
+    if (seq !== switchSeq || state.sessionId !== targetSessionId) return;
     if (!resp.ok) {
       let detail = `Resume failed (HTTP ${resp.status})`;
       try {
         const err = await resp.json();
         if (err && typeof err.detail === "string") detail = err.detail;
       } catch (_) {}
+      if (seq !== switchSeq || state.sessionId !== targetSessionId) return;
       setLaunchError(detail);
       return;
     }
     const snap = await resp.json();
+    if (seq !== switchSeq || state.sessionId !== targetSessionId) return;
     state.failureReason = null;
+    resumed = true;
     hydrateUIFromSnapshot(snap, true);
-    connectSSE(state.sessionId, snap.last_event_seq || state.lastEventSeq || 0);
+    connectSSE(
+      state.sessionId,
+      Math.max(Number(snap.last_event_seq || 0), Number(state.lastEventSeq || 0))
+    );
     updateLiveTicker("Resuming deliberation from preserved checkpoint...");
     closeModal();
   } catch (err) {
+    if (seq !== switchSeq || state.sessionId !== targetSessionId) return;
     setLaunchError(err?.message || "Network error while resuming session.");
+  } finally {
+    resumingActiveSession = false;
+    if (seq === switchSeq && state.sessionId === targetSessionId && !resumed) {
+      updateRecoveryControls(false);
+    }
   }
 }
 
@@ -1502,7 +1690,7 @@ async function loadLatestSessionForActiveProject(seq) {
   const snap = await resp.json();
   if (seq !== switchSeq) return;
   resetSessionUI(snap.budget_per_agent);
-  hydrateUIFromSnapshot(snap, false);
+  hydrateUIFromSnapshot(snap, Boolean(snap.is_running));
   if (snap.phase !== "completed" && !snap.failure_reason && !snap.safety_blocked) {
     connectSSE(latest.session_id, snap.last_event_seq || 0);
   }
@@ -1576,7 +1764,13 @@ async function extractReferenceLatex(referenceId, btn) {
   const projectId = state.activeProjectId;
   if (!projectId || !referenceId) return;
   if (btn) btn.disabled = true;
-  setAddPaperStatus("Extracting arXiv LaTeX equations & conventions…", false);
+  const isBioDomain = state.domainModule?.domainId === "vibe";
+  setAddPaperStatus(
+    isBioDomain
+      ? "Extracting biological literature sections, claims & entities…"
+      : "Extracting arXiv LaTeX equations & conventions…",
+    false
+  );
   try {
     const resp = await fetch(
       `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(referenceId)}/extract`,
@@ -1588,18 +1782,29 @@ async function extractReferenceLatex(referenceId, btn) {
         const err = await resp.json();
         if (typeof err.detail === "string") detail = err.detail;
       } catch (_) {}
-      setAddPaperStatus(`LaTeX extraction failed: ${detail}`, true);
+      setAddPaperStatus(`Source extraction failed: ${detail}`, true);
       return;
     }
     const data = await resp.json();
     state.referenceExtractions[referenceId] = data.extraction || null;
     state.openExtractions[referenceId] = true;
-    const eqCount = data.extraction?.equations?.length || 0;
-    const convCount = data.extraction?.conventions?.length || 0;
-    setAddPaperStatus(`Extracted ${eqCount} equations and ${convCount} conventions from arXiv LaTeX.`, false);
+    const ext = data.extraction || {};
+    if (Array.isArray(ext.equations)) {
+      const eqCount = ext.equations.length;
+      const convCount = ext.conventions?.length || 0;
+      setAddPaperStatus(`Extracted ${eqCount} equations and ${convCount} conventions from arXiv LaTeX.`, false);
+    } else {
+      const secCount = ext.sections && typeof ext.sections === "object" ? Object.keys(ext.sections).length : 0;
+      const claimCount = Array.isArray(ext.quantitative_claims) ? ext.quantitative_claims.length : 0;
+      const entCount = Array.isArray(ext.extracted_entities) ? ext.extracted_entities.length : 0;
+      setAddPaperStatus(
+        `Extracted ${secCount} section(s), ${claimCount} quantitative claim(s), and ${entCount} canonical ID(s).`,
+        false
+      );
+    }
     renderArxivList();
   } catch (_) {
-    setAddPaperStatus("LaTeX extraction failed: network error.", true);
+    setAddPaperStatus("Source extraction failed: network error.", true);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1620,6 +1825,7 @@ function setAddPaperStatus(message, isError = false) {
 
 async function addReferencePaperByUrl() {
   const projectId = state.activeProjectId;
+  const seq = switchSeq;
   const input = document.getElementById("add-paper-url-input");
   const btn = document.getElementById("btn-add-paper-url");
   const url = input ? input.value.trim() : "";
@@ -1628,7 +1834,7 @@ async function addReferencePaperByUrl() {
     return;
   }
   if (!url) {
-    setAddPaperStatus("Paste a paper URL (arXiv, DOI, or publisher page).", true);
+    setAddPaperStatus("Paste a paper URL (arXiv, PubMed, Europe PMC, bioRxiv, or DOI).", true);
     return;
   }
   if (btn) btn.disabled = true;
@@ -1639,22 +1845,26 @@ async function addReferencePaperByUrl() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url, session_id: state.sessionId || null }),
     });
+    if (seq !== switchSeq) return;
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       try {
         const err = await resp.json();
         if (typeof err.detail === "string") detail = err.detail;
       } catch (_) {}
+      if (seq !== switchSeq) return;
       setAddPaperStatus(`Could not add paper: ${detail}`, true);
       return;
     }
     const data = await resp.json();
+    if (seq !== switchSeq) return;
     state.projectReferences = data.references || [];
     if (input) input.value = "";
     setAddPaperStatus(data.paper ? `Pinned: ${data.paper.title}` : "Paper pinned.", false);
     renderArxivList();
     renderLibraryPreview();
   } catch (_) {
+    if (seq !== switchSeq) return;
     setAddPaperStatus("Could not add paper: network error.", true);
   } finally {
     if (btn) btn.disabled = false;

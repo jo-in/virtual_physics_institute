@@ -635,6 +635,12 @@ class DeliberationSession:
             "simulated_notice": self.simulated_notice(),
             "benchmark_only_notice": self.benchmark_only_notice,
             "phase": self.phase.value,
+            "is_running": bool(
+                self._lock.locked()
+                and self.phase != PhaseId.COMPLETED
+                and not self.failure_reason
+                and not self.safety_blocked
+            ),
             "generation": self.generation,
             "max_generations": self.max_generations,
             "search_mode": self.search_mode,

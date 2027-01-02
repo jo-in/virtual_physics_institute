@@ -42,7 +42,7 @@ export function connectSSE(sessionId, afterSeq = 0) {
     state.eventSource.close();
     state.eventSource = null;
   }
-  if (state.phase === "completed" || state.failureReason) {
+  if (state.phase === "completed" || state.failureReason || state.safetyBlocked) {
     return;
   }
   const startSeq = Math.max(0, Number(afterSeq) || 0);
@@ -79,8 +79,11 @@ export function connectSSE(sessionId, afterSeq = 0) {
 
   es.onerror = () => {
     if (state.eventSource !== es) return;
-    if (state.phase === "completed" || state.failureReason) {
+    if (state.phase === "completed" || state.failureReason || state.safetyBlocked) {
       es.close();
+    } else if (es.readyState === EventSource.CLOSED) {
+      state.eventSource = null;
+      updateLiveTicker("Live event stream disconnected (closed by server).");
     } else {
       updateLiveTicker("Live event stream reconnecting…");
     }
@@ -173,6 +176,12 @@ export async function handleWorldEvent(ev) {
 
     case "constraint_spec_approved":
       state.constraintSpec = p.constraint_spec || state.constraintSpec;
+      if (p.convergence_status) {
+        state.convergenceStatus = p.convergence_status;
+        if (state.report) {
+          state.report.convergence_status = p.convergence_status;
+        }
+      }
       (p.upgraded_proposal_ids || []).forEach((pid) => {
         if (state.proposals[pid]?.verification) {
           state.proposals[pid].verification.trust_level = "SPEC_VERIFIED";
@@ -198,20 +207,23 @@ export async function handleWorldEvent(ev) {
       );
       break;
 
-    case "constraint_spec_frozen":
+    case "constraint_spec_frozen": {
       state.enablePhase0Spec = true;
       state.constraintSpec = p.constraint_spec || null;
+      const specCheckCount =
+        state.constraintSpec?.checks?.length || state.constraintSpec?.frozen_checks?.length || 0;
       updatePhaseStepper(state.phase);
       renderConstraintSpecPanel();
       renderChalkboardPreview();
       markTileUnread("chalkboard");
       appendFeedItem(
-        "Phase 0 Frozen Physics Constraint Spec",
-        `${state.constraintSpec?.title || "Constraint spec"} (${(state.constraintSpec?.checks || []).length} checks)`,
+        state.domainManifest?.report_section_headers?.spec || "Phase 0 Frozen Physics Constraint Spec",
+        `${state.constraintSpec?.title || "Constraint spec"} (${specCheckCount} checks)`,
         false
       );
-      updateLiveTicker(`Phase 0 Constraint Spec frozen (${(state.constraintSpec?.checks || []).length} checks)`);
+      updateLiveTicker(`Phase 0 Constraint Spec frozen (${specCheckCount} checks)`);
       break;
+    }
 
     case "constraint_spec_evaluated": {
       const target = state.proposals[p.proposal_id];

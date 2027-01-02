@@ -791,6 +791,12 @@ async def _session_mutation_lock(session_id: str) -> AsyncIterator[None]:
 def _snapshot_for_principal(session: DeliberationSession, principal: Principal) -> dict[str, Any]:
     """Return a session snapshot with storage details redacted for non-admin callers."""
     snap = session.snapshot()
+    snap["is_running"] = bool(
+        (_has_active_run_task(session.session_id) or session._lock.locked())
+        and session.phase != PhaseId.COMPLETED
+        and not session.failure_reason
+        and not session.safety_blocked
+    )
     snap["storage"] = _safe_storage_summary(principal)
     if session.safety_blocked:
         snap["proposals"] = []
