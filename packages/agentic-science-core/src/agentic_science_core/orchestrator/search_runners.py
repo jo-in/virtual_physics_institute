@@ -283,6 +283,8 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
                 if session.constraint_spec is not None
                 else ""
             )
+            domain_instr_fn = getattr(session.plugin, "proposal_prompt_instructions", None)
+            domain_instructions = str(domain_instr_fn() or "") if callable(domain_instr_fn) else ""
             prompt = build_beam_expansion_prompt(
                 parent_prop.proposal_id,
                 parent_prop.title,
@@ -292,6 +294,7 @@ async def run_beam_search_batch(session: DeliberationSession) -> None:
                 sibling_summaries,
                 max_scratchpad_turns=session.max_scratchpad_turns,
                 constraint_spec_contract=spec_contract,
+                domain_instructions=domain_instructions,
             )
             referee_id = session.role_agent("referee")
             referee_live = referee_id is not None and session.llm.is_live_for_agent(referee_id)
@@ -413,6 +416,8 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 if session.constraint_spec is not None
                 else ""
             )
+            domain_instr_fn = getattr(session.plugin, "proposal_prompt_instructions", None)
+            domain_instructions = str(domain_instr_fn() or "") if callable(domain_instr_fn) else ""
             prompt = build_halving_refinement_prompt(
                 contender.proposal_id,
                 contender.title,
@@ -421,6 +426,7 @@ async def run_sequential_halving_batch(session: DeliberationSession) -> None:
                 bb_json,
                 max_scratchpad_turns=session.max_scratchpad_turns,
                 constraint_spec_contract=spec_contract,
+                domain_instructions=domain_instructions,
             )
             referee_id = session.role_agent("referee")
             referee_live = referee_id is not None and session.llm.is_live_for_agent(referee_id)

@@ -1730,6 +1730,8 @@ class DeliberationSession:
                     extra_kwargs["phase"] = self.phase.value
                 if (accepts_var_kw or "mechanism_dag" in sig.parameters) and self.lemma_graph is not None:
                     extra_kwargs["mechanism_dag"] = self.lemma_graph
+                if (accepts_var_kw or "constraint_spec" in sig.parameters) and self.constraint_spec is not None:
+                    extra_kwargs["constraint_spec"] = self.constraint_spec
                 if (accepts_var_kw or "papers" in sig.parameters) and self.papers:
                     extra_kwargs["papers"] = list(self.papers)
                 if accepts_var_kw or "enforce_quantitative_completeness" in sig.parameters:

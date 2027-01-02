@@ -165,6 +165,19 @@ def test_sandbox_dockerfiles_pin_dependencies_and_avoid_editable_installs() -> N
         assert f"r.load_plugin('{plugin_id}')" in df, rel
         assert "find_spec('agentic_science_core')" in df, rel
 
+    vibe_df = (ROOT / "docker" / "Dockerfile.vibe-sandbox").read_text(encoding="utf-8")
+    assert "uv export --frozen --no-default-groups --only-group vibe-sandbox --no-emit-workspace" in vibe_df
+    assert '"biopython>=1.84,<2.0"' not in vibe_df
+    assert '"rdkit>=2024.3.5"' not in vibe_df
+
+    # Ensure no Dockerfile uses unlocked version-specifier arguments with `uv pip install`.
+    unlocked_uv_pip_re = re.compile(r'uv pip install[^\n]*["\'][A-Za-z0-9_.-]+(?:>=|<=|~=|!=|>|<)[^"\']+["\']')
+    for df_path in sorted((ROOT / "docker").glob("Dockerfile*")):
+        df_text = df_path.read_text(encoding="utf-8")
+        assert unlocked_uv_pip_re.search(df_text) is None, (
+            f"Unlocked `uv pip install` package specifier found in {df_path.name}"
+        )
+
     rel_wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "\n            asc-sandbox-base:local\n" not in rel_wf
     assert "BASE_IMAGE=asc-sandbox-base:local" not in rel_wf

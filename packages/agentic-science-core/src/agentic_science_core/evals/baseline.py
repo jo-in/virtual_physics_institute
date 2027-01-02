@@ -236,8 +236,8 @@ async def run_single_model_baseline(
 
             verification = await verify_fn(
                 sympy_code,
-                "",
-                "",
+                cadabra_code="",
+                lean4_code="",
                 timeout_seconds=timeout_seconds,
             )
             verification = strength_fn(verification, ansatz_latex)
@@ -292,8 +292,8 @@ async def run_single_model_baseline(
                         ansatz_latex = str(patch_data["new_ansatz_latex"])
                     verification = await verify_fn(
                         sympy_code,
-                        "",
-                        "",
+                        cadabra_code="",
+                        lean4_code="",
                         timeout_seconds=timeout_seconds,
                         repair_attempts=attempt,
                         patched_by="baseline",

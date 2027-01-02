@@ -1305,6 +1305,13 @@ class BudgetedLLMClient:
         gen_cfg: dict[str, Any] = {
             "temperature": 0.4,
         }
+        if cfg.reasoning_effort in {"low", "medium", "high"}:
+            lowered_model = model.lower()
+            if re.search(r"gemini-(?:[3-9]|\d{2,})(?:[.-]|$)", lowered_model):
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": cfg.reasoning_effort.upper()}
+            elif "gemini-2.5" in lowered_model:
+                budget_map = {"low": 1024, "medium": 4096, "high": 8192}
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map[cfg.reasoning_effort]}
         if not opts.use_delimited:
             gen_cfg["responseMimeType"] = "application/json"
             if opts.json_schema is not None:

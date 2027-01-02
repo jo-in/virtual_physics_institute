@@ -85,6 +85,12 @@ class BioConstraintSpec(BaseModel):
     frozen: bool = True
     authored_by: str = ""
 
+    def to_vibe_constraint_spec(self) -> Any:
+        """Convert this preset/domain BioConstraintSpec into a validated VibeConstraintSpec."""
+        from .constraint_spec import validate_bio_constraint_spec
+
+        return validate_bio_constraint_spec(self.model_dump())
+
 
 class MechanismStepNode(BaseModel):
     """Causal node in a VIBE MechanismDAG."""

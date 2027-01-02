@@ -1782,6 +1782,13 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             f"Scholar Bridge Idea: {bridge_data['bridge_idea']}\n"
             f"Suggested Bridge Ansatz: {bridge_data['suggested_ansatz_latex']}\n"
         )
+    spec_contract = (
+        session.constraint_spec.prompt_contract() if session.constraint_spec is not None else ""
+    )
+    spec_block = f"\n{spec_contract}" if spec_contract else ""
+    domain_instr_fn = getattr(session.plugin, "proposal_prompt_instructions", None)
+    domain_instructions = str(domain_instr_fn() or "") if callable(domain_instr_fn) else ""
+    domain_block = f"\n{domain_instructions}" if domain_instructions else ""
     synth_call = await session.llm.call_agent_json_ex(
         agent_id=theorist_id,
         agent_Role_prompt=f"You are {theorist.profile.name}, {theorist.profile.role_title}.",
@@ -1795,10 +1802,12 @@ async def run_next_generation_evolution(session: DeliberationSession) -> None:
             "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
             "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
             f"{NO_FORMAT_INSTRUCTION}"
+            f"{domain_block}"
+            f"{spec_block}"
         ),
         fallback_payload=synth_tpl,
         allow_reserve=False,
-        json_schema=PROPOSAL_JSON_SCHEMA,
+        json_schema=session._plugin_json_schema("proposal", PROPOSAL_JSON_SCHEMA),
         schema_name="vpi_proposal",
         block_fields=session._block_fields("proposal", PROPOSAL_BLOCK_FIELDS),
         include_step_latex_blocks=True,
