@@ -248,12 +248,15 @@ async def execute_single_mcts_rollout(session: DeliberationSession) -> MCTSNodeC
     spec_contract = (
         session.constraint_spec.prompt_contract() if session.constraint_spec is not None else ""
     )
+    domain_instr_fn = getattr(session.plugin, "proposal_prompt_instructions", None)
+    domain_instructions = str(domain_instr_fn() or "") if callable(domain_instr_fn) else ""
     expansion_prompt = build_mcts_expansion_prompt(
         selected.node_id,
         selected.branch_label,
         checkpoint_bb,
         max_scratchpad_turns=session.max_scratchpad_turns,
         constraint_spec_contract=spec_contract,
+        domain_instructions=domain_instructions,
     )
     if author_live:
         fallback_tpl = checkpoint_fallback_template(
@@ -483,12 +486,15 @@ async def fork_from_checkpoint(
                     if session.constraint_spec is not None
                     else ""
                 )
+                domain_instr_fn = getattr(session.plugin, "proposal_prompt_instructions", None)
+                domain_instructions = str(domain_instr_fn() or "") if callable(domain_instr_fn) else ""
                 fork_prompt = build_mcts_fork_prompt(
                     parent_node_id,
                     json.dumps(parent.blackboard_snapshot),
                     directive_note,
                     max_scratchpad_turns=session.max_scratchpad_turns,
                     constraint_spec_contract=spec_contract,
+                    domain_instructions=domain_instructions,
                 )
                 if author_live:
                     fork_res = await session._call_agent_with_scratchpad(

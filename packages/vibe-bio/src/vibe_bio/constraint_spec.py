@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import keyword
@@ -19,10 +20,11 @@ from agentic_science_sandbox.sandbox import (
     get_verification_semaphore,
     validate_verification_ast,
 )
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .sandbox_plugin import run_bio_compute
 from .sandbox_profile import build_vibe_sandbox_profile
+from .schemas import BioFrozenCheck, CanonicalBioEntity
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VALID_SPEC_CATEGORIES: frozenset[str] = frozenset(get_args(SpecCheckCategory))
@@ -79,12 +81,19 @@ class VibeConstraintSpec(BaseModel):
     """Frozen Phase 0 biological contract against which candidate proposals are evaluated."""
 
     title: str = ""
+    ncbi_taxid: int | None = None
+    organism_name: str = ""
+    tissue_uberon_id: str = ""
+    cell_type_cl_id: str = ""
+    compartment: str = ""
+    canonical_entities: list[CanonicalBioEntity] = Field(default_factory=list)
     conventions: dict[str, str] = Field(default_factory=dict)
     target_quantity: str = ""
     target_variable: str = Field(default="RESULT_METRIC", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     expected_symbols: list[str] = Field(default_factory=list)
     symbol_assumptions: dict[str, str] = Field(default_factory=dict)
     checks: list[BioConstraintCheckSpec] = Field(default_factory=list)
+    frozen_checks: list[BioFrozenCheck] = Field(default_factory=list)
     frozen: bool = True
     approved_by_user: bool = False
     authored_by: str = ""
@@ -107,6 +116,13 @@ class VibeConstraintSpec(BaseModel):
             else "Frozen Biological Constraint Spec"
         )
         lines.append(header)
+        if self.organism_name or self.ncbi_taxid is not None:
+            org_parts: list[str] = []
+            if self.organism_name:
+                org_parts.append(self.organism_name)
+            if self.ncbi_taxid is not None:
+                org_parts.append(f"NCBI_Tax:{self.ncbi_taxid}")
+            lines.append("Organism Context: " + " ".join(org_parts))
         if self.target_quantity:
             lines.append(f"Target Observable: {self.target_quantity}")
         lines.append(
@@ -117,6 +133,10 @@ class VibeConstraintSpec(BaseModel):
             lines.append("Biological Conventions (organism, strain, latency program, accessions):")
             for key in sorted(self.conventions):
                 lines.append(f"  - {key}: {self.conventions[key]}")
+        if self.canonical_entities:
+            lines.append("Canonical Entities:")
+            for ent in self.canonical_entities[:12]:
+                lines.append(f"  - {ent.symbol_or_name} ({ent.registry}:{ent.accession})")
         if self.expected_symbols:
             lines.append("Expected Symbols / Parameters:")
             for sym in self.expected_symbols:
@@ -128,6 +148,11 @@ class VibeConstraintSpec(BaseModel):
                 req = "REQUIRED" if chk.required else "OPTIONAL"
                 desc = f" — {chk.description}" if chk.description else ""
                 lines.append(f"  - [{req}] {chk.name} ({chk.category}){desc}")
+        if self.frozen_checks:
+            lines.append("Frozen Biological Rules:")
+            for fchk in self.frozen_checks:
+                desc = f" — {fchk.description}" if fchk.description else ""
+                lines.append(f"  - [{fchk.severity}] {fchk.check_id} ({fchk.category}): {fchk.code_or_rule}{desc}")
         return "\n".join(lines)
 
 
@@ -198,12 +223,37 @@ def parse_bio_constraint_spec_payload(
     *,
     authored_by: str = "",
 ) -> VibeConstraintSpec | None:
-    """Parse and AST-validate an LLM-authored Phase 0 biological constraint spec JSON payload."""
+    """Parse and AST-validate an LLM-authored or BioConstraintSpec-formatted Phase 0 contract."""
     if not isinstance(raw, dict):
         return None
 
     title = str(raw.get("title") or "").strip()[:240]
-    target_quantity = str(raw.get("target_quantity") or "").strip()[:300]
+    target_quantity = str(raw.get("target_quantity") or raw.get("target_observable") or "").strip()[:300]
+    raw_target_var = str(raw.get("target_variable") or "RESULT_METRIC").strip()
+    target_variable = raw_target_var if _is_safe_identifier(raw_target_var) else "RESULT_METRIC"
+
+    raw_taxid = raw.get("ncbi_taxid")
+    ncbi_taxid: int | None = (
+        raw_taxid
+        if isinstance(raw_taxid, int) and not isinstance(raw_taxid, bool) and raw_taxid > 0
+        else None
+    )
+    organism_name = str(raw.get("organism_name") or "").strip()[:120]
+    tissue_uberon_id = str(raw.get("tissue_uberon_id") or "").strip()[:64]
+    cell_type_cl_id = str(raw.get("cell_type_cl_id") or "").strip()[:64]
+    compartment = str(raw.get("compartment") or "").strip()[:120]
+
+    canonical_entities: list[CanonicalBioEntity] = []
+    raw_entities = raw.get("canonical_entities")
+    if isinstance(raw_entities, list):
+        for item in raw_entities[:32]:
+            if isinstance(item, CanonicalBioEntity):
+                canonical_entities.append(item)
+            elif isinstance(item, dict):
+                try:
+                    canonical_entities.append(CanonicalBioEntity.model_validate(item))
+                except ValidationError:
+                    continue
 
     raw_conventions = raw.get("conventions")
     conventions: dict[str, str] = {}
@@ -213,6 +263,27 @@ def parse_bio_constraint_spec_payload(
             val = str(v).strip()[:400]
             if key and val:
                 conventions[key] = val
+
+    raw_bounds = raw.get("physiological_bounds")
+    if isinstance(raw_bounds, dict):
+        for k, v in raw_bounds.items():
+            if len(conventions) >= MAX_SPEC_CONVENTIONS:
+                break
+            key = str(k).strip()[:80]
+            val = str(v).strip()[:400]
+            if key and val and key not in conventions:
+                conventions[key] = val
+
+    if ncbi_taxid is not None and "ncbi_taxid" not in conventions and len(conventions) < MAX_SPEC_CONVENTIONS:
+        conventions["ncbi_taxid"] = f"NCBI_Tax:{ncbi_taxid}"
+    if organism_name and "organism" not in conventions and len(conventions) < MAX_SPEC_CONVENTIONS:
+        conventions["organism"] = organism_name
+    if tissue_uberon_id and "tissue_uberon_id" not in conventions and len(conventions) < MAX_SPEC_CONVENTIONS:
+        conventions["tissue_uberon_id"] = tissue_uberon_id
+    if cell_type_cl_id and "cell_type_cl_id" not in conventions and len(conventions) < MAX_SPEC_CONVENTIONS:
+        conventions["cell_type_cl_id"] = cell_type_cl_id
+    if compartment and "compartment" not in conventions and len(conventions) < MAX_SPEC_CONVENTIONS:
+        conventions["compartment"] = compartment
 
     raw_syms = raw.get("expected_symbols")
     expected_symbols: list[str] = []
@@ -258,17 +329,58 @@ def parse_bio_constraint_spec_payload(
                 )
             )
 
-    if not checks:
+    raw_frozen = raw.get("frozen_checks")
+    frozen_checks: list[BioFrozenCheck] = []
+    if isinstance(raw_frozen, list):
+        for item in raw_frozen[:MAX_SPEC_CHECKS]:
+            parsed_fc: BioFrozenCheck | None = None
+            if isinstance(item, BioFrozenCheck):
+                parsed_fc = item
+            elif isinstance(item, dict):
+                try:
+                    parsed_fc = BioFrozenCheck.model_validate(item)
+                except ValidationError:
+                    continue
+            if parsed_fc is None:
+                continue
+            frozen_checks.append(parsed_fc)
+            # Promote executable frozen checks containing an assertion into runnable `checks`.
+            rule_code = parsed_fc.code_or_rule.strip()
+            if rule_code and len(rule_code) <= MAX_SPEC_CHECK_CODE_CHARS and len(checks) < MAX_SPEC_CHECKS:
+                try:
+                    parsed_ast = ast.parse(rule_code, mode="exec")
+                    if any(isinstance(n, ast.Assert) for n in ast.walk(parsed_ast)):
+                        _validate_bio_code_ast(rule_code)
+                        checks.append(
+                            BioConstraintCheckSpec(
+                                name=parsed_fc.check_id,
+                                category="empirical_bound",
+                                description=parsed_fc.description[:400],
+                                sympy_code=rule_code,
+                                required=(parsed_fc.severity == "ERROR"),
+                            )
+                        )
+                except (SyntaxError, UnsafeVerificationCodeError):
+                    pass
+
+    if not checks and not frozen_checks:
         return None
 
     return VibeConstraintSpec(
         title=title,
+        ncbi_taxid=ncbi_taxid,
+        organism_name=organism_name,
+        tissue_uberon_id=tissue_uberon_id,
+        cell_type_cl_id=cell_type_cl_id,
+        compartment=compartment,
+        canonical_entities=canonical_entities,
         conventions=conventions,
         target_quantity=target_quantity,
-        target_variable="RESULT_METRIC",
+        target_variable=target_variable,
         expected_symbols=expected_symbols,
         symbol_assumptions=symbol_assumptions,
         checks=checks,
+        frozen_checks=frozen_checks,
         frozen=True,
         approved_by_user=False,
         authored_by=authored_by,
@@ -285,7 +397,7 @@ def validate_bio_constraint_spec(raw: dict[str, Any]) -> VibeConstraintSpec:
     )
     if parsed is None:
         raise ValueError(
-            "Constraint spec must contain at least one AST-safe executable check."
+            "Constraint spec must contain at least one AST-safe executable check or frozen biological check."
         )
     parsed.approved_by_user = bool(raw.get("approved_by_user", False))
     parsed.frozen = True
@@ -304,10 +416,9 @@ async def _extract_candidate_metric_isolated(
         f"{candidate_code.strip()}\n\n"
         "import json as _vibe_json\n"
         f"_vibe_val = {target_var}\n"
-        "if isinstance(_vibe_val, (int, float, bool)):\n"
-        "    _vibe_out = float(_vibe_val)\n"
-        "else:\n"
-        "    _vibe_out = float(_vibe_val)\n"
+        "if isinstance(_vibe_val, bool) or repr(_vibe_val) in ('True', 'False', 'np.True_', 'np.False_'):\n"
+        '    raise ValueError("RESULT_METRIC cannot be bool")\n'
+        "_vibe_out = float(_vibe_val)\n"
         f"print('{token}' + _vibe_json.dumps(_vibe_out))\n"
     )
     sem = get_verification_semaphore()

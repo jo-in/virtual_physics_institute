@@ -18,14 +18,15 @@ COPY packages/vci-chemistry/pyproject.toml /tmp/workspace/packages/vci-chemistry
 COPY packages/agentic-science-sandbox/pyproject.toml /tmp/workspace/packages/agentic-science-sandbox/pyproject.toml
 COPY packages/vibe-bio /tmp/workspace/packages/vibe-bio
 
-# Install locked sandbox scientific stack (numpy, scipy, sympy, mpmath) + vibe-bio + optional offline bio libs (no cobra/httpx).
+# Install locked sandbox scientific stack (numpy, scipy, sympy, mpmath) + vibe-bio + optional locked offline bio libs (no cobra/httpx).
 RUN (cd /tmp/workspace && uv export --frozen --no-default-groups --only-group sandbox --no-emit-workspace -o /tmp/sandbox-reqs.txt) && \
     uv pip install --python /app/.venv/bin/python --no-cache -r /tmp/sandbox-reqs.txt && \
     uv pip install --python /app/.venv/bin/python --no-deps --no-cache /tmp/workspace/packages/vibe-bio && \
     if [ "${INSTALL_WET_BIO_LIBS}" = "true" ]; then \
-      uv pip install --python /app/.venv/bin/python --no-cache "biopython>=1.84,<2.0" "rdkit>=2024.3.5"; \
+      (cd /tmp/workspace && uv export --frozen --no-default-groups --only-group vibe-sandbox --no-emit-workspace -o /tmp/vibe-sandbox-reqs.txt) && \
+      uv pip install --python /app/.venv/bin/python --no-cache -r /tmp/vibe-sandbox-reqs.txt; \
     fi && \
-    rm -rf /tmp/workspace /tmp/sandbox-reqs.txt /usr/local/bin/uv && \
+    rm -rf /tmp/workspace /tmp/sandbox-reqs.txt /tmp/vibe-sandbox-reqs.txt /usr/local/bin/uv && \
     chown -R 0:0 /app && chmod -R a+rX /app
 
 ENV ASC_SANDBOX_PLUGIN=vibe

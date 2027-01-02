@@ -207,17 +207,25 @@ def build_mcts_expansion_prompt(
     *,
     max_scratchpad_turns: int = 0,
     constraint_spec_contract: str = "",
+    domain_instructions: str = "",
 ) -> str:
     """Build user prompt for expanding a child MCTS checkpoint."""
     spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    domain_block = f"\n{domain_instructions}" if domain_instructions else ""
+    expand_line = (
+        "Expand a refined derivation/hypothesis resolving open critiques. "
+        if domain_instructions
+        else "Expand a refined physics derivation resolving open critiques. "
+    )
     return (
         f"Checkpointed Blackboard ({node_id}): {checkpoint_bb_json}\n"
         f"Parent Branch: {branch_label}\n"
-        "Expand a refined physics derivation resolving open critiques. "
+        f"{expand_line}"
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}\n"
         f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
+        f"{domain_block}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
@@ -230,9 +238,11 @@ def build_mcts_fork_prompt(
     *,
     max_scratchpad_turns: int = 0,
     constraint_spec_contract: str = "",
+    domain_instructions: str = "",
 ) -> str:
     """Build user prompt for manually forking an MCTS checkpoint."""
     spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    domain_block = f"\n{domain_instructions}" if domain_instructions else ""
     return (
         f"Restored Checkpoint ({parent_node_id}): {checkpoint_bb_json}\n"
         f"Fork Directive: {directive_note}\n"
@@ -240,6 +250,7 @@ def build_mcts_fork_prompt(
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}\n"
         f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
+        f"{domain_block}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
@@ -255,6 +266,7 @@ def build_beam_expansion_prompt(
     *,
     max_scratchpad_turns: int = 0,
     constraint_spec_contract: str = "",
+    domain_instructions: str = "",
 ) -> str:
     """Build user prompt for expanding a surviving branch in verifier-guided Beam Search."""
     siblings_note = (
@@ -263,15 +275,22 @@ def build_beam_expansion_prompt(
         else ""
     )
     spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    domain_block = f"\n{domain_instructions}" if domain_instructions else ""
+    refine_line = (
+        "Refine this derivation/hypothesis, resolve open critiques, and strengthen its executable verification. "
+        if domain_instructions
+        else "Refine this derivation, resolve open critiques, and strengthen its symbolic/formal proof. "
+    )
     return (
         f"Checkpointed Blackboard: {checkpoint_bb_json}\n"
         f"Beam Depth {depth} (width={beam_width}) — Expanding {parent_proposal_id}: {parent_title}\n"
         f"{siblings_note}"
-        "Refine this derivation, resolve open critiques, and strengthen its symbolic/formal proof. "
+        f"{refine_line}"
         "Return JSON: title, physical_regime, assumptions, core_ansatz_latex, steps, "
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}\n"
         f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
+        f"{domain_block}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )
@@ -286,14 +305,23 @@ def build_halving_refinement_prompt(
     *,
     max_scratchpad_turns: int = 0,
     constraint_spec_contract: str = "",
+    domain_instructions: str = "",
 ) -> str:
     """Build user prompt for an escalating-fidelity Sequential Halving refinement round."""
-    fidelity = (
-        "SymPy dimensional & asymptotic stress-test"
-        if round_number == 1
-        else "deep multi-prover (SymPy + Cadabra2 + Lean 4) formalization & critique resolution"
-    )
+    if domain_instructions:
+        fidelity = (
+            "quantitative & boundary stress-test"
+            if round_number == 1
+            else "deep domain verification & critique resolution"
+        )
+    else:
+        fidelity = (
+            "SymPy dimensional & asymptotic stress-test"
+            if round_number == 1
+            else "deep multi-prover (SymPy + Cadabra2 + Lean 4) formalization & critique resolution"
+        )
     spec_block = f"\n{constraint_spec_contract}" if constraint_spec_contract else ""
+    domain_block = f"\n{domain_instructions}" if domain_instructions else ""
     return (
         f"Checkpointed Blackboard: {checkpoint_bb_json}\n"
         f"Sequential Halving Round {round_number} (advancing top {survivors_target}) — "
@@ -304,6 +332,7 @@ def build_halving_refinement_prompt(
         "limiting_cases, falsifiable_prediction, sympy_code, cadabra_code, lean4_code.\n"
         f"{NO_FORMAT_INSTRUCTION}\n"
         f"{FIRST_PRINCIPLES_SCRIPT_INSTRUCTION}"
+        f"{domain_block}"
         f"{spec_block}"
         f"{scratchpad_instruction(max_scratchpad_turns)}"
     )

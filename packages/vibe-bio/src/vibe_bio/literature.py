@@ -439,6 +439,14 @@ def format_bio_literature_grounding(extractions: Sequence[Any], problem: str) ->
 
 _PUBMED_HOSTS = {"pubmed.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov"}
 _PUBMED_PATH_RE = re.compile(r"^/(?:pubmed/)?(\d{5,10})/?$")
+_EUROPEPMC_HOSTS = {"europepmc.org", "www.europepmc.org", "pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov"}
+_EUROPEPMC_PMC_RE = re.compile(r"^/(?:article/PMC|pmc/articles|articles)/(PMC\d{4,12})/?$", re.IGNORECASE)
+_EUROPEPMC_MED_RE = re.compile(r"^/article/MED/(\d{5,10})/?$", re.IGNORECASE)
+_BIORXIV_HOSTS = {"biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org"}
+_BIORXIV_PATH_RE = re.compile(
+    r"^/content/(10\.1101/[A-Za-z0-9._-]+?)(?:v\d+)?(?:\.(?:full|abstract|pdf|html))?/?$",
+    re.IGNORECASE,
+)
 
 
 def extract_pubmed_id(url: str) -> str | None:
@@ -448,6 +456,32 @@ def extract_pubmed_id(url: str) -> str | None:
     if host not in _PUBMED_HOSTS:
         return None
     m = _PUBMED_PATH_RE.match(parts.path)
+    return m.group(1) if m else None
+
+
+def extract_europepmc_id(url: str) -> str | None:
+    """Extract a PMCID (e.g. 'PMC1234567') or 'MED:<pmid>' from an Europe PMC / PMC URL."""
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host not in _EUROPEPMC_HOSTS:
+        return None
+    m_pmc = _EUROPEPMC_PMC_RE.match(parts.path)
+    if m_pmc:
+        return m_pmc.group(1).upper()
+    if host in {"europepmc.org", "www.europepmc.org"}:
+        m_med = _EUROPEPMC_MED_RE.match(parts.path)
+        if m_med:
+            return f"MED:{m_med.group(1)}"
+    return None
+
+
+def extract_biorxiv_doi(url: str) -> str | None:
+    """Extract a bioRxiv / medRxiv DOI (10.1101/...) from a preprint URL, or return None."""
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host not in _BIORXIV_HOSTS:
+        return None
+    m = _BIORXIV_PATH_RE.match(parts.path)
     return m.group(1) if m else None
 
 
@@ -475,8 +509,80 @@ async def resolve_from_pubmed(
     return papers[0].model_copy(update={"user_added": True})
 
 
+async def resolve_from_europepmc(
+    ident: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> LiteratureReference:
+    """Resolve an Europe PMC PMCID or MED:<pmid> while preserving PMCID for JATS XML extraction."""
+    del http_client
+    from agentic_science_core.paper_resolver import PaperResolutionError
+
+    clean = ident.strip()
+    is_pmc = clean.upper().startswith("PMC")
+    if is_pmc:
+        pmcid = clean.upper()
+        epmc_query = f"PMCID:{pmcid}"
+    elif clean.upper().startswith("MED:"):
+        pmid = clean.split(":", 1)[1].strip()
+        pmcid = ""
+        epmc_query = f"EXT_ID:{pmid} AND SRC:MED"
+    else:
+        raise PaperResolutionError(f"Invalid Europe PMC identifier: {ident!r}.")
+
+    gw = BioGatewayClient(allow_network=True)
+    url = (
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+        f"?query={quote(epmc_query, safe='')}&format=json&pageSize=1&resultType=core"
+    )
+    try:
+        data = await gw._fetch_json_bounded(url)
+    except Exception as exc:  # noqa: BLE001
+        raise PaperResolutionError(f"Could not fetch Europe PMC metadata for {clean}.") from exc
+    papers = _parse_europepmc_results(data, max_results=1)
+    if not papers:
+        raise PaperResolutionError(f"Europe PMC record {clean} was not found.")
+    paper = papers[0]
+    updates: dict[str, Any] = {"user_added": True}
+    if is_pmc:
+        # Always preserve PMCID in the reference URL & reference_id so JATS full-text XML extraction triggers.
+        updates["url"] = f"https://europepmc.org/article/PMC/{pmcid}"
+        updates["reference_id"] = pmcid
+        if not paper.arxiv_id.upper().startswith("PMC"):
+            updates["arxiv_id"] = pmcid
+    return paper.model_copy(update=updates)
+
+
+async def resolve_from_biorxiv(
+    doi: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> LiteratureReference:
+    """Resolve a bioRxiv / medRxiv DOI into a ``LiteratureReference`` via Europe PMC."""
+    del http_client
+    from agentic_science_core.paper_resolver import PaperResolutionError
+
+    clean_doi = doi.strip()
+    gw = BioGatewayClient(allow_network=True)
+    epmc_query = f'DOI:"{clean_doi}"'
+    url = (
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+        f"?query={quote(epmc_query, safe='')}&format=json&pageSize=1&resultType=core"
+    )
+    try:
+        data = await gw._fetch_json_bounded(url)
+    except Exception as exc:  # noqa: BLE001
+        raise PaperResolutionError(f"Could not fetch bioRxiv/medRxiv metadata for DOI:{clean_doi}.") from exc
+    papers = _parse_europepmc_results(data, max_results=1)
+    if not papers:
+        raise PaperResolutionError(f"bioRxiv/medRxiv preprint DOI:{clean_doi} was not found.")
+    return papers[0].model_copy(update={"user_added": True})
+
+
 def register_bio_url_resolvers() -> None:
-    """Register biomedical URL resolvers (PubMed) with ``agentic_science_core.paper_resolver``."""
+    """Register biomedical URL resolvers (PubMed, Europe PMC, bioRxiv/medRxiv) with core paper_resolver."""
     from agentic_science_core.paper_resolver import register_url_resolver
 
     register_url_resolver("pubmed", extract_pubmed_id, resolve_from_pubmed)
+    register_url_resolver("europepmc", extract_europepmc_id, resolve_from_europepmc)
+    register_url_resolver("biorxiv", extract_biorxiv_doi, resolve_from_biorxiv)

@@ -486,6 +486,82 @@ class VibeDomainPlugin:
                 return None
         return None
 
+    @staticmethod
+    def _infer_expected_taxid(
+        kwargs: Mapping[str, Any],
+        dp: Mapping[str, Any],
+        entities: list[CanonicalBioEntity],
+    ) -> int | None:
+        """Infer expected host NCBI TaxID from explicit kwargs, domain payload, spec, or entities."""
+        import re as _re
+
+        def _pos_int(val: Any) -> int | None:
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+            if isinstance(val, str) and val.strip().isdigit():
+                parsed = int(val.strip())
+                return parsed if parsed > 0 else None
+            return None
+
+        if "expected_taxid" in kwargs:
+            explicit = kwargs["expected_taxid"]
+            if explicit is None:
+                return None
+            parsed = _pos_int(explicit)
+            if parsed is not None:
+                return parsed
+
+        dp_tid = _pos_int(dp.get("expected_taxid"))
+        if dp_tid is not None:
+            return dp_tid
+
+        spec = kwargs.get("constraint_spec")
+        if spec is not None:
+            spec_tid = _pos_int(getattr(spec, "ncbi_taxid", None))
+            if spec_tid is not None:
+                return spec_tid
+            conventions = getattr(spec, "conventions", None)
+            if isinstance(conventions, Mapping):
+                for key, val in conventions.items():
+                    key_l = str(key).lower()
+                    val_s = str(val)
+                    m = _re.search(r"NCBI_Tax[:\s]+(\d+)", val_s, _re.IGNORECASE)
+                    if m:
+                        return int(m.group(1))
+                    if "taxid" in key_l or "ncbi_tax" in key_l:
+                        conv_tid = _pos_int(val_s)
+                        if conv_tid is not None:
+                            return conv_tid
+            spec_entities = getattr(spec, "canonical_entities", None)
+            if isinstance(spec_entities, (list, tuple)):
+                spec_host_tids: list[int] = []
+                for se in spec_entities:
+                    reg = str(getattr(se, "registry", "")).lower()
+                    etype = str(getattr(se, "entity_type", "")).lower()
+                    sname = str(getattr(se, "symbol_or_name", "")).lower()
+                    if reg == "ncbi_tax" and etype != "virus_strain" and "virus" not in sname and "phage" not in sname:
+                        tid = _pos_int(getattr(se, "accession", None))
+                        if tid is not None and tid not in spec_host_tids:
+                            spec_host_tids.append(tid)
+                if len(spec_host_tids) == 1:
+                    return spec_host_tids[0]
+
+        prop_host_tids: list[int] = []
+        for ent in entities:
+            sname = ent.symbol_or_name.lower()
+            if (
+                ent.registry.lower() == "ncbi_tax"
+                and ent.entity_type != "virus_strain"
+                and "virus" not in sname
+                and "phage" not in sname
+            ):
+                tid = _pos_int(ent.accession)
+                if tid is not None and tid not in prop_host_tids:
+                    prop_host_tids.append(tid)
+        if len(prop_host_tids) == 1:
+            return prop_host_tids[0]
+        return None
+
     async def verify_proposal(
         self,
         sympy_code: str,
@@ -523,7 +599,12 @@ class VibeDomainPlugin:
         has_explicit_plan = "validation_plan" in kwargs
         raw_plan = kwargs.get("validation_plan") if has_explicit_plan else dp.get("validation_plan")
         validation_plan = self._coerce_validation_plan(raw_plan)
-        require_plan = bool(kwargs.get("require_validation_plan", has_explicit_plan or raw_plan is not None))
+        require_plan = bool(
+            kwargs.get(
+                "require_validation_plan",
+                proposal is not None or has_explicit_plan or raw_plan is not None,
+            )
+        )
 
         effective_payload = kwargs.get("payload")
         if effective_payload is None:
@@ -532,10 +613,7 @@ class VibeDomainPlugin:
             else:
                 effective_payload = {"compute_code": sympy_code}
 
-        effective_taxid = kwargs.get("expected_taxid")
-        if effective_taxid is None:
-            raw_tid = dp.get("expected_taxid")
-            effective_taxid = int(raw_tid) if isinstance(raw_tid, int) else 9606
+        effective_taxid = self._infer_expected_taxid(kwargs, dp, entities)
 
         raw = await run_bio_verification_suite_async(
             sympy_code,

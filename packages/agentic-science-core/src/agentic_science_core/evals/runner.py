@@ -358,10 +358,25 @@ async def run_evaluation(
     domain_plugin: DomainPlugin | None = None,
     grader: GraderFn | None = None,
     verifier: Callable[..., Awaitable[Any]] | None = None,
+    strength_checker: Callable[..., Any] | None = None,
 ) -> EvalReport:
     """Execute all (case, arm) pairs sequentially and return a complete EvalReport."""
     runs: list[EvalRunResult] = []
     runs_by_arm: dict[str, list[EvalRunResult]] = {arm.name: [] for arm in arms}
+    effective_verifier = (
+        verifier
+        if verifier is not None
+        else (getattr(domain_plugin, "verify_proposal", None) if domain_plugin is not None else None)
+    )
+    effective_strength_checker = (
+        strength_checker
+        if strength_checker is not None
+        else (
+            getattr(domain_plugin, "apply_verification_strength", None)
+            if domain_plugin is not None
+            else None
+        )
+    )
 
     for arm in arms:
         for case in cases:
@@ -373,7 +388,8 @@ async def run_evaluation(
                     max_usd_budget=max_usd_budget,
                     timeout_seconds=timeout_seconds,
                     grader=grader,
-                    verifier=verifier,
+                    verifier=effective_verifier,
+                    strength_checker=effective_strength_checker,
                 )
             else:
                 result = await run_vpi_arm(
