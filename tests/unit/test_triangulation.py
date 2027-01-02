@@ -6,7 +6,8 @@ import pytest
 
 from backend.orchestrator import triangulation
 from backend.orchestrator.triangulation import (
-    _build_pair_agreement_script,
+    _build_candidate_extract_script,
+    _build_isolated_pair_comparison_script,
     _has_result_expr,
     _strip_assertions,
     assign_methodology_tracks,
@@ -112,45 +113,47 @@ def test_has_result_expr_and_strip_assertions() -> None:
 
 
 @pytest.mark.unit
-def test_build_pair_agreement_script_passes_ast_validation() -> None:
+def test_isolated_triangulation_scripts_pass_ast_validation() -> None:
     code_a = (
         "import sympy as sp\n"
         "g = sp.Symbol('g', positive=True)\n"
         "RESULT_EXPR = (g + 1)**2\n"
         "assert RESULT_EXPR.subs(g, 1) == 4\n"
     )
-    code_b = (
-        "import sympy as sp\n"
-        "g = sp.Symbol('g', real=True)\n"
-        "RESULT_EXPR = g**2 + 2*g + 1\n"
-        "assert RESULT_EXPR.subs(g, 0) == 1\n"
-    )
-    script = _build_pair_agreement_script(
-        code_a,
-        code_b,
+    marker = "__VPI_TRI_TEST__:"
+    extract_script = _build_candidate_extract_script(code_a, marker)
+    validate_verification_ast(extract_script, require_assertion=False)
+    assert marker in extract_script
+    assert "RESULT_EXPR cannot be bool" in extract_script
+    assert "ImmutableDenseMatrix" in extract_script
+
+    compare_script = _build_isolated_pair_comparison_script(
+        "srepr",
+        "Pow(Add(Symbol('g', positive=True), Integer(1)), Integer(2))",
+        "srepr",
+        "Add(Pow(Symbol('g', real=True), Integer(2)), Mul(Integer(2), Symbol('g', real=True)), Integer(1))",
         expected_symbols=["g"],
         symbol_assumptions={"g": "positive=True", "bad": "__import__('os')"},
         rel_tol=1e-4,
     )
     # Must pass AST validation WITH require_assertion=True
-    validate_verification_ast(script, require_assertion=True)
-    assert "def _run_a():" in script
-    assert "def _run_b():" in script
-    assert "TRIANGULATION_SYMBOLIC_MATCH" in script
-    assert "TRIANGULATION_NUMERIC_MATCH" in script
-    assert "TRIANGULATION_MAX_REL_ERR" in script
-    assert "eval(" not in script
-    assert "exec(" not in script
-    assert "sympify" not in script
-    assert ".format(" not in script
+    validate_verification_ast(compare_script, require_assertion=True)
+    assert "TRIANGULATION_SYMBOLIC_MATCH" in compare_script
+    assert "TRIANGULATION_NUMERIC_MATCH" in compare_script
+    assert "TRIANGULATION_MAX_REL_ERR" in compare_script
+    assert "eval(" not in compare_script
+    assert "exec(" not in compare_script
+    assert "sympify" not in compare_script
+    assert ".format(" not in compare_script
 
 
 @pytest.mark.unit
-def test_build_pair_agreement_script_rejects_unsafe_input() -> None:
-    safe_code = "import sympy as sp\nRESULT_EXPR = sp.Integer(1)\n"
+def test_build_candidate_extract_script_rejects_unsafe_input() -> None:
     unsafe_code = "import os\nRESULT_EXPR = 1\n"
     with pytest.raises(UnsafeVerificationCodeError):
-        _build_pair_agreement_script(safe_code, unsafe_code)
+        _build_candidate_extract_script(unsafe_code, "__M__:")
+    with pytest.raises(UnsafeVerificationCodeError):
+        _build_isolated_pair_comparison_script("srepr", "__import__('os')", "int", "1")
 
 
 @pytest.mark.unit
@@ -189,19 +192,40 @@ def test_check_pair_agreement_skips_when_result_expr_missing(monkeypatch: pytest
 def test_check_pair_agreement_parses_symbolic_numeric_and_discrepancy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import re
+
     prop_a = _make_proposal("p1", author_id="theorist", track="analytical_perturbative")
     prop_b = _make_proposal("p2", author_id="computational", track="direct_numerical")
+    marker_re = re.compile(r"'(__VPI_TRI_RES_[0-9a-f]+__:)'")
+
+    def _make_mock(compare_result: ProverCheckResult):
+        def _fake(script: str, timeout_seconds: float | None = None, require_assertion: bool = True) -> ProverCheckResult:
+            m = marker_re.search(script)
+            if m and not require_assertion:
+                return ProverCheckResult(
+                    prover="sympy",
+                    engine_used="mock",
+                    code=script,
+                    status="VERIFIED",
+                    stdout=f"{m.group(1)}srepr:Pow(Symbol('x'), Integer(2))\n",
+                    duration_ms=2.0,
+                )
+            return compare_result
+
+        return _fake
 
     monkeypatch.setattr(
         triangulation,
         "run_sympy_check",
-        lambda script, timeout_seconds=None, require_assertion=True: ProverCheckResult(
-            prover="sympy",
-            engine_used="mock",
-            code=script,
-            status="VERIFIED",
-            stdout="TRIANGULATION_SYMBOLIC_MATCH\nTRIANGULATION_MAX_REL_ERR=0.00000000e+00\n",
-            duration_ms=12.5,
+        _make_mock(
+            ProverCheckResult(
+                prover="sympy",
+                engine_used="mock",
+                code="",
+                status="VERIFIED",
+                stdout="TRIANGULATION_SYMBOLIC_MATCH\nTRIANGULATION_MAX_REL_ERR=0.00000000e+00\n",
+                duration_ms=8.5,
+            )
         ),
     )
     sym_res = check_pair_agreement(prop_a, prop_b)
@@ -213,13 +237,15 @@ def test_check_pair_agreement_parses_symbolic_numeric_and_discrepancy(
     monkeypatch.setattr(
         triangulation,
         "run_sympy_check",
-        lambda script, timeout_seconds=None, require_assertion=True: ProverCheckResult(
-            prover="sympy",
-            engine_used="mock",
-            code=script,
-            status="VERIFIED",
-            stdout="TRIANGULATION_MAX_REL_ERR=2.50000000e-06\nTRIANGULATION_NUMERIC_MATCH\n",
-            duration_ms=18.0,
+        _make_mock(
+            ProverCheckResult(
+                prover="sympy",
+                engine_used="mock",
+                code="",
+                status="VERIFIED",
+                stdout="TRIANGULATION_MAX_REL_ERR=2.50000000e-06\nTRIANGULATION_NUMERIC_MATCH\n",
+                duration_ms=14.0,
+            )
         ),
     )
     num_res = check_pair_agreement(prop_a, prop_b)
@@ -230,14 +256,16 @@ def test_check_pair_agreement_parses_symbolic_numeric_and_discrepancy(
     monkeypatch.setattr(
         triangulation,
         "run_sympy_check",
-        lambda script, timeout_seconds=None, require_assertion=True: ProverCheckResult(
-            prover="sympy",
-            engine_used="mock",
-            code=script,
-            status="FAILED",
-            stdout="TRIANGULATION_MAX_REL_ERR=4.20000000e-01\n",
-            stderr="AssertionError: Cross-method discrepancy: max_rel_error=0.42",
-            duration_ms=15.0,
+        _make_mock(
+            ProverCheckResult(
+                prover="sympy",
+                engine_used="mock",
+                code="",
+                status="FAILED",
+                stdout="TRIANGULATION_MAX_REL_ERR=4.20000000e-01\n",
+                stderr="AssertionError: Cross-method discrepancy: max_rel_error=0.42",
+                duration_ms=11.0,
+            )
         ),
     )
     fail_res = check_pair_agreement(prop_a, prop_b)

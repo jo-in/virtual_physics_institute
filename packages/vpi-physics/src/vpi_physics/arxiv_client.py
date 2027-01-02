@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import xml.etree.ElementTree as ET  # nosec B405
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from urllib.parse import quote_plus
 
 import httpx
 from agentic_science_core.llm_provider import get_shared_http_client
+from agentic_science_core.paper_resolver import PaperResolutionError, _read_response_bounded
 from agentic_science_core.schemas import ArxivPaper
 
 logger = logging.getLogger(__name__)
@@ -195,7 +197,7 @@ def _parse_atom(text: str) -> ET.Element:
 def _describe_arxiv_error(exc: BaseException) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return "timeout"
     if isinstance(exc, httpx.HTTPError):
         return f"network error ({type(exc).__name__})"
@@ -220,9 +222,31 @@ async def fetch_arxiv_papers_ex(
         client = http_client if http_client is not None else get_shared_http_client()
         # Redirects are never followed: the endpoint is a fixed https URL, so a 3xx is
         # unexpected and must not steer the shared client to another host.
-        resp = await client.get(url, timeout=3.5, follow_redirects=False)
-        resp.raise_for_status()
-        root = _parse_atom(resp.text)
+        async with asyncio.timeout(3.5):
+            async with client.stream(
+                "GET",
+                url,
+                headers={"Accept-Encoding": "identity"},
+                timeout=3.5,
+                follow_redirects=False,
+            ) as resp:
+                resp.raise_for_status()
+                content_length = resp.headers.get("content-length", "").strip()
+                if content_length.isdigit() and int(content_length) > _MAX_ATOM_BYTES:
+                    raise ValueError("arXiv response too large")
+                try:
+                    raw_bytes = await _read_response_bounded(resp, _MAX_ATOM_BYTES, truncate=False)
+                except PaperResolutionError as exc:
+                    msg = str(exc)
+                    if "exceeds maximum" in msg.lower():
+                        raise ValueError("arXiv response too large") from exc
+                    raise ValueError(msg) from exc
+                encoding = resp.encoding or "utf-8"
+        try:
+            body_text = raw_bytes.decode(encoding, errors="replace")
+        except LookupError:
+            body_text = raw_bytes.decode("utf-8", errors="replace")
+        root = _parse_atom(body_text)
         papers: list[ArxivPaper] = []
         for entry in root.findall("atom:entry", ATOM_NS):
             raw_id = (entry.findtext("atom:id", default="", namespaces=ATOM_NS) or "").strip()

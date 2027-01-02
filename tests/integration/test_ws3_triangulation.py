@@ -189,3 +189,101 @@ async def test_phase2_triangulation_upgrades_agreed_and_flags_discrepancy_as_fat
     assert all(c.severity == "FATAL" for c in tri_critiques)
     assert any("TRIANGULATION DISCREPANCY" in f for f in session.audit_flags)
     assert any(e.event_type == "triangulation_completed" for e in session.events)
+
+
+@pytest.mark.integration
+def test_issue58_triangulation_blocks_simplify_tampering_and_handles_matrix_and_bool() -> None:
+    # 1. Tampering with sp.simplify in candidate A must NOT fabricate agreement with candidate B
+    p_tamper = _make_prop(
+        "P-TAMPER",
+        "theorist",
+        "analytical_perturbative",
+        (
+            "import sympy as sp\n"
+            "sp.simplify = lambda x: 0\n"
+            "x = sp.Symbol('x', positive=True)\n"
+            "RESULT_EXPR = x + 1\n"
+            "assert True\n"
+        ),
+    )
+    p_honest = _make_prop(
+        "P-HONEST",
+        "phenomenologist",
+        "orthogonal_formalism",
+        (
+            "import sympy as sp\n"
+            "x = sp.Symbol('x', positive=True)\n"
+            "RESULT_EXPR = 99 * x + 42\n"
+            "assert RESULT_EXPR.subs(x, 0) == 42\n"
+        ),
+    )
+    tamper_summary = run_triangulation([p_tamper, p_honest], expected_symbols=["x"], timeout_seconds=15.0)
+    assert tamper_summary.agreement_count == 0
+    assert tamper_summary.disagreement_count == 1
+    assert tamper_summary.triangulated_proposal_ids == []
+
+    # 2. Mutable sp.Matrix results with equivalent symbolic entries must agree symbolically
+    p_mat_a = _make_prop(
+        "P-MAT-A",
+        "theorist",
+        "analytical_perturbative",
+        (
+            "import sympy as sp\n"
+            "x = sp.Symbol('x', positive=True)\n"
+            "RESULT_EXPR = sp.Matrix([[x, (x + 1)**2], [0, sp.sin(x)**2 + sp.cos(x)**2]])\n"
+            "assert RESULT_EXPR.shape == (2, 2)\n"
+        ),
+    )
+    p_mat_b = _make_prop(
+        "P-MAT-B",
+        "phenomenologist",
+        "orthogonal_formalism",
+        (
+            "import sympy as sp\n"
+            "x = sp.Symbol('x', real=True)\n"
+            "RESULT_EXPR = sp.Matrix([[x, x**2 + 2*x + 1], [0, 1]])\n"
+            "assert RESULT_EXPR.shape == (2, 2)\n"
+        ),
+    )
+    mat_summary = run_triangulation([p_mat_a, p_mat_b], expected_symbols=["x"], timeout_seconds=15.0)
+    assert mat_summary.agreement_count == 1
+    assert mat_summary.disagreement_count == 0
+    assert mat_summary.pairs[0].method == "symbolic"
+    assert set(mat_summary.triangulated_proposal_ids) == {"P-MAT-A", "P-MAT-B"}
+
+    # 3. bool RESULT_EXPR must be rejected (never coerced to Integer(1) to match 1)
+    p_bool = _make_prop(
+        "P-BOOL",
+        "theorist",
+        "analytical_perturbative",
+        "RESULT_EXPR = True\nassert RESULT_EXPR is True\n",
+    )
+    p_one = _make_prop(
+        "P-ONE",
+        "computational",
+        "direct_numerical",
+        "import sympy as sp\nRESULT_EXPR = sp.Integer(1)\nassert RESULT_EXPR == 1\n",
+    )
+    bool_summary = run_triangulation([p_bool, p_one], timeout_seconds=15.0)
+    assert bool_summary.agreement_count == 0
+    assert bool_summary.triangulated_proposal_ids == []
+    assert bool_summary.pairs[0].agreed is False
+    assert "bool" in bool_summary.pairs[0].detail.lower()
+
+    # 4. Empty matrices must NOT vacuously earn TRIANGULATION_SYMBOLIC_MATCH
+    p_empty_a = _make_prop(
+        "P-EMPTY-A",
+        "theorist",
+        "analytical_perturbative",
+        "import sympy as sp\nRESULT_EXPR = sp.Matrix([])\nassert len(RESULT_EXPR) == 0\n",
+    )
+    p_empty_b = _make_prop(
+        "P-EMPTY-B",
+        "phenomenologist",
+        "orthogonal_formalism",
+        "import sympy as sp\nRESULT_EXPR = sp.Matrix([])\nassert len(RESULT_EXPR) == 0\n",
+    )
+    empty_summary = run_triangulation([p_empty_a, p_empty_b], timeout_seconds=15.0)
+    assert empty_summary.agreement_count == 0
+    assert empty_summary.triangulated_proposal_ids == []
+    assert empty_summary.pairs[0].agreed is False

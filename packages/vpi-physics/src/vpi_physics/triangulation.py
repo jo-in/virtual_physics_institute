@@ -7,8 +7,9 @@ import asyncio
 import keyword
 import math
 import re
-import textwrap
+import secrets
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from agentic_science_core.schemas import (
@@ -24,6 +25,12 @@ from agentic_science_sandbox.sandbox import (
     validate_verification_ast,
 )
 
+from vpi_physics.evals.grader import (
+    _build_result_extract_epilogue,
+    _parse_extracted_result,
+    _reject_non_ascii_identifiers,
+    _validate_srepr_expr,
+)
 from vpi_physics.verifiers.suite import get_verification_semaphore
 from vpi_physics.verifiers.sympy_prover import run_sympy_check
 
@@ -183,46 +190,78 @@ def _strip_assertions(code: str) -> str:
     return ast.unparse(transformed)
 
 
-def _hoist_star_imports(code: str) -> tuple[list[str], str]:
-    """Hoist top-level `from ... import *` statements out of function-wrapped code."""
-    tree = ast.parse(code, mode="exec")
-    hoisted: list[str] = []
-    remaining_body: list[ast.stmt] = []
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom) and any(alias.name == "*" for alias in stmt.names):
-            hoisted.append(ast.unparse(stmt))
-        else:
-            remaining_body.append(stmt)
-    if not remaining_body:
-        return hoisted, "pass"
-    mod = ast.Module(body=remaining_body, type_ignores=[])
-    ast.fix_missing_locations(mod)
-    return hoisted, ast.unparse(mod)
+@dataclass(frozen=True)
+class _ExtractedCandidate:
+    """Result of Step-1 isolated `RESULT_EXPR` extraction for a single proposal."""
+
+    kind: str = ""
+    payload: str = ""
+    duration_ms: float = 0.0
+    error: str | None = None
 
 
-def _build_pair_agreement_script(
-    code_a: str,
-    code_b: str,
+def _build_candidate_extract_script(code: str, marker: str) -> str:
+    """Build Step-1 isolated candidate script that serializes `RESULT_EXPR` to stdout."""
+    _reject_non_ascii_identifiers(code)
+    validate_verification_ast(code, require_assertion=False)
+    stripped = _strip_assertions(code)
+    validate_verification_ast(stripped, require_assertion=False)
+    return stripped + _build_result_extract_epilogue(
+        "RESULT_EXPR",
+        marker,
+        header="VPI ISOLATED TRIANGULATION RESULT EXTRACTOR",
+    )
+
+
+def _build_isolated_binding(kind: str, payload: str, var_name: str) -> tuple[set[str], str]:
+    """Validate a serialized Step-1 payload and return `(sympy_names, assignment_line)`."""
+    if kind == "int":
+        val_int = int(payload)
+        return set(), f"{var_name} = _osp.Integer({val_int!r})"
+    if kind == "float":
+        val_float = float(payload)
+        if not math.isfinite(val_float):
+            raise UnsafeVerificationCodeError("Candidate RESULT_EXPR is not finite.")
+        return set(), f"{var_name} = _osp.Float({val_float!r})"
+    if kind == "complex":
+        val_complex = complex(payload)
+        if not (math.isfinite(val_complex.real) and math.isfinite(val_complex.imag)):
+            raise UnsafeVerificationCodeError("Candidate RESULT_EXPR is not finite.")
+        if val_complex.imag == 0.0:
+            return set(), f"{var_name} = _osp.Float({val_complex.real!r})"
+        return (
+            set(),
+            f"{var_name} = _osp.Float({val_complex.real!r}) + _osp.I * _osp.Float({val_complex.imag!r})",
+        )
+    if kind == "srepr":
+        names = _validate_srepr_expr(payload)
+        return names, f"{var_name} = {payload}"
+    raise UnsafeVerificationCodeError(f"Unsupported serialized RESULT_EXPR kind: {kind!r}")
+
+
+def _build_isolated_pair_comparison_script(
+    kind_a: str,
+    payload_a: str,
+    kind_b: str,
+    payload_b: str,
     *,
     expected_symbols: list[str] | None = None,
     symbol_assumptions: dict[str, str] | None = None,
     rel_tol: float = 1e-4,
 ) -> str:
-    """Build an AST-sandbox-safe SymPy/numeric script testing agreement between two `RESULT_EXPR` scripts."""
-    validate_verification_ast(code_a, require_assertion=False)
-    validate_verification_ast(code_b, require_assertion=False)
-
-    stripped_a = _strip_assertions(code_a)
-    stripped_b = _strip_assertions(code_b)
-
-    validate_verification_ast(stripped_a, require_assertion=False)
-    validate_verification_ast(stripped_b, require_assertion=False)
-
-    hoisted_a, body_a = _hoist_star_imports(stripped_a)
-    hoisted_b, body_b = _hoist_star_imports(stripped_b)
-
-    indented_a = textwrap.indent(body_a.strip() or "pass", "    ")
-    indented_b = textwrap.indent(body_b.strip() or "pass", "    ")
+    """Build Step-3 clean sandbox script comparing two validated serialized `RESULT_EXPR` values."""
+    names_a, bind_a = _build_isolated_binding(kind_a, payload_a, "_a")
+    names_b, bind_b = _build_isolated_binding(kind_b, payload_b, "_b")
+    all_names = names_a | names_b
+    top_level_names = sorted(n for n in all_names if n != "ExprCondPair")
+    import_lines: list[str] = [
+        "import sympy as _osp",
+        "import cmath as _ocmath",
+    ]
+    if top_level_names:
+        import_lines.append(f"from sympy import {', '.join(top_level_names)}")
+    if "ExprCondPair" in all_names:
+        import_lines.append("from sympy.functions.elementary.piecewise import ExprCondPair")
 
     assumptions_map = symbol_assumptions or {}
     declared_names: list[str] = []
@@ -245,47 +284,18 @@ def _build_pair_agreement_script(
 
     script = "\n".join(
         [
-            "import sympy as _osp",
-            "import cmath as _ocmath",
-            *hoisted_a,
+            *import_lines,
             "",
-            "def _run_a():",
-            indented_a,
-            "    return RESULT_EXPR",
+            bind_a,
+            bind_b,
             "",
-            "_ra = _run_a()",
+            "if isinstance(_a, _osp.MatrixBase):",
+            "    _a = _osp.ImmutableDenseMatrix(_a)",
+            "if isinstance(_b, _osp.MatrixBase):",
+            "    _b = _osp.ImmutableDenseMatrix(_b)",
             "",
-            *hoisted_b,
-            "",
-            "def _run_b():",
-            indented_b,
-            "    return RESULT_EXPR",
-            "",
-            "_rb = _run_b()",
-            "",
-            "def _normalize_scalar(_val):",
-            "    if isinstance(_val, _osp.Basic):",
-            "        return _val",
-            "    if isinstance(_val, bool):",
-            "        return _osp.Integer(int(_val))",
-            "    if isinstance(_val, int):",
-            "        return _osp.Integer(_val)",
-            "    if isinstance(_val, float):",
-            "        return _osp.Float(_val)",
-            "    if isinstance(_val, complex):",
-            "        if _val.imag == 0.0:",
-            "            return _osp.Float(_val.real)",
-            "        return _osp.Float(_val.real) + _osp.I * _osp.Float(_val.imag)",
-            "    try:",
-            "        _c = complex(_val)",
-            "        if _c.imag == 0.0:",
-            "            return _osp.Float(_c.real)",
-            "        return _osp.Float(_c.real) + _osp.I * _osp.Float(_c.imag)",
-            "    except (TypeError, ValueError):",
-            "        return _val",
-            "",
-            "_a = _normalize_scalar(_ra)",
-            "_b = _normalize_scalar(_rb)",
+            "_is_mat_a = isinstance(_a, _osp.MatrixBase)",
+            "_is_mat_b = isinstance(_b, _osp.MatrixBase)",
             "",
             shared_syms_block,
             "_free_a = {_s.name for _s in _a.free_symbols} if isinstance(_a, _osp.Basic) else set()",
@@ -303,11 +313,16 @@ def _build_pair_agreement_script(
             "_agreed = False",
             "_max_err = float('inf')",
             f"_rel_tol = {tol_val!r}",
+            "_compatible = (_is_mat_a == _is_mat_b) and ((not _is_mat_a) or (_a.shape == _b.shape and len(_a) > 0))",
             "",
-            "if isinstance(_a, _osp.Basic) and isinstance(_b, _osp.Basic):",
+            "if _compatible and isinstance(_a, _osp.Basic) and isinstance(_b, _osp.Basic):",
             "    try:",
             "        _sym_diff = _osp.simplify(_a - _b)",
-            "        if _sym_diff == 0:",
+            "        if _is_mat_a:",
+            "            _is_zero = bool(_sym_diff.is_zero_matrix) or all(_osp.simplify(_e) == 0 for _e in _sym_diff)",
+            "        else:",
+            "            _is_zero = bool(_sym_diff == 0)",
+            "        if _is_zero:",
             "            _agreed = True",
             "            _max_err = 0.0",
             "            print('TRIANGULATION_SYMBOLIC_MATCH')",
@@ -315,19 +330,41 @@ def _build_pair_agreement_script(
             "    except (TypeError, ValueError, ZeroDivisionError, ArithmeticError, NotImplementedError):",
             "        _agreed = False",
             "",
-            "if not _agreed:",
+            "if not _agreed and _compatible:",
+            "    _pairs = list(zip(_a, _b)) if _is_mat_a else [(_a, _b)]",
             "    _test_points = (1.17, 2.31, 3.73)",
             "    _errs = []",
-            "    _eval_ok = True",
-            "    if _all_free_names:",
+            "    _eval_ok = bool(_pairs)",
+            "    if _eval_ok and _all_free_names:",
             "        for _pt in _test_points:",
             "            _subs = {",
             "                _shared_syms[_nm]: (_pt + 0.13 * _idx)",
             "                for _idx, _nm in enumerate(_all_free_names)",
             "            }",
+            "            for _ea, _eb in _pairs:",
+            "                try:",
+            "                    _va = complex(_ea.subs(_subs).evalf()) if isinstance(_ea, _osp.Basic) else complex(_ea)",
+            "                    _vb = complex(_eb.subs(_subs).evalf()) if isinstance(_eb, _osp.Basic) else complex(_eb)",
+            "                except (TypeError, ValueError, ZeroDivisionError, OverflowError, ArithmeticError, NotImplementedError):",
+            "                    _eval_ok = False",
+            "                    break",
+            "                if (",
+            "                    _ocmath.isnan(_va)",
+            "                    or _ocmath.isinf(_va)",
+            "                    or _ocmath.isnan(_vb)",
+            "                    or _ocmath.isinf(_vb)",
+            "                ):",
+            "                    _eval_ok = False",
+            "                    break",
+            "                _denom = max(abs(_va), abs(_vb), 1e-12)",
+            "                _errs.append(abs(_va - _vb) / _denom)",
+            "            if not _eval_ok:",
+            "                break",
+            "    elif _eval_ok:",
+            "        for _ea, _eb in _pairs:",
             "            try:",
-            "                _va = complex(_a.subs(_subs).evalf()) if isinstance(_a, _osp.Basic) else complex(_a)",
-            "                _vb = complex(_b.subs(_subs).evalf()) if isinstance(_b, _osp.Basic) else complex(_b)",
+            "                _va = complex(_ea.evalf()) if isinstance(_ea, _osp.Basic) else complex(_ea)",
+            "                _vb = complex(_eb.evalf()) if isinstance(_eb, _osp.Basic) else complex(_eb)",
             "            except (TypeError, ValueError, ZeroDivisionError, OverflowError, ArithmeticError, NotImplementedError):",
             "                _eval_ok = False",
             "                break",
@@ -341,25 +378,6 @@ def _build_pair_agreement_script(
             "                break",
             "            _denom = max(abs(_va), abs(_vb), 1e-12)",
             "            _errs.append(abs(_va - _vb) / _denom)",
-            "    else:",
-            "        try:",
-            "            _va = complex(_a.evalf()) if isinstance(_a, _osp.Basic) else complex(_a)",
-            "            _vb = complex(_b.evalf()) if isinstance(_b, _osp.Basic) else complex(_b)",
-            "        except (TypeError, ValueError, ZeroDivisionError, OverflowError, ArithmeticError, NotImplementedError):",
-            "            _eval_ok = False",
-            "            _va = complex(0.0)",
-            "            _vb = complex(0.0)",
-            "        if _eval_ok:",
-            "            if (",
-            "                _ocmath.isnan(_va)",
-            "                or _ocmath.isinf(_va)",
-            "                or _ocmath.isnan(_vb)",
-            "                or _ocmath.isinf(_vb)",
-            "            ):",
-            "                _eval_ok = False",
-            "            else:",
-            "                _denom = max(abs(_va), abs(_vb), 1e-12)",
-            "                _errs.append(abs(_va - _vb) / _denom)",
             "    if _eval_ok and _errs:",
             "        _max_err = max(_errs)",
             "        _agreed = _max_err <= _rel_tol",
@@ -369,11 +387,62 @@ def _build_pair_agreement_script(
             "    print(f'TRIANGULATION_MAX_REL_ERR={_max_err:.8e}')",
             "    if _agreed:",
             "        print('TRIANGULATION_NUMERIC_MATCH')",
+            "elif not _agreed:",
+            "    print(f'TRIANGULATION_MAX_REL_ERR={_max_err:.8e}')",
             "",
             "assert _agreed, f'Cross-method discrepancy: max_rel_error={_max_err}'",
         ]
     )
     return script
+
+
+def _extract_candidate_result(
+    code: str,
+    *,
+    proposal_id: str,
+    timeout_seconds: float | None = None,
+) -> _ExtractedCandidate:
+    """Execute a single candidate script in isolation and parse its serialized `RESULT_EXPR`."""
+    marker = f"__VPI_TRI_RES_{secrets.token_hex(8)}__:"
+    try:
+        extract_script = _build_candidate_extract_script(code, marker)
+    except (UnsafeVerificationCodeError, SyntaxError) as exc:
+        return _ExtractedCandidate(error=f"AST validation failed for {proposal_id}: {exc}")
+
+    extract_res = run_sympy_check(
+        extract_script,
+        timeout_seconds=timeout_seconds,
+        require_assertion=False,
+    )
+    if extract_res.status == "UNAVAILABLE":
+        return _ExtractedCandidate(
+            duration_ms=extract_res.duration_ms,
+            error=(
+                extract_res.stderr.strip()
+                or extract_res.stdout.strip()
+                or "Verifier sandbox unavailable during candidate extraction."
+            )[:500],
+        )
+    if extract_res.status not in ("VERIFIED", "WARNING"):
+        detail = (
+            extract_res.stderr.strip()
+            or extract_res.stdout.strip()
+            or f"Candidate extraction failed with status {extract_res.status}."
+        )[:500]
+        return _ExtractedCandidate(
+            duration_ms=extract_res.duration_ms,
+            error=f"Proposal {proposal_id} RESULT_EXPR extraction failed: {detail}",
+        )
+
+    try:
+        kind, payload = _parse_extracted_result(extract_res.stdout, marker)
+    except ValueError as exc:
+        return _ExtractedCandidate(
+            duration_ms=extract_res.duration_ms,
+            error=f"Proposal {proposal_id} invalid extracted RESULT_EXPR: {exc}",
+        )
+
+    return _ExtractedCandidate(kind=kind, payload=payload, duration_ms=extract_res.duration_ms)
 
 
 def _parse_max_rel_error(text: str) -> float | None:
@@ -396,6 +465,7 @@ def check_pair_agreement(
     symbol_assumptions: dict[str, str] | None = None,
     rel_tol: float = 1e-4,
     timeout_seconds: float | None = None,
+    _extract_cache: dict[str, _ExtractedCandidate] | None = None,
 ) -> TriangulationPairResult:
     """Check whether two proposals' `RESULT_EXPR` expressions agree symbolically or numerically."""
     code_a = prop_a.verification.code or ""
@@ -427,15 +497,20 @@ def check_pair_agreement(
             duration_ms=0.0,
         )
 
-    try:
-        script = _build_pair_agreement_script(
-            code_a,
-            code_b,
-            expected_symbols=expected_symbols,
-            symbol_assumptions=symbol_assumptions,
-            rel_tol=rel_tol,
+    def _get_or_extract(proposal_id: str, code: str) -> tuple[_ExtractedCandidate, float]:
+        if _extract_cache is not None and proposal_id in _extract_cache:
+            return _extract_cache[proposal_id], 0.0
+        extracted = _extract_candidate_result(
+            code,
+            proposal_id=proposal_id,
+            timeout_seconds=timeout_seconds,
         )
-    except UnsafeVerificationCodeError as exc:
+        if _extract_cache is not None:
+            _extract_cache[proposal_id] = extracted
+        return extracted, extracted.duration_ms
+
+    ext_a, dur_a = _get_or_extract(prop_a.proposal_id, code_a)
+    if ext_a.error is not None:
         return TriangulationPairResult(
             proposal_a_id=prop_a.proposal_id,
             proposal_b_id=prop_b.proposal_id,
@@ -444,8 +519,45 @@ def check_pair_agreement(
             method="skipped",
             agreed=False,
             max_rel_error=None,
-            detail=f"AST validation failed: {exc}",
-            duration_ms=0.0,
+            detail=ext_a.error[:500],
+            duration_ms=dur_a,
+        )
+
+    ext_b, dur_b = _get_or_extract(prop_b.proposal_id, code_b)
+    if ext_b.error is not None:
+        return TriangulationPairResult(
+            proposal_a_id=prop_a.proposal_id,
+            proposal_b_id=prop_b.proposal_id,
+            track_a=prop_a.methodology_track,
+            track_b=prop_b.methodology_track,
+            method="skipped",
+            agreed=False,
+            max_rel_error=None,
+            detail=ext_b.error[:500],
+            duration_ms=dur_a + dur_b,
+        )
+
+    try:
+        script = _build_isolated_pair_comparison_script(
+            ext_a.kind,
+            ext_a.payload,
+            ext_b.kind,
+            ext_b.payload,
+            expected_symbols=expected_symbols,
+            symbol_assumptions=symbol_assumptions,
+            rel_tol=rel_tol,
+        )
+    except (ValueError, UnsafeVerificationCodeError) as exc:
+        return TriangulationPairResult(
+            proposal_a_id=prop_a.proposal_id,
+            proposal_b_id=prop_b.proposal_id,
+            track_a=prop_a.methodology_track,
+            track_b=prop_b.methodology_track,
+            method="skipped",
+            agreed=False,
+            max_rel_error=None,
+            detail=f"Extracted RESULT_EXPR validation failed: {exc}"[:500],
+            duration_ms=dur_a + dur_b,
         )
 
     prover_res = run_sympy_check(
@@ -453,6 +565,7 @@ def check_pair_agreement(
         timeout_seconds=timeout_seconds,
         require_assertion=True,
     )
+    total_duration_ms = dur_a + dur_b + prover_res.duration_ms
     stdout = prover_res.stdout or ""
     stderr = prover_res.stderr or ""
     max_rel_error = _parse_max_rel_error(stdout)
@@ -469,7 +582,7 @@ def check_pair_agreement(
             agreed=True,
             max_rel_error=0.0 if max_rel_error is None else max_rel_error,
             detail="Exact symbolic match via SymPy simplification.",
-            duration_ms=prover_res.duration_ms,
+            duration_ms=total_duration_ms,
         )
 
     if prover_res.status == "VERIFIED" and "TRIANGULATION_NUMERIC_MATCH" in stdout:
@@ -486,7 +599,7 @@ def check_pair_agreement(
                 if max_rel_error is not None
                 else "Numerical agreement within tolerance."
             ),
-            duration_ms=prover_res.duration_ms,
+            duration_ms=total_duration_ms,
         )
 
     if prover_res.status == "UNAVAILABLE":
@@ -499,7 +612,7 @@ def check_pair_agreement(
             agreed=False,
             max_rel_error=max_rel_error,
             detail=(stderr or stdout or "Verifier sandbox unavailable.")[:500],
-            duration_ms=prover_res.duration_ms,
+            duration_ms=total_duration_ms,
         )
 
     detail = (
@@ -516,7 +629,7 @@ def check_pair_agreement(
         agreed=False,
         max_rel_error=max_rel_error,
         detail=detail,
-        duration_ms=prover_res.duration_ms,
+        duration_ms=total_duration_ms,
     )
 
 
@@ -570,6 +683,7 @@ def run_triangulation(
     triangulated_seen: set[str] = set()
     discrepancy_pairs: list[TriangulationPairResult] = []
 
+    extract_cache: dict[str, _ExtractedCandidate] = {}
     for prop_a, prop_b in candidate_pairs:
         res = check_pair_agreement(
             prop_a,
@@ -578,6 +692,7 @@ def run_triangulation(
             symbol_assumptions=symbol_assumptions,
             rel_tol=rel_tol,
             timeout_seconds=timeout_seconds,
+            _extract_cache=extract_cache,
         )
         pairs.append(res)
         if res.agreed:

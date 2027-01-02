@@ -21,6 +21,7 @@ from agentic_science_sandbox.sandbox import (
 from pydantic import BaseModel, Field, field_validator
 
 from vpi_physics.evals.grader import (
+    _build_result_extract_epilogue,
     _parse_extracted_result,
     _reject_non_ascii_identifiers,
     _validate_srepr_expr,
@@ -451,33 +452,12 @@ def _fail_all_checks(spec: PhysicsConstraintSpec, detail: str) -> SpecEvaluation
 
 def _build_spec_extract_script(stripped_code: str, target_variable: str, marker: str) -> str:
     """Build Step-1 isolated candidate script that serializes `target_variable` to stdout."""
-    marker_lit = repr(marker)
-    epilogue = (
-        "\n\n# --- VPI ISOLATED SPEC RESULT EXTRACTOR ---\n"
-        "import sympy as _vpi_ext_sp\n"
-        f"_vpi_ext_res = {target_variable}\n"
-        "if isinstance(_vpi_ext_res, bool):\n"
-        '    raise ValueError("Target variable cannot be bool")\n'
-        "elif isinstance(_vpi_ext_res, int):\n"
-        f"    print('\\n' + {marker_lit} + 'int:' + repr(int(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, float):\n"
-        f"    print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, complex):\n"
-        f"    print('\\n' + {marker_lit} + 'complex:' + repr(complex(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
-        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
-        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.MatrixBase):\n"
-        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_sp.ImmutableDenseMatrix(_vpi_ext_res)))\n"
-        "else:\n"
-        "    if repr(_vpi_ext_res) in ('True', 'False', 'np.True_', 'np.False_'):\n"
-        '        raise ValueError("Target variable cannot be bool")\n'
-        "    _vpi_ext_c = complex(_vpi_ext_res)\n"
-        "    if _vpi_ext_c.imag == 0.0:\n"
-        f"        print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_c.real)))\n"
-        "    else:\n"
-        f"        print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_c))\n"
+    return stripped_code + _build_result_extract_epilogue(
+        target_variable,
+        marker,
+        header="VPI ISOLATED SPEC RESULT EXTRACTOR",
+        label="Target variable",
     )
-    return stripped_code + epilogue
 
 
 def _build_isolated_target_binding(kind: str, payload: str, target_variable: str) -> str:

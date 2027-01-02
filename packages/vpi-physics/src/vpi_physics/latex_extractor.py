@@ -557,6 +557,22 @@ async def _safe_fetch_bytes(
     raise LatexExtractionError("Too many redirects while fetching arXiv source.")
 
 
+_ARXIV_ID_RE = re.compile(
+    r"^(?:\d{4}\.\d{4,5}|[a-z]+(?:-[a-z]+)*(?:\.[A-Za-z]+(?:-[A-Za-z]+)*)?/\d{7})(?:v\d+)?$",
+    re.ASCII,
+)
+
+
+def _validate_arxiv_id(arxiv_id: str) -> str:
+    """Validate and return a normalized modern or legacy arXiv identifier."""
+    cleaned_id = (arxiv_id or "").strip()
+    if not cleaned_id:
+        raise LatexExtractionError("arXiv ID is required.")
+    if ".." in cleaned_id or not _ARXIV_ID_RE.fullmatch(cleaned_id):
+        raise LatexExtractionError(f"Invalid arXiv ID format: {cleaned_id!r}.")
+    return cleaned_id
+
+
 async def fetch_and_extract_arxiv_source(
     arxiv_id: str,
     *,
@@ -565,9 +581,7 @@ async def fetch_and_extract_arxiv_source(
     timeout: float = 12.0,
 ) -> PaperExtraction:
     """Fetch an arXiv e-print source archive and extract equations, conventions, and tables."""
-    cleaned_id = (arxiv_id or "").strip()
-    if not cleaned_id:
-        raise LatexExtractionError("arXiv ID is required.")
+    cleaned_id = _validate_arxiv_id(arxiv_id)
     url = f"https://arxiv.org/e-print/{quote(cleaned_id, safe='/')}"
     raw = await _safe_fetch_bytes(
         url,

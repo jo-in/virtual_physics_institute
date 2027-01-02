@@ -212,38 +212,53 @@ def build_oracle_script(candidate_sympy_code: str, oracle_sympy_code: str) -> st
     )
 
 
-def build_candidate_extract_script(candidate_sympy_code: str, marker: str) -> str:
-    """Build Step-1 isolated candidate script that serializes `RESULT_EXPR` to a tagged stdout line."""
-    validate_verification_ast(candidate_sympy_code, require_assertion=False)
-    stripped = strip_assertions(candidate_sympy_code)
-    validate_verification_ast(stripped, require_assertion=False)
+def _build_result_extract_epilogue(
+    target_variable: str,
+    marker: str,
+    *,
+    header: str = "VPI ISOLATED RESULT EXTRACTOR",
+    label: str | None = None,
+) -> str:
+    """Build the shared Step-1 isolated result serialization epilogue for SymPy scripts.
+
+    Checks ``MatrixBase`` before ``Basic`` so every SymPy matrix subclass (including
+    ``ImmutableSparseMatrix``) normalizes to ``ImmutableDenseMatrix`` for ``srepr`` validation.
+    """
     marker_lit = repr(marker)
-    epilogue = (
-        "\n\n# --- VPI ISOLATED RESULT EXTRACTOR ---\n"
+    err_label = label or target_variable
+    return (
+        f"\n\n# --- {header} ---\n"
         "import sympy as _vpi_ext_sp\n"
-        "_vpi_ext_res = RESULT_EXPR\n"
+        f"_vpi_ext_res = {target_variable}\n"
         "if isinstance(_vpi_ext_res, bool):\n"
-        '    raise ValueError("RESULT_EXPR cannot be bool")\n'
+        f'    raise ValueError("{err_label} cannot be bool")\n'
         "elif isinstance(_vpi_ext_res, int):\n"
         f"    print('\\n' + {marker_lit} + 'int:' + repr(int(_vpi_ext_res)))\n"
         "elif isinstance(_vpi_ext_res, float):\n"
         f"    print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_res)))\n"
         "elif isinstance(_vpi_ext_res, complex):\n"
         f"    print('\\n' + {marker_lit} + 'complex:' + repr(complex(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
-        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
         "elif isinstance(_vpi_ext_res, _vpi_ext_sp.MatrixBase):\n"
         f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_sp.ImmutableDenseMatrix(_vpi_ext_res)))\n"
+        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
+        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
         "else:\n"
         "    if repr(_vpi_ext_res) in ('True', 'False', 'np.True_', 'np.False_'):\n"
-        '        raise ValueError("RESULT_EXPR cannot be bool")\n'
+        f'        raise ValueError("{err_label} cannot be bool")\n'
         "    _vpi_ext_c = complex(_vpi_ext_res)\n"
         "    if _vpi_ext_c.imag == 0.0:\n"
         f"        print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_c.real)))\n"
         "    else:\n"
         f"        print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_c))\n"
     )
-    return stripped + epilogue
+
+
+def build_candidate_extract_script(candidate_sympy_code: str, marker: str) -> str:
+    """Build Step-1 isolated candidate script that serializes `RESULT_EXPR` to a tagged stdout line."""
+    validate_verification_ast(candidate_sympy_code, require_assertion=False)
+    stripped = strip_assertions(candidate_sympy_code)
+    validate_verification_ast(stripped, require_assertion=False)
+    return stripped + _build_result_extract_epilogue("RESULT_EXPR", marker)
 
 
 def _validate_srepr_expr(srepr_text: str) -> set[str]:
