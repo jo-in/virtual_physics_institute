@@ -27,7 +27,7 @@ from backend.orchestrator.constraint_spec import (
     PhysicsConstraintSpec,
     evaluate_proposal_against_spec,
 )
-from backend.orchestrator.triangulation import _build_pair_agreement_script
+from backend.orchestrator.triangulation import _build_candidate_extract_script
 from backend.persistence import (
     _FALLBACK_MCTS_INTRINSIC_VALUE_DDL,
     MIGRATIONS_DIR,
@@ -281,10 +281,9 @@ def test_p1_29_migration_016_and_db_invariants(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_p1_32_triangulation_hoists_star_imports() -> None:
+def test_p1_32_triangulation_supports_star_imports_in_isolated_extract() -> None:
     code_a = "from sympy import *\nx = Symbol('x', positive=True)\nRESULT_EXPR = x**2\nassert RESULT_EXPR.subs(x, 2) == 4"
-    code_b = "from sympy import *\nx = Symbol('x', positive=True)\nRESULT_EXPR = x * x\nassert RESULT_EXPR.subs(x, 2) == 4"
-    script = _build_pair_agreement_script(code_a, code_b)
+    script = _build_candidate_extract_script(code_a, "__VPI_TRI_STAR__:")
     # Must parse without SyntaxError ("import * only allowed at module level")
     tree = ast.parse(script, mode="exec")
     assert any(isinstance(stmt, ast.ImportFrom) for stmt in tree.body)

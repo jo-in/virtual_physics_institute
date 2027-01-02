@@ -762,15 +762,21 @@ def test_pr7_followup_5_approve_spec_respects_failed_report_final_verification()
 
 
 @pytest.mark.unit
-def test_pr7_followup_6_triangulation_runs_a_before_hoisting_b() -> None:
-    from backend.orchestrator.triangulation import _build_pair_agreement_script
+def test_pr7_followup_6_triangulation_isolates_candidate_star_imports() -> None:
+    from backend.orchestrator.triangulation import _build_candidate_extract_script
 
-    script = _build_pair_agreement_script(
+    script_a = _build_candidate_extract_script(
         "from sympy import *\nRESULT_EXPR = sin(Symbol('x'))",
-        "from math import *\nRESULT_EXPR = sin(1.0)",
+        "__MA__:",
     )
-    assert script.index("_ra = _run_a()") < script.index("from math import *")
-    assert script.index("from math import *") < script.index("_rb = _run_b()")
+    script_b = _build_candidate_extract_script(
+        "from math import *\nRESULT_EXPR = sin(1.0)",
+        "__MB__:",
+    )
+    assert "from sympy import *" in script_a
+    assert "from math import *" not in script_a
+    assert "from math import *" in script_b
+    assert "from sympy import *" not in script_b
 
 
 @pytest.mark.unit

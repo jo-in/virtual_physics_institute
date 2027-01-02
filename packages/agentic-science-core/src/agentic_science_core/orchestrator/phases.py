@@ -2739,6 +2739,15 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
         node.author_id = aid
         node.latex = str(prove_res.data.get("latex") or node.latex)
         node.sympy_code = str(prove_res.data.get("sympy_code") or "")
+        session.evaluate_safety_gate(
+            "formalize_and_verify",
+            {
+                "generation": session.generation,
+                "lemma_id": lid,
+                "sympy_code": node.sympy_code,
+                "latex": node.latex,
+            },
+        )
         await verify_node_fn(
             graph, lid, timeout_seconds=session.verification_timeout_seconds
         )
@@ -2775,6 +2784,16 @@ async def _run_phase1_lemma_dag(session: DeliberationSession) -> Proposal | None
                 node.latex = str(rep_res.data["latex"])
             if rep_res.data.get("sympy_code"):
                 node.sympy_code = str(rep_res.data["sympy_code"])
+            session.evaluate_safety_gate(
+                "formalize_and_verify",
+                {
+                    "generation": session.generation,
+                    "lemma_id": lid,
+                    "retry": retry,
+                    "sympy_code": node.sympy_code,
+                    "latex": node.latex,
+                },
+            )
             await verify_node_fn(
                 graph, lid, timeout_seconds=session.verification_timeout_seconds
             )
