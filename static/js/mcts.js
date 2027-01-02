@@ -28,24 +28,33 @@ export function renderMctsPreview() {
   `;
 }
 
+const DEFAULT_FORK_PARENT_HTML = '<option value="root">Parent: root</option>';
+const DEFAULT_MCTS_EMPTY_HTML =
+  '<div class="empty-state"><h3>MCTS Derivation Tree Standing By</h3>' +
+  "<p>Nodes appear as proposals are formalized, verified, and expanded via UCT rollouts.</p></div>";
+
 export function renderMctsTree() {
   const tree = state.mctsTree || { nodes: [], best_node_id: null };
   const nodes = tree.nodes || [];
 
   const parentSel = document.getElementById("fork-parent-select");
-  if (parentSel && nodes.length) {
-    const prev = parentSel.value;
-    parentSel.innerHTML = nodes
-      .filter((n) => !n.pruned)
-      .map(
-        (n) =>
-          `<option value="${escapeHtml(n.node_id)}">${escapeHtml(n.node_id)} (d=${n.depth}, Q=${n.mean_value.toFixed(
-            2
-          )})</option>`
-      )
-      .join("");
-    if ([...parentSel.options].some((o) => o.value === prev)) {
-      parentSel.value = prev;
+  if (parentSel) {
+    if (!nodes.length) {
+      parentSel.innerHTML = DEFAULT_FORK_PARENT_HTML;
+    } else {
+      const prev = parentSel.value;
+      parentSel.innerHTML = nodes
+        .filter((n) => !n.pruned)
+        .map(
+          (n) =>
+            `<option value="${escapeHtml(n.node_id)}">${escapeHtml(n.node_id)} (d=${n.depth}, Q=${n.mean_value.toFixed(
+              2
+            )})</option>`
+        )
+        .join("");
+      if ([...parentSel.options].some((o) => o.value === prev)) {
+        parentSel.value = prev;
+      }
     }
   }
 
@@ -64,7 +73,11 @@ export function renderMctsTree() {
   }
 
   const container = document.getElementById("mcts-tree-container");
-  if (!container || !nodes.length) return;
+  if (!container) return;
+  if (!nodes.length) {
+    container.innerHTML = DEFAULT_MCTS_EMPTY_HTML;
+    return;
+  }
 
   container.innerHTML = nodes
     .map((n) => {

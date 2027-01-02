@@ -81,6 +81,9 @@ export function connectSSE(sessionId, afterSeq = 0) {
     if (state.eventSource !== es) return;
     if (state.phase === "completed" || state.failureReason) {
       es.close();
+    } else if (es.readyState === EventSource.CLOSED) {
+      state.eventSource = null;
+      updateLiveTicker("Live event stream disconnected (closed by server).");
     } else {
       updateLiveTicker("Live event stream reconnecting…");
     }
@@ -173,6 +176,12 @@ export async function handleWorldEvent(ev) {
 
     case "constraint_spec_approved":
       state.constraintSpec = p.constraint_spec || state.constraintSpec;
+      if (p.convergence_status) {
+        state.convergenceStatus = p.convergence_status;
+        if (state.report) {
+          state.report.convergence_status = p.convergence_status;
+        }
+      }
       (p.upgraded_proposal_ids || []).forEach((pid) => {
         if (state.proposals[pid]?.verification) {
           state.proposals[pid].verification.trust_level = "SPEC_VERIFIED";
@@ -206,8 +215,8 @@ export async function handleWorldEvent(ev) {
       renderChalkboardPreview();
       markTileUnread("chalkboard");
       appendFeedItem(
-        "Phase 0 Frozen Physics Constraint Spec",
-        `${state.constraintSpec?.title || "Constraint spec"} (${(state.constraintSpec?.checks || []).length} checks)`,
+        state.domainManifest?.report_section_headers?.spec || "Phase 0 Frozen Physics Constraint Spec",
+        `${state.constraintSpec?.title || "Constraint spec"} (${(state.constraintSpec?.checks || state.constraintSpec?.frozen_checks || []).length} checks)`,
         false
       );
       updateLiveTicker(`Phase 0 Constraint Spec frozen (${(state.constraintSpec?.checks || []).length} checks)`);

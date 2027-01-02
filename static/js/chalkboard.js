@@ -93,17 +93,54 @@ export function renderChalkboardPreview() {
   `;
 }
 
+const DEFAULT_PROVER_LABELS = {
+  sympy: "SymPy",
+  cadabra2: "Cadabra2",
+  lean4: "Lean 4",
+};
+
+function getProverLabelMap() {
+  const domainLabels = state.domainModule?.proverLabels;
+  if (domainLabels && typeof domainLabels === "object" && Object.keys(domainLabels).length > 0) {
+    return domainLabels;
+  }
+  return DEFAULT_PROVER_LABELS;
+}
+
+function getLabPreviewProverEntries(proposals) {
+  const labelMap = getProverLabelMap();
+  const keys = [];
+  const addKey = (k) => {
+    if (k && !keys.includes(k)) keys.push(k);
+  };
+  const primary = state.domainModule?.primaryProvers;
+  if (Array.isArray(primary) && primary.length > 0) {
+    primary.forEach(addKey);
+  } else if (state.domainModule?.proverLabels && Object.keys(state.domainModule.proverLabels).length > 0) {
+    Object.keys(state.domainModule.proverLabels).slice(0, 4).forEach(addKey);
+  } else if (state.provers && Object.keys(state.provers).length > 0) {
+    Object.keys(state.provers).forEach(addKey);
+  } else {
+    Object.keys(DEFAULT_PROVER_LABELS).forEach(addKey);
+  }
+  (proposals || []).forEach((p) => {
+    (p.verification?.checks || []).forEach((c) => {
+      if (c?.prover) addKey(c.prover);
+    });
+  });
+  return keys.map((k) => [k, labelMap[k] || k]);
+}
+
 export function renderLabPreview() {
   const el = document.getElementById("preview-lab");
   if (!el) return;
   const list = Object.values(state.proposals);
   const precedence = { FAILED: 4, UNAVAILABLE: 3, WARNING: 2, VERIFIED: 1, PENDING: 0 };
-  const pills = [
-    ["sympy", "SymPy"],
-    ["cadabra2", "Cadabra2"],
-    ["lean4", "Lean 4"],
-  ]
+  const proverEntries = getLabPreviewProverEntries(list);
+  const primaryKey = proverEntries[0]?.[0] || "sympy";
+  const pills = proverEntries
     .map(([key, label]) => {
+      const safeLabel = escapeHtml(label);
       const observed = [];
       list.forEach((p) => {
         const checks = p.verification?.checks;
@@ -111,7 +148,7 @@ export function renderLabPreview() {
           checks.forEach((c) => {
             if (c.prover === key && c.status) observed.push(c.status);
           });
-        } else if (key === "sympy" && p.verification?.status) {
+        } else if (key === primaryKey && p.verification?.status) {
           observed.push(p.verification.status);
         }
       });
@@ -120,12 +157,12 @@ export function renderLabPreview() {
         for (const s of observed) {
           if ((precedence[s] ?? -1) > (precedence[worst] ?? -1)) worst = s;
         }
-        return `<span class="status-pill status-${escapeHtml(worst)}">${label}</span>`;
+        return `<span class="status-pill status-${escapeHtml(worst)}">${safeLabel}</span>`;
       }
       if (state.provers?.[key]?.available === false) {
-        return `<span class="status-pill status-UNAVAILABLE">${label}</span>`;
+        return `<span class="status-pill status-UNAVAILABLE">${safeLabel}</span>`;
       }
-      return `<span class="badge">${label}</span>`;
+      return `<span class="badge">${safeLabel}</span>`;
     })
     .join("");
 
@@ -482,17 +519,86 @@ export function renderAgentRoster() {
 function isArxivReference(p) {
   if (!p || !p.reference_id) return false;
   if (/arxiv\.org\//i.test(p.url || "")) return true;
-  return Boolean(p.arxiv_id && !/^(doi:|ref:|https?:)/i.test(p.arxiv_id));
+  return Boolean(p.arxiv_id && !/^(doi:|ref:|pmid:|pmc|https?:)/i.test(p.arxiv_id));
+}
+
+function isExtractableReference(p) {
+  if (!p || !p.reference_id) return false;
+  if (typeof state.domainModule?.canExtractReference === "function") {
+    return Boolean(state.domainModule.canExtractReference(p));
+  }
+  if (state.domainModule?.domainId === "vibe") {
+    return true;
+  }
+  return isArxivReference(p);
 }
 
 function renderExtractionDrawer(refId) {
   if (!refId || !state.openExtractions[refId]) return "";
+  const isBioDomain = state.domainModule?.domainId === "vibe";
   const entry = state.referenceExtractions[refId];
   if (entry === "loading") {
-    return '<div class="extraction-drawer"><span class="subtitle">Loading extracted LaTeX equations &amp; conventions…</span></div>';
+    return `<div class="extraction-drawer"><span class="subtitle">${
+      isBioDomain
+        ? "Loading extracted biological literature sections, claims &amp; entities…"
+        : "Loading extracted LaTeX equations &amp; conventions…"
+    }</span></div>`;
   }
   if (!entry) {
-    return `<div class="extraction-drawer"><span class="subtitle">No cached LaTeX extraction found for this paper yet. Click <strong>↻ Extract LaTeX</strong> to fetch and parse its arXiv source.</span></div>`;
+    return `<div class="extraction-drawer"><span class="subtitle">${
+      isBioDomain
+        ? "No cached extraction found for this reference yet. Click <strong>↻ Extract Source</strong> to extract sections, quantitative claims, and canonical IDs."
+        : "No cached LaTeX extraction found for this paper yet. Click <strong>↻ Extract LaTeX</strong> to fetch and parse its arXiv source."
+    }</span></div>`;
+  }
+  const hasBioFields =
+    Boolean(entry.sections && typeof entry.sections === "object") ||
+    Array.isArray(entry.quantitative_claims) ||
+    Array.isArray(entry.extracted_entities) ||
+    Boolean(entry.pmcid);
+  if (hasBioFields && !Array.isArray(entry.equations)) {
+    const sections = entry.sections && typeof entry.sections === "object" ? Object.entries(entry.sections) : [];
+    const claims = Array.isArray(entry.quantitative_claims) ? entry.quantitative_claims : [];
+    const entities = Array.isArray(entry.extracted_entities) ? entry.extracted_entities : [];
+    const secHtml = sections.length
+      ? sections
+          .slice(0, 6)
+          .map(
+            ([secName, secText]) =>
+              `<div class="extraction-section"><strong>${escapeHtml(secName)}:</strong> <span class="subtitle">${escapeHtml(
+                String(secText || "").slice(0, 420)
+              )}</span></div>`
+          )
+          .join("")
+      : entry.summary
+        ? `<div class="extraction-section"><strong>Abstract:</strong> <span class="subtitle">${escapeHtml(
+            String(entry.summary).slice(0, 420)
+          )}</span></div>`
+        : '<div class="subtitle">No structured sections extracted.</div>';
+    const claimsHtml = claims.length
+      ? `<div class="extraction-section"><strong>Quantitative Claims (${claims.length}):</strong><ul style="margin:4px 0 0 16px;">${claims
+          .slice(0, 8)
+          .map((c) => `<li>${escapeHtml(c)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+    const entsHtml = entities.length
+      ? `<div class="extraction-section"><strong>Extracted Entities (${entities.length}):</strong> ${entities
+          .slice(0, 16)
+          .map((ent) => `<span class="badge">${escapeHtml(ent)}</span>`)
+          .join(" ")}</div>`
+      : "";
+    return `
+      <div class="extraction-drawer">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong>Extracted Biological Literature Grounding</strong>
+          <span class="badge">${escapeHtml(entry.source || "europepmc")}${
+      entry.pmcid ? ` · ${escapeHtml(entry.pmcid)}` : ""
+    } · ${sections.length} sections · ${claims.length} claims · ${entities.length} IDs</span>
+        </div>
+        ${secHtml}
+        ${claimsHtml}
+        ${entsHtml}
+      </div>`;
   }
   const conventions = Array.isArray(entry.conventions) ? entry.conventions : [];
   const equations = Array.isArray(entry.equations) ? entry.equations : [];
@@ -544,6 +650,7 @@ export function renderArxivList() {
   const el = document.getElementById("arxiv-list");
   if (!el) return;
   const papers = getCombinedPapers();
+  const isBioDomain = state.domainModule?.domainId === "vibe";
   const fetchBanner = state.arxivFetchError
     ? `<div class="empty-hint" style="grid-column:1 / -1;border-left:3px solid #f59e0b;padding:8px 10px;margin-bottom:6px;">
         <strong>⚠ Library fetch failed (${escapeHtml(state.arxivFetchError)}):</strong>
@@ -571,17 +678,31 @@ export function renderArxivList() {
       const authorsText = Array.isArray(p.authors) && p.authors.length ? p.authors.join(", ") : "";
       const metaLine = [authorsText, p.published].filter(Boolean).join(" · ");
       const canRemove = p.reference_id ? state.isAdmin : Boolean(state.sessionId);
-      const canExtract = isArxivReference(p);
+      const canExtract = isExtractableReference(p);
       const isOpen = Boolean(p.reference_id && state.openExtractions[p.reference_id]);
+      const inspectLabel = isBioDomain
+        ? isOpen
+          ? "▾ Hide Extraction"
+          : "🧬 Extraction"
+        : isOpen
+          ? "▾ Hide Equations"
+          : "📐 Equations";
+      const extractLabel = isBioDomain ? "↻ Extract Source" : "↻ Extract LaTeX";
+      const inspectTitle = isBioDomain
+        ? "Inspect extracted sections, quantitative claims, and canonical IDs"
+        : "Inspect extracted LaTeX equations and conventions";
+      const extractTitle = isBioDomain
+        ? "Fetch and extract biological sections, claims, and entities"
+        : "Fetch and extract LaTeX equations from arXiv source";
       const extractBtns = canExtract
         ? `<button type="button" class="btn btn-ghost btn-sm"
             data-inspect-extraction="${escapeHtml(p.reference_id)}"
-            title="Inspect extracted LaTeX equations and conventions">${isOpen ? "▾ Hide Equations" : "📐 Equations"}</button>${
+            title="${escapeHtml(inspectTitle)}">${inspectLabel}</button>${
             state.isAdmin
               ? `
            <button type="button" class="btn btn-ghost btn-sm"
             data-extract-latex="${escapeHtml(p.reference_id)}"
-            title="Fetch and extract LaTeX equations from arXiv source">↻ Extract LaTeX</button>`
+            title="${escapeHtml(extractTitle)}">${extractLabel}</button>`
               : ""
           }`
         : "";
@@ -621,11 +742,15 @@ export function renderArxivList() {
 export function renderProverToolchains(provers) {
   const el = document.getElementById("prover-toolchains");
   if (!el) return;
-  const labels = {
-    sympy: "SymPy CAS",
-    cadabra2: "Cadabra2 Tensor",
-    lean4: "Lean 4",
-  };
+  const domainLabels = state.domainModule?.proverLabels;
+  const labels =
+    domainLabels && typeof domainLabels === "object" && Object.keys(domainLabels).length > 0
+      ? domainLabels
+      : {
+          sympy: "SymPy CAS",
+          cadabra2: "Cadabra2 Tensor",
+          lean4: "Lean 4",
+        };
   el.innerHTML = Object.entries(provers)
     .map(
       ([k, info]) =>
@@ -638,7 +763,7 @@ export function renderProverPills(verif) {
   if (!verif) return "";
   const trust = verif.trust_level || "";
   if (verif.checks && verif.checks.length > 0) {
-    const names = { sympy: "SymPy", cadabra2: "Cadabra2", lean4: "Lean 4" };
+    const names = getProverLabelMap();
     return verif.checks
       .map(
         (c) =>
@@ -688,14 +813,31 @@ export function renderConstraintSpecPanel() {
   const symbols = Array.isArray(spec.expected_symbols) ? spec.expected_symbols : [];
   const assumptions = spec.symbol_assumptions || {};
   const checks = Array.isArray(spec.checks) ? spec.checks : [];
+  const frozenChecks = Array.isArray(spec.frozen_checks) ? spec.frozen_checks : [];
+  const isBioDomain = state.domainModule?.domainId === "vibe";
+  const specHeading =
+    state.domainManifest?.report_section_headers?.spec || "Phase 0 Frozen Physics Constraint Spec";
+  const defaultTargetVar = isBioDomain ? "RESULT_METRIC" : "RESULT_EXPR";
+  const specEntities = Array.isArray(spec.canonical_entities) ? spec.canonical_entities : [];
+  const renderEntityBadgeFn =
+    typeof state.domainModule?.renderEntityBadge === "function"
+      ? state.domainModule.renderEntityBadge
+      : null;
+  const specEntitiesHtml =
+    renderEntityBadgeFn && specEntities.length
+      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">${specEntities
+          .map((ent) => renderEntityBadgeFn(ent))
+          .join("")}</div>`
+      : "";
+  const totalChecksCount = checks.length || frozenChecks.length;
 
   el.innerHTML = `
     <div class="insight-head">
-      <h4>🔒 Phase 0 Frozen Physics Constraint Spec${spec.title ? `: ${escapeHtml(spec.title)}` : ""}</h4>
+      <h4>🔒 ${escapeHtml(specHeading)}${spec.title ? `: ${escapeHtml(spec.title)}` : ""}</h4>
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
         ${spec.authored_by ? `<span class="badge">Author: ${escapeHtml(spec.authored_by)}</span>` : ""}
-        <span class="spec-badge">Target: <code>${escapeHtml(spec.target_variable || "RESULT_EXPR")}</code></span>
-        <span class="badge">${checks.length} frozen ${checks.length === 1 ? "check" : "checks"}</span>
+        <span class="spec-badge">Target: <code>${escapeHtml(spec.target_variable || defaultTargetVar)}</code></span>
+        <span class="badge">${totalChecksCount} frozen ${totalChecksCount === 1 ? "check" : "checks"}</span>
         ${
           spec.approved_by_user
             ? '<span class="trust-badge trust-SPEC_VERIFIED">✓ User Approved</span>'
@@ -709,6 +851,7 @@ export function renderConstraintSpecPanel() {
       </div>
     </div>
     ${spec.target_quantity ? `<div style="margin-bottom:4px;"><strong>Target Quantity:</strong> ${escapeHtml(spec.target_quantity)}</div>` : ""}
+    ${specEntitiesHtml}
     ${
       symbols.length
         ? `<div style="margin-bottom:4px;"><strong>Expected Symbols:</strong> ${symbols
@@ -740,7 +883,11 @@ export function renderConstraintSpecPanel() {
                 .join("")}
             </tbody>
           </table>`
-        : ""
+        : frozenChecks.length
+          ? `<ul style="margin:4px 0 0 18px;">${frozenChecks
+              .map((fc) => `<li>${escapeHtml(fc)}</li>`)
+              .join("")}</ul>`
+          : ""
     }
   `;
 }
@@ -814,16 +961,29 @@ export function renderLemmaGraphPanel() {
   const conv = graph.conventions || {};
   const convPairs = Object.entries(conv.conventions || {});
   const symPairs = Object.entries(conv.symbol_definitions || {});
+  const isBioDomain = state.domainModule?.domainId === "vibe";
+  const dagHeading =
+    state.domainManifest?.report_section_headers?.dag ||
+    (isBioDomain ? "Verified Mechanism DAG" : "Verified Lemma DAG & Convention Registry");
+  const itemNoun = isBioDomain ? "steps" : "lemmas";
+  const dagSvgHtml =
+    typeof state.domainModule?.renderMechanismDagSvg === "function"
+      ? `<div class="vibe-dag-svg-wrap" style="margin-bottom:10px;overflow-x:auto;">${state.domainModule.renderMechanismDagSvg(
+          graph,
+          graph.bottleneck_report || null
+        )}</div>`
+      : "";
 
   el.innerHTML = `
     <div class="insight-head">
-      <h4>🧩 Verified Lemma DAG &amp; Convention Registry</h4>
+      <h4>🧩 ${escapeHtml(dagHeading)}</h4>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <span class="status-pill status-VERIFIED">${verifiedCount}/${nodes.length} lemmas passed</span>
+        <span class="status-pill status-VERIFIED">${verifiedCount}/${nodes.length} ${escapeHtml(itemNoun)} passed</span>
         ${conv.metric_signature ? `<span class="badge">Metric: ${escapeHtml(conv.metric_signature)}</span>` : ""}
         ${conv.units ? `<span class="badge">Units: ${escapeHtml(conv.units)}</span>` : ""}
       </div>
     </div>
+    ${dagSvgHtml}
     ${
       convPairs.length || symPairs.length
         ? `<div class="subtitle" style="margin-bottom:6px;">
@@ -835,17 +995,20 @@ export function renderLemmaGraphPanel() {
     <div class="lemma-grid">
       ${nodes
         .map((n) => {
+          const nodeId = n.lemma_id || n.step_id || "node";
           const deps = Array.isArray(n.depends_on) && n.depends_on.length
             ? `Depends on: ${n.depends_on.map((d) => `<code>${escapeHtml(d)}</code>`).join(", ")}`
-            : "Root lemma";
+            : isBioDomain
+              ? "Root step"
+              : "Root lemma";
           return `
           <div class="lemma-card math-target">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-              <strong>[${escapeHtml(n.lemma_id)}] ${escapeHtml(n.title)}</strong>
+              <strong>[${escapeHtml(nodeId)}] ${escapeHtml(n.title)}</strong>
               <span class="status-pill status-${escapeHtml(n.verification_status || "PENDING")}">${escapeHtml(formatVerificationStatus(n.verification_status || "PENDING", n.trust_level || ""))}</span>
             </div>
-            <div class="subtitle">${deps}${n.exported_expr_name ? ` · Exports <code>${escapeHtml(n.exported_expr_name)}</code>` : ""}</div>
-            <div>${escapeHtml(n.statement)}</div>
+            <div class="subtitle">${deps}${n.evidence_grade ? ` · Grade: ${escapeHtml(n.evidence_grade)}` : ""}${n.exported_expr_name ? ` · Exports <code>${escapeHtml(n.exported_expr_name)}</code>` : ""}</div>
+            <div>${escapeHtml(n.statement || n.description || "")}</div>
             ${n.latex ? `<div style="overflow-x:auto;">$$${escapeHtml(n.latex)}$$</div>` : ""}
             ${n.stderr && n.verification_status === "FAILED" ? `<div class="subtitle" style="color:var(--failed);">${escapeHtml(n.stderr.slice(0, 180))}</div>` : ""}
           </div>`;
@@ -944,6 +1107,19 @@ export function renderProposals(winnerId = null) {
             )
             .join("")}</div>`
         : "";
+      const canonicalEntities = Array.isArray(p.domain_payload?.canonical_entities)
+        ? p.domain_payload.canonical_entities
+        : [];
+      const renderEntityBadgeFn =
+        typeof state.domainModule?.renderEntityBadge === "function"
+          ? state.domainModule.renderEntityBadge
+          : null;
+      const entitiesHtml =
+        renderEntityBadgeFn && canonicalEntities.length
+          ? `<div class="vibe-entities-strip" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;">${canonicalEntities
+              .map((ent) => renderEntityBadgeFn(ent))
+              .join("")}</div>`
+          : "";
 
       return `
       <article class="proposal-card ${isWinner ? "winner" : ""} ${p.pruned ? "pruned" : ""}">
@@ -968,6 +1144,7 @@ export function renderProposals(winnerId = null) {
           </div>
         </div>
 
+        ${entitiesHtml}
         ${specStripHtml}
         ${warningsHtml}
 
@@ -1014,6 +1191,8 @@ export function renderSympyConsole() {
   if (!el) return;
   const list = Object.values(state.proposals);
   if (!list.length) return;
+  const proverLabels = getProverLabelMap();
+  const fallbackProver = state.domainModule?.primaryProvers?.[0] || Object.keys(proverLabels)[0] || "sympy";
   el.innerHTML = list
     .map((p) => {
       const checks =
@@ -1021,8 +1200,8 @@ export function renderSympyConsole() {
           ? p.verification.checks
           : [
               {
-                prover: "sympy",
-                engine_used: "sympy-ast-subprocess",
+                prover: fallbackProver,
+                engine_used: fallbackProver === "sympy" ? "sympy-ast-subprocess" : fallbackProver,
                 code: p.verification.code,
                 status: p.verification.status,
                 stdout: p.verification.stdout,
@@ -1036,7 +1215,7 @@ export function renderSympyConsole() {
           (c) => `
           <div style="margin-top:6px;">
             <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:3px;">
-              <span><strong>${escapeHtml(c.prover.toUpperCase())}</strong> via <code>${escapeHtml(c.engine_used)}</code> (${c.duration_ms} ms)</span>
+              <span><strong>${escapeHtml(proverLabels[c.prover] || String(c.prover || "").toUpperCase())}</strong> via <code>${escapeHtml(c.engine_used)}</code> (${c.duration_ms} ms)</span>
               <span class="status-pill status-${escapeHtml(c.status)}">${escapeHtml(formatVerificationStatus(c.status, trust))}</span>
             </div>
             <pre class="code-block">${escapeHtml(c.code)}\n# --- Output ---\n${escapeHtml(

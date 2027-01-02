@@ -16,6 +16,17 @@ export const PROVER_LABELS = {
   bio_rigor: "Citation, Confounder & Safety Gate",
 };
 
+export const PRIMARY_PROVERS = [
+  "bio_compute",
+  "bio_kb",
+  "bio_rigor",
+  "bio_sensitivity",
+];
+
+export function canExtractReference(paper) {
+  return Boolean(paper && paper.reference_id);
+}
+
 export const KB_PROVENANCE_LABELS = {
   LIVE_KB: "Live KB",
   CACHED_KB: "Cached KB",
@@ -261,8 +272,10 @@ export function initDomainModule(manifest) {
     brandIcon: BRAND_ICON,
     faviconUrl: FAVICON_URL,
     proverLabels: PROVER_LABELS,
+    primaryProvers: PRIMARY_PROVERS,
     kbProvenanceLabels: KB_PROVENANCE_LABELS,
     zoneIcons: ZONE_ICONS,
+    canExtractReference,
     extractKbProvenanceFromCheck,
     renderKbProvenanceBadge,
     renderEntityBadge,
