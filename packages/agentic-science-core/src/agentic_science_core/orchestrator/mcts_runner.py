@@ -137,7 +137,7 @@ async def _score_verified_branch(
     if referee_live and score_call.fallback_reason is not None:
         referee.status_text = f"Scoring failed ({score_call.fallback_reason})"
         session._check_live_llm_breaker("branch scoring")
-        return prop.average_score
+        return prop.average_score if prop.average_score > 0 else default_score
     coerced_score = coerce_payload(
         score_call.data,
         MCTSScorePayload,
@@ -165,11 +165,23 @@ async def run_automated_mcts_search_batch(session: DeliberationSession) -> None:
             break
         created += 1
         await session._pause()
+    if (
+        created == 0
+        and session.mcts_rollouts_completed > 0
+        and session.generation < session.max_generations
+    ):
+        max_mcts_gen = max(
+            (p.generation for p in session.proposals if p.proposal_id.startswith("P-MCTS-")),
+            default=session.generation,
+        )
+        if max_mcts_gen > session.generation:
+            session.generation = min(session.max_generations, max_mcts_gen)
     from .phases import has_eligible_phase4_voters
 
+    has_mcts_work = created > 0 or session.mcts_rollouts_completed > 0
     if (
         session.llm.is_live_provider
-        and created > 0
+        and has_mcts_work
         and has_eligible_phase4_voters(session)
     ):
         await session._run_phase4_referee_gate_and_vote()
