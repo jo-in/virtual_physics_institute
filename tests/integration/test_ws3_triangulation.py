@@ -269,3 +269,21 @@ def test_issue58_triangulation_blocks_simplify_tampering_and_handles_matrix_and_
     assert bool_summary.triangulated_proposal_ids == []
     assert bool_summary.pairs[0].agreed is False
     assert "bool" in bool_summary.pairs[0].detail.lower()
+
+    # 4. Empty matrices must NOT vacuously earn TRIANGULATION_SYMBOLIC_MATCH
+    p_empty_a = _make_prop(
+        "P-EMPTY-A",
+        "theorist",
+        "analytical_perturbative",
+        "import sympy as sp\nRESULT_EXPR = sp.Matrix([])\nassert len(RESULT_EXPR) == 0\n",
+    )
+    p_empty_b = _make_prop(
+        "P-EMPTY-B",
+        "phenomenologist",
+        "orthogonal_formalism",
+        "import sympy as sp\nRESULT_EXPR = sp.Matrix([])\nassert len(RESULT_EXPR) == 0\n",
+    )
+    empty_summary = run_triangulation([p_empty_a, p_empty_b], timeout_seconds=15.0)
+    assert empty_summary.agreement_count == 0
+    assert empty_summary.triangulated_proposal_ids == []
+    assert empty_summary.pairs[0].agreed is False

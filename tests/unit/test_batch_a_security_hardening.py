@@ -22,7 +22,8 @@ from agentic_science_core.schemas import (
     VerificationArtifact,
 )
 from agentic_science_sandbox.sandbox import UnsafeVerificationCodeError
-from vpi_physics import arxiv_client, latex_extractor, triangulation
+from vpi_physics import arxiv_client, constraint_spec, latex_extractor, triangulation
+from vpi_physics.evals import grader as physics_grader
 from vpi_physics.latex_extractor import LatexExtractionError, fetch_and_extract_arxiv_source
 from vpi_physics.lemma_graph import ConventionRegistry, LemmaGraph, LemmaNode
 from vpi_physics.plugin import PhysicsDomainPlugin
@@ -129,17 +130,89 @@ def test_issue58_comparison_script_supports_immutable_matrix_and_rejects_bad_sre
     assert "ImmutableDenseMatrix" in script
     assert "_is_mat_a" in script
     assert "_sym_diff.is_zero_matrix" in script
+    assert "len(_a) > 0" in script
 
     with pytest.raises(UnsafeVerificationCodeError):
         triangulation._build_isolated_pair_comparison_script("srepr", "eval('1')", "int", "1")
     with pytest.raises(UnsafeVerificationCodeError):
         triangulation._build_isolated_pair_comparison_script("float", "nan", "int", "1")
 
-    extract = triangulation._build_candidate_extract_script(
-        "import sympy as sp\nRESULT_EXPR = sp.ImmutableSparseMatrix([[1, 0], [0, 1]])\n",
-        "__M__:",
-    )
-    assert extract.index("MatrixBase") < extract.index("_vpi_ext_sp.Basic")
+    sparse_code = "import sympy as sp\nRESULT_EXPR = sp.ImmutableSparseMatrix([[1, 0], [0, 1]])\n"
+    for ext_script in (
+        triangulation._build_candidate_extract_script(sparse_code, "__M__:"),
+        physics_grader.build_candidate_extract_script(sparse_code, "__M__:"),
+        constraint_spec._build_spec_extract_script(sparse_code, "RESULT_EXPR", "__M__:"),
+    ):
+        assert ext_script.index("MatrixBase") < ext_script.index("_vpi_ext_sp.Basic")
+
+
+@pytest.mark.unit
+def test_issue58_run_triangulation_caches_candidate_extractions_per_proposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker_re = re.compile(r"'(__VPI_TRI_RES_[0-9a-f]+__:)'")
+    extract_calls = 0
+    compare_calls = 0
+
+    def _fake_run(
+        script: str,
+        timeout_seconds: float | None = None,
+        require_assertion: bool = True,
+    ) -> ProverCheckResult:
+        nonlocal extract_calls, compare_calls
+        m = marker_re.search(script)
+        if m and not require_assertion:
+            extract_calls += 1
+            return ProverCheckResult(
+                prover="sympy",
+                engine_used="mock",
+                code=script,
+                status="VERIFIED",
+                stdout=f"{m.group(1)}srepr:Integer(42)\n",
+                duration_ms=2.0,
+            )
+        compare_calls += 1
+        return ProverCheckResult(
+            prover="sympy",
+            engine_used="mock",
+            code=script,
+            status="VERIFIED",
+            stdout="TRIANGULATION_SYMBOLIC_MATCH\nTRIANGULATION_MAX_REL_ERR=0.00000000e+00\n",
+            duration_ms=1.0,
+        )
+
+    monkeypatch.setattr(triangulation, "run_sympy_check", _fake_run)
+
+    props = [
+        Proposal(
+            proposal_id=pid,
+            title=pid,
+            author_id=aid,
+            author_name=aid,
+            methodology_track=track,
+            physical_regime="test",
+            assumptions=[],
+            core_ansatz_latex="42",
+            steps=[DerivationStep(step_number=1, statement="s", latex="42")],
+            limiting_cases=[],
+            falsifiable_prediction="42",
+            verification=VerificationArtifact(
+                code="import sympy as sp\nRESULT_EXPR = sp.Integer(42)\nassert RESULT_EXPR == 42\n",
+                status="VERIFIED",
+            ),
+        )
+        for pid, aid, track in (
+            ("P1", "theorist", "analytical_perturbative"),
+            ("P2", "computational", "direct_numerical"),
+            ("P3", "phenomenologist", "orthogonal_formalism"),
+        )
+    ]
+
+    summary = triangulation.run_triangulation(props, max_pairs=6)
+    assert summary.agreement_count == 3
+    # 3 proposals across 3 cross-track pairs -> each proposal extracted once (3, not 6)
+    assert extract_calls == 3
+    assert compare_calls == 3
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +414,7 @@ async def test_issue59_phase1_lemma_dag_blocks_repair_retry_before_verification(
         "def f (x : Nat) : Nat := dbgTrace \"leak\" (fun _ => x)\ntheorem t : f 1 = 1 := rfl",
         "def f (x : Nat) : Nat := dbgTraceVal x\ntheorem t : f 1 = 1 := rfl",
         "def f (x : Nat) : Nat := dbgTraceIfShared \"s\" x\ntheorem t : f 1 = 1 := rfl",
+        "def f (x : Nat) : Nat := dbgSleep 1000 (fun _ => x)\ntheorem t : f 1 = 1 := rfl",
     ],
 )
 def test_issue63_lean4_blocks_run_tac_and_dbg_trace(bad_lean: str) -> None:
@@ -385,6 +459,26 @@ async def test_issue64_arxiv_client_streams_bounded_and_sends_identity_encoding(
     assert seen_headers and seen_headers[0].get("accept-encoding") == "identity"
     # 1_000_000 / 65_536 = 15.25 -> must abort by chunk 16, well before reading all 200 chunks (~13 MB)
     assert stream.chunks_yielded <= 17
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_issue64_arxiv_client_reads_zero_chunks_when_content_length_exceeds_limit() -> None:
+    stream = _BoundedInfiniteStream(chunk_size=65_536, max_chunks=20)
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"content-length": str(arxiv_client._MAX_ATOM_BYTES + 1)},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        res = await arxiv_client.fetch_arxiv_papers_ex("casimir vacuum energy", http_client=client)
+
+    assert res.papers == []
+    assert res.error == "arXiv response too large"
+    assert stream.chunks_yielded == 0
 
 
 @pytest.mark.asyncio

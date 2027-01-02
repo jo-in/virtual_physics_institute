@@ -26,6 +26,7 @@ from agentic_science_sandbox.sandbox import (
 )
 
 from vpi_physics.evals.grader import (
+    _build_result_extract_epilogue,
     _parse_extracted_result,
     _reject_non_ascii_identifiers,
     _validate_srepr_expr,
@@ -205,33 +206,11 @@ def _build_candidate_extract_script(code: str, marker: str) -> str:
     validate_verification_ast(code, require_assertion=False)
     stripped = _strip_assertions(code)
     validate_verification_ast(stripped, require_assertion=False)
-    marker_lit = repr(marker)
-    epilogue = (
-        "\n\n# --- VPI ISOLATED TRIANGULATION RESULT EXTRACTOR ---\n"
-        "import sympy as _vpi_ext_sp\n"
-        "_vpi_ext_res = RESULT_EXPR\n"
-        "if isinstance(_vpi_ext_res, bool):\n"
-        '    raise ValueError("RESULT_EXPR cannot be bool")\n'
-        "elif isinstance(_vpi_ext_res, int):\n"
-        f"    print('\\n' + {marker_lit} + 'int:' + repr(int(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, float):\n"
-        f"    print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, complex):\n"
-        f"    print('\\n' + {marker_lit} + 'complex:' + repr(complex(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.MatrixBase):\n"
-        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_sp.ImmutableDenseMatrix(_vpi_ext_res)))\n"
-        "elif isinstance(_vpi_ext_res, _vpi_ext_sp.Basic):\n"
-        f"    print('\\n' + {marker_lit} + 'srepr:' + _vpi_ext_sp.srepr(_vpi_ext_res))\n"
-        "else:\n"
-        "    if repr(_vpi_ext_res) in ('True', 'False', 'np.True_', 'np.False_'):\n"
-        '        raise ValueError("RESULT_EXPR cannot be bool")\n'
-        "    _vpi_ext_c = complex(_vpi_ext_res)\n"
-        "    if _vpi_ext_c.imag == 0.0:\n"
-        f"        print('\\n' + {marker_lit} + 'float:' + repr(float(_vpi_ext_c.real)))\n"
-        "    else:\n"
-        f"        print('\\n' + {marker_lit} + 'complex:' + repr(_vpi_ext_c))\n"
+    return stripped + _build_result_extract_epilogue(
+        "RESULT_EXPR",
+        marker,
+        header="VPI ISOLATED TRIANGULATION RESULT EXTRACTOR",
     )
-    return stripped + epilogue
 
 
 def _build_isolated_binding(kind: str, payload: str, var_name: str) -> tuple[set[str], str]:
@@ -334,7 +313,7 @@ def _build_isolated_pair_comparison_script(
             "_agreed = False",
             "_max_err = float('inf')",
             f"_rel_tol = {tol_val!r}",
-            "_compatible = (_is_mat_a == _is_mat_b) and ((not _is_mat_a) or (_a.shape == _b.shape))",
+            "_compatible = (_is_mat_a == _is_mat_b) and ((not _is_mat_a) or (_a.shape == _b.shape and len(_a) > 0))",
             "",
             "if _compatible and isinstance(_a, _osp.Basic) and isinstance(_b, _osp.Basic):",
             "    try:",
@@ -486,6 +465,7 @@ def check_pair_agreement(
     symbol_assumptions: dict[str, str] | None = None,
     rel_tol: float = 1e-4,
     timeout_seconds: float | None = None,
+    _extract_cache: dict[str, _ExtractedCandidate] | None = None,
 ) -> TriangulationPairResult:
     """Check whether two proposals' `RESULT_EXPR` expressions agree symbolically or numerically."""
     code_a = prop_a.verification.code or ""
@@ -517,11 +497,19 @@ def check_pair_agreement(
             duration_ms=0.0,
         )
 
-    ext_a = _extract_candidate_result(
-        code_a,
-        proposal_id=prop_a.proposal_id,
-        timeout_seconds=timeout_seconds,
-    )
+    def _get_or_extract(proposal_id: str, code: str) -> tuple[_ExtractedCandidate, float]:
+        if _extract_cache is not None and proposal_id in _extract_cache:
+            return _extract_cache[proposal_id], 0.0
+        extracted = _extract_candidate_result(
+            code,
+            proposal_id=proposal_id,
+            timeout_seconds=timeout_seconds,
+        )
+        if _extract_cache is not None:
+            _extract_cache[proposal_id] = extracted
+        return extracted, extracted.duration_ms
+
+    ext_a, dur_a = _get_or_extract(prop_a.proposal_id, code_a)
     if ext_a.error is not None:
         return TriangulationPairResult(
             proposal_a_id=prop_a.proposal_id,
@@ -532,14 +520,10 @@ def check_pair_agreement(
             agreed=False,
             max_rel_error=None,
             detail=ext_a.error[:500],
-            duration_ms=ext_a.duration_ms,
+            duration_ms=dur_a,
         )
 
-    ext_b = _extract_candidate_result(
-        code_b,
-        proposal_id=prop_b.proposal_id,
-        timeout_seconds=timeout_seconds,
-    )
+    ext_b, dur_b = _get_or_extract(prop_b.proposal_id, code_b)
     if ext_b.error is not None:
         return TriangulationPairResult(
             proposal_a_id=prop_a.proposal_id,
@@ -550,7 +534,7 @@ def check_pair_agreement(
             agreed=False,
             max_rel_error=None,
             detail=ext_b.error[:500],
-            duration_ms=ext_a.duration_ms + ext_b.duration_ms,
+            duration_ms=dur_a + dur_b,
         )
 
     try:
@@ -573,7 +557,7 @@ def check_pair_agreement(
             agreed=False,
             max_rel_error=None,
             detail=f"Extracted RESULT_EXPR validation failed: {exc}"[:500],
-            duration_ms=ext_a.duration_ms + ext_b.duration_ms,
+            duration_ms=dur_a + dur_b,
         )
 
     prover_res = run_sympy_check(
@@ -581,7 +565,7 @@ def check_pair_agreement(
         timeout_seconds=timeout_seconds,
         require_assertion=True,
     )
-    total_duration_ms = ext_a.duration_ms + ext_b.duration_ms + prover_res.duration_ms
+    total_duration_ms = dur_a + dur_b + prover_res.duration_ms
     stdout = prover_res.stdout or ""
     stderr = prover_res.stderr or ""
     max_rel_error = _parse_max_rel_error(stdout)
@@ -699,6 +683,7 @@ def run_triangulation(
     triangulated_seen: set[str] = set()
     discrepancy_pairs: list[TriangulationPairResult] = []
 
+    extract_cache: dict[str, _ExtractedCandidate] = {}
     for prop_a, prop_b in candidate_pairs:
         res = check_pair_agreement(
             prop_a,
@@ -707,6 +692,7 @@ def run_triangulation(
             symbol_assumptions=symbol_assumptions,
             rel_tol=rel_tol,
             timeout_seconds=timeout_seconds,
+            _extract_cache=extract_cache,
         )
         pairs.append(res)
         if res.agreed:
