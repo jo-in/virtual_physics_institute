@@ -498,10 +498,22 @@ class VibeDomainPlugin:
         def _pos_int(val: Any) -> int | None:
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                 return val
-            if isinstance(val, str) and val.strip().isdigit():
-                parsed = int(val.strip())
-                return parsed if parsed > 0 else None
+            if isinstance(val, str):
+                s = val.strip()
+                if s.isdigit():
+                    parsed = int(s)
+                    return parsed if parsed > 0 else None
+                m = _re.fullmatch(r"NCBI_Tax[:\s]+(\d+)", s, _re.IGNORECASE)
+                if m:
+                    parsed = int(m.group(1))
+                    return parsed if parsed > 0 else None
             return None
+
+        def _is_viral_label(text: str) -> bool:
+            low = text.lower()
+            if "virus" in low or "viral" in low or "phage" in low:
+                return True
+            return bool(_re.search(r"\b(?:ebv|hsv|cmv|hiv|hpv|hbv|hcv|sars|mers|kshv)\b", low))
 
         if "expected_taxid" in kwargs:
             explicit = kwargs["expected_taxid"]
@@ -525,9 +537,13 @@ class VibeDomainPlugin:
                 for key, val in conventions.items():
                     key_l = str(key).lower()
                     val_s = str(val)
+                    if _is_viral_label(f"{key_l} {val_s}"):
+                        continue
                     m = _re.search(r"NCBI_Tax[:\s]+(\d+)", val_s, _re.IGNORECASE)
                     if m:
-                        return int(m.group(1))
+                        conv_tid = _pos_int(m.group(1))
+                        if conv_tid is not None:
+                            return conv_tid
                     if "taxid" in key_l or "ncbi_tax" in key_l:
                         conv_tid = _pos_int(val_s)
                         if conv_tid is not None:
@@ -539,7 +555,7 @@ class VibeDomainPlugin:
                     reg = str(getattr(se, "registry", "")).lower()
                     etype = str(getattr(se, "entity_type", "")).lower()
                     sname = str(getattr(se, "symbol_or_name", "")).lower()
-                    if reg == "ncbi_tax" and etype != "virus_strain" and "virus" not in sname and "phage" not in sname:
+                    if reg == "ncbi_tax" and etype != "virus_strain" and not _is_viral_label(sname):
                         tid = _pos_int(getattr(se, "accession", None))
                         if tid is not None and tid not in spec_host_tids:
                             spec_host_tids.append(tid)
@@ -552,8 +568,7 @@ class VibeDomainPlugin:
             if (
                 ent.registry.lower() == "ncbi_tax"
                 and ent.entity_type != "virus_strain"
-                and "virus" not in sname
-                and "phage" not in sname
+                and not _is_viral_label(sname)
             ):
                 tid = _pos_int(ent.accession)
                 if tid is not None and tid not in prop_host_tids:

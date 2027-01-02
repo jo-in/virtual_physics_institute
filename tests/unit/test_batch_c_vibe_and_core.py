@@ -80,7 +80,14 @@ async def test_issue71_run_evaluation_wires_domain_plugin_verifier_into_baseline
     verifier_calls: list[str] = []
     strength_calls: list[str] = []
 
-    async def _spy_verify(code: str, *_args: Any, **_kwargs: Any) -> VerificationArtifact:
+    async def _spy_verify(
+        code: str,
+        *,
+        cadabra_code: str = "",
+        lean4_code: str = "",
+        **_kwargs: Any,
+    ) -> VerificationArtifact:
+        del cadabra_code, lean4_code
         verifier_calls.append(code)
         return VerificationArtifact(code=code, status="VERIFIED", trust_level="SELF_VERIFIED")
 
@@ -127,6 +134,94 @@ async def test_issue71_run_evaluation_wires_domain_plugin_verifier_into_baseline
     assert len(verifier_calls) == 1
     assert "RESULT_METRIC = 2.5" in verifier_calls[0]
     assert len(strength_calls) == 1
+    assert report.runs[0].internal_verified is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_issue71_baseline_initial_and_repair_loops_invoke_real_vibe_verify_proposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = VibeDomainPlugin()
+    compute_calls: list[str] = []
+
+    def _fake_bio_compute(code: str, **_kw: Any) -> ProverCheckResult:
+        compute_calls.append(code)
+        if "assert False" in code:
+            return ProverCheckResult(
+                prover="bio_compute",
+                engine_used="mock",
+                code=code,
+                status="FAILED",
+                stderr="AssertionError",
+                duration_ms=1.0,
+            )
+        return ProverCheckResult(
+            prover="bio_compute",
+            engine_used="mock",
+            code=code,
+            status="VERIFIED",
+            stdout="ok\n",
+            duration_ms=1.0,
+        )
+
+    monkeypatch.setattr("vibe_bio.verifiers.suite.run_bio_compute", _fake_bio_compute)
+    monkeypatch.setattr("vibe_bio.verifiers.suite._default_gateway_allow_network", lambda: False)
+
+    call_idx = 0
+
+    async def _fake_dispatch(
+        self: BudgetedLLMClient,
+        cfg: LLMConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        del self, cfg, system_prompt, user_prompt
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return (
+                '{"title": "Initial bio attempt", "physical_regime": "B cell", "assumptions": ["a"], '
+                '"steps": [{"step_number": 1, "statement": "s", "latex": ""}], '
+                '"limiting_cases": ["l"], "falsifiable_prediction": "p"}\n'
+                "<<<BLOCK:core_ansatz_latex>>>\nR = 0\n<<<END_BLOCK:core_ansatz_latex>>>\n"
+                "<<<BLOCK:sympy_code>>>\n# HGNC:7553\nRESULT_METRIC = 0.0\nassert False\n<<<END_BLOCK:sympy_code>>>"
+            )
+        return (
+            '{"explanation": "fixed assertion"}\n'
+            "<<<BLOCK:new_ansatz_latex>>>\nR = 2.5\n<<<END_BLOCK:new_ansatz_latex>>>\n"
+            "<<<BLOCK:patched_sympy_code>>>\n# HGNC:7553\nRESULT_METRIC = 2.5\nassert RESULT_METRIC > 1.0\n"
+            "<<<END_BLOCK:patched_sympy_code>>>"
+        )
+
+    monkeypatch.setattr(BudgetedLLMClient, "_dispatch_provider", _fake_dispatch)
+
+    case = EvalCase(
+        case_id="vibe_baseline_real_verify",
+        title="Baseline real verify_proposal check",
+        domain="bioengineering",
+        difficulty="foundational",
+        problem="Compute fold-change metric.",
+        target_quantity="Fold-change ratio",
+        expected_symbols=["R"],
+        oracle_sympy_code="assert RESULT_METRIC > 1.0\n",
+        smoke_payload={},
+    )
+    arm = EvalArm(
+        name="baseline_retry",
+        description="Verify-and-repair baseline",
+        mode="baseline",
+        max_repair_retries=1,
+    )
+
+    report = await run_evaluation(
+        cases=[case],
+        arms=[arm],
+        llm_config=LLMConfig(provider="openai", model="gpt-4o", api_key="sk-test"),
+        domain_plugin=plugin,
+    )
+    assert len(compute_calls) == 2
+    assert report.runs[0].status == "COMPLETED"
     assert report.runs[0].internal_verified is True
 
 
@@ -348,10 +443,42 @@ async def test_issue74_ecoli_proposal_without_domain_payload_taxid_passes_verifi
     )
     assert art.status == "VERIFIED", f"Unexpected E. coli verification failure: {art.stderr}"
 
-    # Also verify inference from constraint_spec and None default when unspecified
+    # Also verify inference from constraint_spec, edge cases, and None default when unspecified
     assert plugin._infer_expected_taxid({}, {}, []) is None
     ecoli_vibe_spec = ECOLI_TYR_SPEC.to_vibe_constraint_spec()
     assert plugin._infer_expected_taxid({"constraint_spec": ecoli_vibe_spec}, {}, []) == 562
+
+    # Non-positive taxid in conventions is rejected
+    zero_conv_spec = vibe_cs.VibeConstraintSpec(
+        title="Zero taxid convention",
+        conventions={"host": "Invalid (NCBI_Tax:0)"},
+    )
+    assert plugin._infer_expected_taxid({"constraint_spec": zero_conv_spec}, {}, []) is None
+
+    # Viral convention entries are skipped when ncbi_taxid is unset
+    viral_only_spec = vibe_cs.VibeConstraintSpec(
+        title="Viral convention only",
+        conventions={"ebv_strain": "EBV B95-8 (NCBI_Tax:10376)"},
+    )
+    assert plugin._infer_expected_taxid({"constraint_spec": viral_only_spec}, {}, []) is None
+
+    viral_plus_host_spec = vibe_cs.VibeConstraintSpec(
+        title="Viral + mouse host",
+        conventions={
+            "ebv_strain": "EBV B95-8 (NCBI_Tax:10376)",
+            "host_organism": "Mus musculus (NCBI_Tax:10090)",
+        },
+    )
+    assert plugin._infer_expected_taxid({"constraint_spec": viral_plus_host_spec}, {}, []) == 10090
+
+    # Prefixed NCBI_Tax:<id> accessions in canonical_entities are accepted
+    prefixed_entity = CanonicalBioEntity(
+        entity_type="cell_type",
+        symbol_or_name="Escherichia coli K-12",
+        registry="NCBI_Tax",
+        accession="NCBI_Tax:562",
+    )
+    assert plugin._infer_expected_taxid({}, {}, [prefixed_entity]) == 562
 
 
 # ---------------------------------------------------------------------------
@@ -395,11 +522,13 @@ async def test_issue76_extract_candidate_metric_rejects_bool_in_script(
 
     monkeypatch.setattr(vibe_cs, "run_bio_compute", _fake_compute)
     ok, _lit, err = await vibe_cs._extract_candidate_metric_isolated(
-        "RESULT_METRIC = True\n", "RESULT_METRIC", timeout_seconds=5.0
+        "CUSTOM_TITER = True\n", "CUSTOM_TITER", timeout_seconds=5.0
     )
     assert ok is False
     assert "bool" in err.lower()
     assert seen_scripts and "isinstance(_vibe_val, bool)" in seen_scripts[0]
+    assert "CUSTOM_TITER cannot be bool" in seen_scripts[0]
+    assert "RESULT_METRIC cannot be bool" not in seen_scripts[0]
 
 
 @pytest.mark.asyncio
@@ -413,6 +542,14 @@ async def test_issue76_europepmc_and_biorxiv_url_resolvers(
     assert (
         vibe_lit.extract_biorxiv_doi("https://www.biorxiv.org/content/10.1101/2024.01.15.575123v2.full")
         == "10.1101/2024.01.15.575123"
+    )
+    assert (
+        vibe_lit.extract_biorxiv_doi("https://www.biorxiv.org/content/10.1101/2024.01.15.575123v2.full.pdf")
+        == "10.1101/2024.01.15.575123"
+    )
+    assert (
+        vibe_lit.extract_biorxiv_doi("https://www.medrxiv.org/content/10.1101/2024.02.10.24302500.full.pdf")
+        == "10.1101/2024.02.10.24302500"
     )
     assert (
         vibe_lit.extract_biorxiv_doi("https://www.medrxiv.org/content/10.1101/2024.02.10.24302500v1")

@@ -412,12 +412,13 @@ async def _extract_candidate_metric_isolated(
 ) -> tuple[bool, str, str]:
     """Run candidate_code in an isolated sandbox to serialize `target_var` as a numeric/JSON literal."""
     token = f"__VIBE_SPEC_{secrets.token_hex(12)}__="
+    bool_err = f"{target_var} cannot be bool"
     extract_script = (
         f"{candidate_code.strip()}\n\n"
         "import json as _vibe_json\n"
         f"_vibe_val = {target_var}\n"
         "if isinstance(_vibe_val, bool) or repr(_vibe_val) in ('True', 'False', 'np.True_', 'np.False_'):\n"
-        '    raise ValueError("RESULT_METRIC cannot be bool")\n'
+        f"    raise ValueError({bool_err!r})\n"
         "_vibe_out = float(_vibe_val)\n"
         f"print('{token}' + _vibe_json.dumps(_vibe_out))\n"
     )

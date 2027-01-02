@@ -444,7 +444,7 @@ _EUROPEPMC_PMC_RE = re.compile(r"^/(?:article/PMC|pmc/articles|articles)/(PMC\d{
 _EUROPEPMC_MED_RE = re.compile(r"^/article/MED/(\d{5,10})/?$", re.IGNORECASE)
 _BIORXIV_HOSTS = {"biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org"}
 _BIORXIV_PATH_RE = re.compile(
-    r"^/content/(10\.1101/[A-Za-z0-9._-]+?)(?:v\d+)?(?:\.(?:full|abstract|pdf|html))?/?$",
+    r"^/content/(10\.1101/[A-Za-z0-9._-]+?)(?:v\d+)?(?:\.(?:full\.pdf|full|abstract|pdf|html))?/?$",
     re.IGNORECASE,
 )
 
